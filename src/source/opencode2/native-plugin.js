@@ -149,6 +149,20 @@ export const OpenCodeLoopNativePlugin = Object.freeze({
         if (closed) return
         return runtime.onEvent({ kind: "foreground", directory, sessionID: event.sessionID })
       }))
+      // Experimental idle is optional on older V2 hosts. The hook is a
+      // snapshot, not a terminal event; the event stream still settles runs.
+      try {
+        registrations.push(await ctx.session.hook("experimental.idle", async (event) => {
+          if (closed || !Array.isArray(event?.background) || !await ownsSession(event.sessionID)) return
+          if (closed) return
+          await runtime.onEvent({
+            kind: "background", directory, sessionID: event.sessionID,
+            pending: event.background.some((job) => job?.sessionID === event.sessionID),
+          })
+        }))
+      } catch {
+        // Legacy V2 hooks do not expose background information.
+      }
       registrations.push(await ctx.session.hook("compaction", async (event) => {
       if (closed || !await ownsSession(event.sessionID)) return
       if (!closed) return runtime.onEvent({ kind: "compaction", action: "started", directory, sessionID: event.sessionID })

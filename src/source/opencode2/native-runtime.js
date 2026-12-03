@@ -98,9 +98,9 @@ export function createNativeLoopRuntime(options = {}) {
 
   async function schedule(scope) {
     clear(scope, "timer")
-    if (!current(scope) || scope.busy || scope.active || scope.compaction) return
+    if (!current(scope) || scope.busy || scope.active || scope.compaction || scope.backgroundPending) return
     const state = await read(scope)
-    if (!current(scope) || scope.busy || scope.active || scope.compaction) return
+    if (!current(scope) || scope.busy || scope.active || scope.compaction || scope.backgroundPending) return
     let delay = Infinity
     for (const job of state.jobs || []) {
       if (!eligible(job) || job.v2Run || blocked(job).length) continue
@@ -158,7 +158,7 @@ export function createNativeLoopRuntime(options = {}) {
 
   async function finish(scope) {
     const run = scope.active
-    if (!run || scope.compaction || scope.busy) return result({ reason: "no-terminal-boundary" })
+    if (!run || scope.compaction || scope.busy || scope.backgroundPending) return result({ reason: "no-terminal-boundary" })
     if ((run.kind === "prompt" && !run.delivered) || (run.kind === "command" && !run.commandFinished) || (run.kind === "shell" && !run.shellFinished) || (["compact", "cadence"].includes(run.kind) && (!run.compactionStarted || !run.compactFinished))) {
       return result({ reason: "awaiting-owned-completion" })
     }
@@ -170,7 +170,7 @@ export function createNativeLoopRuntime(options = {}) {
         job.lastCompactAt = now()
         job.lastCompactRunCount = job.runCount || 0
       } else if (!job.paused && !run.foreground) {
-        await policy.finish(scope, job, () => current(scope) && scope.active === run && !run.foreground)
+        await policy.finish(scope, job, () => current(scope) && scope.active === run && !run.foreground && !scope.backgroundPending)
       }
       delete job.v2Run
       job.lastCompletedAt = now()
@@ -184,7 +184,7 @@ export function createNativeLoopRuntime(options = {}) {
 
   async function dispatch(scope, state, job, kind) {
     const epoch = scope.epoch
-    const isCurrent = () => current(scope) && scope.epoch === epoch && !scope.busy && !scope.compaction
+    const isCurrent = () => current(scope) && scope.epoch === epoch && !scope.busy && !scope.compaction && !scope.backgroundPending
     let request
     if (kind === "prompt") request = { sessionID: scope.sessionID, id: id(), text: `${PREFIX}\n\n${await policy.buildPrompt(scope.directory, job)}`, delivery: "queue", metadata: { opencode_loop_v2: true, opencode_loop_job: job.id } }
     else if (kind === "compact" || kind === "cadence") request = { sessionID: scope.sessionID, id: id(), delivery: "queue" }
@@ -273,7 +273,7 @@ export function createNativeLoopRuntime(options = {}) {
   }
 
   async function advance(scope) {
-    if (!current(scope) || scope.busy || scope.compaction || scope.active) return result({ reason: "host-not-idle" })
+    if (!current(scope) || scope.busy || scope.compaction || scope.active || scope.backgroundPending) return result({ reason: "host-not-idle" })
     const epoch = scope.epoch
     const state = await read(scope)
     clear(scope, "companionTimer")
@@ -291,7 +291,7 @@ export function createNativeLoopRuntime(options = {}) {
       }
       if (blocked(job).length) continue
       if (job.watchPaths?.length && await policy.watchChanged(scope.directory, job)) job.watchTriggered = true
-      const safe = () => current(scope) && !scope.busy && !scope.compaction && !scope.active && scope.epoch === epoch
+      const safe = () => current(scope) && !scope.busy && !scope.compaction && !scope.active && !scope.backgroundPending && scope.epoch === epoch
       if (!safe()) return result({ reason: "foreground-or-compaction" })
       // Stop conditions apply even when a future timer or watch is not due.
       if (!await policy.checkStop(scope, job)) {
@@ -384,6 +384,16 @@ export function createNativeLoopRuntime(options = {}) {
     const scope = scopeFor(event)
     if (!scope) return { handled: false }
     // Hooks update these gates synchronously, even while file/host work awaits.
+    if (event.kind === "background") {
+      // The 2.4.4 idle hook reports jobs owned by this session and descendants.
+      // Only this session's jobs will reliably wake it again; descendant jobs
+      // are informational. Never dispatch or verify from inside the idle hook.
+      const pending = event.pending === true
+      if (pending && !scope.backgroundPending) scope.epoch++
+      scope.backgroundPending = pending
+      if (pending) clear(scope, "timer")
+      return result({ reason: pending ? "waiting-for-background-work" : "background-clear" })
+    }
     if (event.kind === "foreground") {
       scope.epoch++
       scope.busy = true

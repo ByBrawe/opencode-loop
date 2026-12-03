@@ -84,7 +84,7 @@
     "access": "public"
   },
   "dependencies": {
-    "@opencode/plugin": "2.0.22"
+    "@opencode/plugin": "2.0.22 || 2.4.4"
   },
   "peerDependenciesMeta": {
     "@opentui/core": {

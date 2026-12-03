@@ -2264,10 +2264,10 @@ function createNativeLoopRuntime(options = {}) {
   }
   async function schedule(scope) {
     clear(scope, "timer");
-    if (!current(scope) || scope.busy || scope.active || scope.compaction)
+    if (!current(scope) || scope.busy || scope.active || scope.compaction || scope.backgroundPending)
       return;
     const state = await read(scope);
-    if (!current(scope) || scope.busy || scope.active || scope.compaction)
+    if (!current(scope) || scope.busy || scope.active || scope.compaction || scope.backgroundPending)
       return;
     let delay = Infinity;
     for (const job of state.jobs || []) {
@@ -2334,7 +2334,7 @@ function createNativeLoopRuntime(options = {}) {
   }
   async function finish(scope) {
     const run = scope.active;
-    if (!run || scope.compaction || scope.busy)
+    if (!run || scope.compaction || scope.busy || scope.backgroundPending)
       return result({ reason: "no-terminal-boundary" });
     if (run.kind === "prompt" && !run.delivered || run.kind === "command" && !run.commandFinished || run.kind === "shell" && !run.shellFinished || ["compact", "cadence"].includes(run.kind) && (!run.compactionStarted || !run.compactFinished)) {
       return result({ reason: "awaiting-owned-completion" });
@@ -2347,7 +2347,7 @@ function createNativeLoopRuntime(options = {}) {
         job.lastCompactAt = now();
         job.lastCompactRunCount = job.runCount || 0;
       } else if (!job.paused && !run.foreground) {
-        await policy.finish(scope, job, () => current(scope) && scope.active === run && !run.foreground);
+        await policy.finish(scope, job, () => current(scope) && scope.active === run && !run.foreground && !scope.backgroundPending);
       }
       delete job.v2Run;
       job.lastCompletedAt = now();
@@ -2362,7 +2362,7 @@ function createNativeLoopRuntime(options = {}) {
   }
   async function dispatch(scope, state, job, kind) {
     const epoch = scope.epoch;
-    const isCurrent = () => current(scope) && scope.epoch === epoch && !scope.busy && !scope.compaction;
+    const isCurrent = () => current(scope) && scope.epoch === epoch && !scope.busy && !scope.compaction && !scope.backgroundPending;
     let request;
     if (kind === "prompt")
       request = { sessionID: scope.sessionID, id: id(), text: `${PREFIX}
@@ -2468,7 +2468,7 @@ ${await policy.buildPrompt(scope.directory, job)}`, delivery: "queue", metadata:
     }
   }
   async function advance(scope) {
-    if (!current(scope) || scope.busy || scope.compaction || scope.active)
+    if (!current(scope) || scope.busy || scope.compaction || scope.active || scope.backgroundPending)
       return result({ reason: "host-not-idle" });
     const epoch = scope.epoch;
     const state = await read(scope);
@@ -2491,7 +2491,7 @@ ${await policy.buildPrompt(scope.directory, job)}`, delivery: "queue", metadata:
         continue;
       if (job.watchPaths?.length && await policy.watchChanged(scope.directory, job))
         job.watchTriggered = true;
-      const safe = () => current(scope) && !scope.busy && !scope.compaction && !scope.active && scope.epoch === epoch;
+      const safe = () => current(scope) && !scope.busy && !scope.compaction && !scope.active && !scope.backgroundPending && scope.epoch === epoch;
       if (!safe())
         return result({ reason: "foreground-or-compaction" });
       if (!await policy.checkStop(scope, job)) {
@@ -2600,6 +2600,16 @@ ${await policy.buildPrompt(scope.directory, job)}`, delivery: "queue", metadata:
     const scope = scopeFor(event);
     if (!scope)
       return { handled: false };
+    if (event.kind === "background") {
+      // The 2.4.4 idle hook reports jobs owned by this session and descendants.
+      // Only this session's jobs will reliably wake it again; descendant jobs
+      // are informational. Never dispatch or verify from inside the idle hook.
+      const pending = event.pending === true;
+      if (pending && !scope.backgroundPending) scope.epoch++;
+      scope.backgroundPending = pending;
+      if (pending) clear(scope, "timer");
+      return result({ reason: pending ? "waiting-for-background-work" : "background-clear" });
+    }
     if (event.kind === "foreground") {
       scope.epoch++;
       scope.busy = true;
@@ -3917,6 +3927,20 @@ Use /loop-status for paused/admitted job state.` : HELP;
           return;
         return runtime.onEvent({ kind: "foreground", directory, sessionID: event.sessionID });
       }));
+      // Experimental idle is optional on older V2 hosts. The hook is a
+      // snapshot, not a terminal event; the event stream still settles runs.
+      try {
+        registrations.push(await ctx.session.hook("experimental.idle", async (event) => {
+          if (closed || !Array.isArray(event?.background) || !await ownsSession(event.sessionID)) return;
+          if (closed) return;
+          await runtime.onEvent({
+            kind: "background", directory, sessionID: event.sessionID,
+            pending: event.background.some((job) => job?.sessionID === event.sessionID),
+          });
+        }));
+      } catch {
+        // Legacy V2 hooks do not expose background information.
+      }
       registrations.push(await ctx.session.hook("compaction", async (event) => {
         if (closed || !await ownsSession(event.sessionID))
           return;
