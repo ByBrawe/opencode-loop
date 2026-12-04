@@ -3963,30 +3963,43 @@ function scheduleState(job, current = Date.now()) {
   if (dueAt <= current) return mode === "idle" ? "waiting for idle" : "due; waiting for idle"
   return `due in ${durationToText(dueAt - current)}`
 }
-function loopSnapshot(state,now) {
+function validatedLoopJobs(state) {
+  if (!Array.isArray(state?.jobs)) throw unavailable();
+  const ids = new Set();
+  for (const job of state.jobs) {
+    if (!job || typeof job !== "object" || Array.isArray(job) || typeof job.id !== "string" || !job.id.trim() || ids.has(job.id)) throw unavailable();
+    ids.add(job.id);
+    if (job.v2Run != null && (typeof job.v2Run !== "object" || Array.isArray(job.v2Run) || typeof job.v2Run.id !== "string" || !job.v2Run.id)) throw unavailable();
+  }
+  return state.jobs;
+}
+function loopSnapshot(state,now,streamAvailable,liveReserved) {
   const clean=(v,n=500)=>String(v??"").replace(/[\u0000-\u001f\u007f-\u009f]/g," ").trim().slice(0,n);
   const n=v=>Math.max(0,Math.min(Number.MAX_SAFE_INTEGER,Math.floor(Number(v)||0)));
-  const jobs=state.jobs.filter(j=>j&&typeof j==="object");
+  const jobs=validatedLoopJobs(state);
   const counts=new Map();
   for(const j of jobs)counts.set(j.id,(counts.get(j.id)||0)+1);
-  const reserved=jobs.some(j=>j.v2Run);
-  const metrics=[{label:"Jobs",value:String(jobs.length)},{label:"Runnable",value:String(reserved?0:jobs.filter(jobRunnable).length)},{label:"Paused",value:String(jobs.filter(j=>j.paused).length)},{label:"Reservations",value:String(jobs.filter(j=>j.v2Run).length)},{label:"Runs",value:String(jobs.reduce((a,j)=>a+n(j.runCount),0))},{label:"Failures",value:String(jobs.reduce((a,j)=>a+n(j.failureCount),0))}];
+  const reserved=Boolean(liveReserved||jobs.some(j=>j.v2Run));
+  const metrics=[{label:"Jobs",value:String(jobs.length)},{label:"Runnable",value:String(reserved||!streamAvailable?0:jobs.filter(jobRunnable).length)},{label:"Paused",value:String(jobs.filter(j=>j.paused).length)},{label:"Reservations",value:String(jobs.filter(j=>j.v2Run).length)},{label:"Runs",value:String(jobs.reduce((a,j)=>a+n(j.runCount),0))},{label:"Failures",value:String(jobs.reduce((a,j)=>a+n(j.failureCount),0))}];
+  metrics.push({label:"Scheduler",value:streamAvailable?"Connected":"Unavailable"});
   if(jobs.length>80)metrics.push({label:"More jobs",value:String(jobs.length-80)});
   const items=jobs.slice(0,80).map(j=>{
     const id=clean(j.id,256), valid=/^[A-Za-z0-9_.-]{1,80}$/.test(id)&&id===j.id&&counts.get(j.id)===1;
-    const status=j.stopRequested&&j.v2Run?"stopping":j.v2Run?"in-flight":j.paused?"paused":jobRunnable(j)?(reserved?"waiting-reservation":"runnable"):"stopped";
+    const exhausted=j.enabled===false||(j.maxRuns>0&&n(j.runCount)>=n(j.maxRuns));
+    const status=j.stopRequested&&j.v2Run?"stopping":j.v2Run?"in-flight":exhausted?"stopped":j.paused?"paused":jobRunnable(j)?(!streamAvailable?"waiting-stream":reserved?"waiting-reservation":"runnable"):"stopped";
     const actions=valid?(j.stopRequested&&j.v2Run?[]:["stop"]):[];
-    if(valid&&!j.v2Run&&j.enabled!==false){
-      if(j.paused)actions.unshift("resume");else if(jobRunnable(j)){actions.unshift("pause");if(!reserved)actions.unshift("now");}
+    if(valid&&!j.v2Run&&!exhausted){
+      if(j.paused){if(streamAvailable)actions.unshift("resume");}else if(jobRunnable(j)){actions.unshift("pause");if(!reserved&&streamAvailable)actions.unshift("now");}
     }else if(valid&&j.v2Run&&!j.paused&&!j.stopRequested)actions.unshift("pause");
     const kind=clean(j.kind||"prompt",20);
     return {id,kind:"job",title:clean(j.name||id),status,detail:clean(j.pauseReason||j.lastFailureReason||(kind==="prompt"?j.action:"")||""),meta:clean(kind+" · "+scheduleDescription(j)+" · "+scheduleState(j,now)+" · runs "+n(j.runCount)+" · failures "+n(j.failureCount)+(j.v2Run?" · persisted reservation: "+j.v2Run.status+(j.stopRequested?" · awaiting verified terminal event":""):reserved?" · session reserved":"")),current:n(j.runCount),total:n(j.maxRuns),actions};
   });
-  // Token only represents the state relevant to selection/commands, not the ticking due countdown.
-  const token=createHashForDashboard(JSON.stringify(jobs.map(j=>[j.id,j.name,j.enabled,j.paused,j.runCount,j.v2Run?.id,j.v2Run?.status,j.stopRequested,j.maxRuns,j.lastRunAt,j.action,j.kind,j.intervalMs])));
+  // Include all persisted controls (including watch/limits) and live scheduler
+  // availability, but not the wall-clock countdown.
+  const token=createHashForDashboard(JSON.stringify([streamAvailable,Boolean(liveReserved),jobs]));
   return {ready:true,token,metrics,items};
 }
-async function registerLoopStatusRpc(ctx, liveAdmission = () => false) {
+async function registerLoopStatusRpc(ctx, liveAdmission = () => false, streamAvailable = () => true) {
   if (typeof ctx?.rpc?.register !== "function")
     return async () => {};
   const directory = ctx?.location?.directory;
@@ -4041,7 +4054,7 @@ async function registerLoopStatusRpc(ctx, liveAdmission = () => false) {
         const before=liveAdmission(sessionID);
         const state=await peekState(actual,sessionID);
         const live=before||liveAdmission(sessionID);
-        reserved=Boolean(live||state.jobs.some(job=>job?.v2Run));
+        reserved=Boolean(live||validatedLoopJobs(state).some(job=>job.v2Run));
         reason=live?"live-loop-admission":reserved?"persisted-loop-admission":"none";
       } catch {}
       if(closed||context?.signal?.aborted)throw unavailable2();
@@ -4052,8 +4065,9 @@ async function registerLoopStatusRpc(ctx, liveAdmission = () => false) {
       let snapshot, text;
       try {
         const state=await peekState(actual,sessionID);
-        snapshot=loopSnapshot(state,Date.now());
-        text=formatLoopSidebar(state,Date.now());
+        const now=Date.now();
+        snapshot=loopSnapshot(state,now,Boolean(streamAvailable()),Boolean(liveAdmission(sessionID)));
+        text=formatLoopSidebar(state,now);
       }catch{snapshot={ready:false,token:"",metrics:[],items:[]};text="Loop storage unavailable";}
       if(closed||context?.signal?.aborted)throw unavailable2();
       return {schemaVersion:2,sessionID,directory:actual,text:text.replace(CONTROL_CHARS,"").slice(0,4096),...snapshot};
@@ -4182,7 +4196,7 @@ var OpenCodeLoopNativePlugin = Object.freeze({
     let statusRpcState = "unsupported";
     let stopStatusRpc = async () => {};
     try {
-      stopStatusRpc = await registerLoopStatusRpc(ctx, sessionID => runtime ? runtime.hasAdmission(sessionID) : true);
+      stopStatusRpc = await registerLoopStatusRpc(ctx, sessionID => runtime ? runtime.hasAdmission(sessionID) : true, () => runtime?.eventStreamAvailable() === true);
       statusRpcState = typeof ctx.rpc?.register === "function" ? "registered" : "unsupported";
     } catch (error) {
       statusRpcState = "unavailable";

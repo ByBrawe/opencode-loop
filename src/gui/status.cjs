@@ -202,7 +202,7 @@ function StatusView(ctx,props) {
   const filters=el("div","actions");filters.hidden=true;
   const search=el("input");search.type="search";search.placeholder=t("Search jobs…","İş ara…");search.setAttribute("aria-label",search.placeholder);search.style.flex="1 1 140px";search.style.minWidth="0";
   const stateFilter=el("select");stateFilter.setAttribute("aria-label",t("Job status","İş durumu"));
-  const states={"":t("All statuses","Tüm durumlar"),runnable:t("Runnable","Çalışabilir"),paused:t("Paused","Duraklatıldı"),"in-flight":t("Reserved admission","Kayıtlı iş kabulü"),"waiting-reservation":t("Waiting for reservation","Sahiplik bekliyor"),stopping:t("Stopping","Durduruluyor"),stopped:t("Stopped","Durduruldu")};
+  const states={"":t("All statuses","Tüm durumlar"),runnable:t("Runnable","Çalışabilir"),paused:t("Paused","Duraklatıldı"),"in-flight":t("Reserved admission","Kayıtlı iş kabulü"),"waiting-reservation":t("Waiting for reservation","Sahiplik bekliyor"),"waiting-stream":t("Scheduler unavailable","Zamanlayıcı bağlantısı yok"),stopping:t("Stopping","Durduruluyor"),stopped:t("Stopped","Durduruldu")};
   for(const [value,label] of Object.entries(states)){const option=el("option","",label);option.value=value;stateFilter.append(option);}
   const resultCount=el("span","sub");resultCount.setAttribute("role","status");
   filters.append(search,stateFilter,resultCount);
@@ -260,7 +260,7 @@ function StatusView(ctx,props) {
   function valid(data,ref){return data?.sessionID===ref.id&&data.directory===ref.directory&&typeof data.text==="string";}
   async function getDashboard(ref,signal){
     const data=await withRequestSignal(signal,()=>ref.client.rpc(STATUS_RPC).dashboard({sessionID:ref.id},rpcOptions(ref,signal)));
-    if(!valid(data,ref)||data.schemaVersion!==2||!Array.isArray(data.metrics)||!Array.isArray(data.items)||typeof data.token!=="string")throw Error("Invalid dashboard snapshot");
+    if(!valid(data,ref)||data.schemaVersion!==2||typeof data.ready!=="boolean"||!Array.isArray(data.metrics)||!Array.isArray(data.items)||typeof data.token!=="string"||(data.ready&&!/^[a-f0-9]{64}$/.test(data.token)))throw Error("Invalid dashboard snapshot");
     return data;
   }
   function automationLock(){
@@ -397,11 +397,12 @@ function StatusView(ctx,props) {
       if(automationPending===controller){automationPending=undefined;automationLock();}
     }
   }
+  function schedulerUnavailable(data){return data?.metrics?.some(m=>m.label==="Scheduler"&&m.value==="Unavailable")===true;}
   function lock(){
     refresh.disabled=disposed||!selected||actionBusy;
-    root.querySelectorAll("[data-control]").forEach(n=>{n.disabled=actionBusy||!snapshot?.ready;});
+    root.querySelectorAll("[data-control]").forEach(n=>{n.disabled=actionBusy||!snapshot?.ready||(n.dataset.intent==="create"&&schedulerUnavailable(snapshot));});
   }
-  const translations={State:"Durum",Requirements:"Gereksinimler",Turns:"Tur",Tokens:"Token",Cost:"Maliyet",Runtime:"Süre",Queued:"Kuyruk",Jobs:"İşler",Runnable:"Çalışabilir",Paused:"Duraklatıldı",Runs:"Çalışma",Failures:"Hata","In flight":"Kayıtlı iş kabulü","Reservations":"Sahiplik kayıtları","More requirements":"Diğer gereksinimler","More jobs":"Diğer işler"};
+  const translations={Scheduler:"Zamanlayıcı",State:"Durum",Requirements:"Gereksinimler",Turns:"Tur",Tokens:"Token",Cost:"Maliyet",Runtime:"Süre",Queued:"Kuyruk",Jobs:"İşler",Runnable:"Çalışabilir",Paused:"Duraklatıldı",Runs:"Çalışma",Failures:"Hata","In flight":"Kayıtlı iş kabulü","Reservations":"Sahiplik kayıtları","More requirements":"Diğer gereksinimler","More jobs":"Diğer işler"};
   const actionLabels={pause:["Pause","Duraklat"],resume:["Resume","Devam et"],clear:["Clear goal","Hedefi sil"],next:["Next goal","Sıradaki hedef"],now:["Run now","Şimdi çalıştır"],stop:["Stop","Durdur"],remove:["Remove reviewed record","İncelenen kaydı kaldır"]};
   function control(label,name,args,danger,expected){
     const owner=selected;
@@ -438,7 +439,7 @@ function StatusView(ctx,props) {
   function render(data){
     snapshot=data;metrics.replaceChildren();cards.replaceChildren();filters.hidden=!data?.ready;output.textContent=data?.text??"";
     if(!data?.ready){connection.textContent=t("Detailed status unavailable; controls disabled.","Ayrıntılı durum alınamadı; kontroller kapalı.");lock();return;}
-    connection.textContent=t("Connected · ","Bağlı · ")+new Date().toLocaleTimeString();
+    connection.textContent=schedulerUnavailable(data)?t("Scheduler event stream unavailable; reload OpenCode. Pause and stop remain available.","Zamanlayıcı olay bağlantısı yok; OpenCode’u yeniden yükle. Duraklatma ve durdurma kullanılabilir."):t("Connected · ","Bağlı · ")+new Date().toLocaleTimeString();
     for(const metric of data.metrics.slice(0,10)){
       const box=el("div","metric");box.append(el("span","sub",tr()?translations[metric.label]??metric.label:metric.label),el("strong","",metric.value));metrics.append(box);
     }
@@ -496,7 +497,7 @@ function StatusView(ctx,props) {
       if(command)flags.push("--verify",quoted(command),"--pause-on-verify-fail");
       await execute(t("Create Loop","Loop oluştur"),"loop",when+" "+flags.join(" ")+" "+text,false,snapshot);
     }catch(err){notice.textContent=String(err?.message??err);}
-  },"primary");b.dataset.control="1";form.append(b);formHost.append(form);
+  },"primary");b.dataset.control="1";b.dataset.intent="create";form.append(b);formHost.append(form);
 }
   async function execute(label,name,args,danger,expected){
     const ref=scope(), owner=selected;
@@ -514,7 +515,12 @@ function StatusView(ctx,props) {
       try{
         const fresh=await getDashboard(ref,controller.signal);
         if(!stillCurrent()||controller.signal.aborted||!fresh.ready||fresh.token!==expected.token)throw Error(t("State changed; refresh and retry.","Durum değişti; yenileyip tekrar dene."));
-        await withRequestSignal(controller.signal,()=>ref.client.session.command({sessionID:ref.id,name,text:args,delivery:"steer"},{signal:controller.signal}));
+        const response=await withRequestSignal(controller.signal,()=>{
+          if(!stillCurrent())throw Error(t("Session changed; command not sent.","Oturum değişti; komut gönderilmedi."));
+          if(["loop","loop-now","loop-resume"].includes(name)&&schedulerUnavailable(fresh))throw Error(t("Scheduler unavailable; reload OpenCode.","Zamanlayıcı bağlantısı yok; OpenCode’u yeniden yükle."));
+          return ref.client.session.command({sessionID:ref.id,name,text:args,delivery:"steer"},{signal:controller.signal});
+        });
+        if(response?.accepted===false||response?.error||response?.data?.accepted===false||response?.data?.error)throw Error(t("Host rejected the command.","Host komutu reddetti."));
         if(controller.signal.aborted)throw Error("Command response not confirmed");
         if(stillCurrent())notice.textContent=t("Command accepted. Check the updated status; execution may still be pending.","Komut kabul edildi. Durumu kontrol et; çalışma henüz bekliyor olabilir.");
       }finally{clearTimeout(timeout);if(actionController===controller)actionController=undefined;}

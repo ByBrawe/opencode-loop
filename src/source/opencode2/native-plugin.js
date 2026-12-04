@@ -59,7 +59,7 @@ export const OpenCodeLoopNativePlugin = Object.freeze({
     let statusRpcState = "unsupported"
     let stopStatusRpc = async () => {}
     try {
-      stopStatusRpc = await registerLoopStatusRpc(ctx, sessionID => runtime ? runtime.hasAdmission(sessionID) : true)
+      stopStatusRpc = await registerLoopStatusRpc(ctx, sessionID => runtime ? runtime.hasAdmission(sessionID) : true, () => runtime?.eventStreamAvailable() === true)
       statusRpcState = typeof ctx.rpc?.register === "function" ? "registered" : "unsupported"
     } catch (error) {
       statusRpcState = "unavailable"
