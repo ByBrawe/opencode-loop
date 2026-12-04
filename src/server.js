@@ -2348,6 +2348,23 @@ function createNativeLoopRuntime(options = {}) {
     clear(scope, "deadline");
     return true;
   }
+  async function settleFailedShell(scope, run) {
+    if (scope.active !== run)
+      return result({ reason: "stale-shell-terminal" });
+    const paused = await pauseActive(scope, "shell-failed");
+    const state = await read(scope);
+    const job = (state.jobs || []).find((entry) => entry.id === run.jobID);
+    if (job?.v2Run?.id === run.id) {
+      delete job.v2Run;
+      if (job.stopRequested)
+        state.jobs = state.jobs.filter(entry => entry.id !== job.id);
+      await save(scope, state);
+    }
+    if (scope.active === run)
+      delete scope.active;
+    await schedule(scope);
+    return paused;
+  }
   async function finish(scope) {
     const run = scope.active;
     if (!run || scope.compaction || scope.busy || scope.backgroundPending)
@@ -2479,12 +2496,12 @@ ${await policy.buildPrompt(scope.directory, job)}`, delivery: "queue", metadata:
             return result();
           run.commandFinished = true;
           return finish(scope);
-        }), () => enqueue(scope, () => pauseActive(scope, "command-failed"))).catch(report);
+        }), () => enqueue(scope, () => scope.active === run ? pauseActive(scope, "command-failed") : result({ reason: "stale-command-failure" }))).catch(report);
       }
       if (kind === "shell" && response?.status && response.status !== "running") {
         run.shellFinished = true;
-        if (response.status !== "exited" || Number(response.exit || 0) !== 0)
-          return pauseActive(scope, "shell-failed");
+        if (response.status !== "exited" || typeof response.exit !== "number" || response.exit !== 0)
+          return settleFailedShell(scope, run);
         return finish(scope);
       }
       return result({ dispatched: true, job, kind, request });
@@ -2703,17 +2720,7 @@ ${await policy.buildPrompt(scope.directory, job)}`, delivery: "queue", metadata:
       if (event.kind === "shell" && event.action === "ended" && scope.active?.shellID === event.shellID) {
         scope.active.shellFinished = true;
         if (event.status !== "exited" || event.code !== 0) {
-          const run = scope.active;
-          const paused = await pauseActive(scope, "shell-failed");
-          const state = await read(scope);
-          const job = (state.jobs || []).find((entry) => entry.id === run.jobID);
-          if (job?.v2Run?.id === run.id) {
-            delete job.v2Run;
-            await save(scope, state);
-          }
-          if (scope.active === run)
-            delete scope.active;
-          return paused;
+          return settleFailedShell(scope, scope.active);
         }
         return finish(scope);
       }

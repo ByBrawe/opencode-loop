@@ -157,6 +157,22 @@ export function createNativeLoopRuntime(options = {}) {
     return true
   }
 
+  // Only a host-confirmed terminal shell response may release this admission.
+  async function settleFailedShell(scope, run) {
+    if (scope.active !== run) return result({ reason: "stale-shell-terminal" })
+    const paused = await pauseActive(scope, "shell-failed")
+    const state = await read(scope)
+    const job = (state.jobs || []).find((entry) => entry.id === run.jobID)
+    if (job?.v2Run?.id === run.id) {
+      delete job.v2Run
+      if (job.stopRequested) state.jobs = state.jobs.filter(entry => entry.id !== job.id)
+      await save(scope, state)
+    }
+    if (scope.active === run) delete scope.active
+    await schedule(scope)
+    return paused
+  }
+
   async function finish(scope) {
     const run = scope.active
     if (!run || scope.compaction || scope.busy || scope.backgroundPending) return result({ reason: "no-terminal-boundary" })
@@ -268,12 +284,12 @@ export function createNativeLoopRuntime(options = {}) {
       if (kind === "command") {
         Promise.resolve().then(() => options.wait({ sessionID: scope.sessionID })).then(
           () => enqueue(scope, async () => { if (scope.active !== run) return result(); run.commandFinished = true; return finish(scope) }),
-          () => enqueue(scope, () => pauseActive(scope, "command-failed")),
+          () => enqueue(scope, () => scope.active === run ? pauseActive(scope, "command-failed") : result({ reason: "stale-command-failure" })),
         ).catch(report)
       }
       if (kind === "shell" && response?.status && response.status !== "running") {
         run.shellFinished = true
-        if (response.status !== "exited" || Number(response.exit || 0) !== 0) return pauseActive(scope, "shell-failed")
+        if (response.status !== "exited" || typeof response.exit !== "number" || response.exit !== 0) return settleFailedShell(scope, run)
         return finish(scope)
       }
       return result({ dispatched: true, job, kind, request })
@@ -478,13 +494,7 @@ export function createNativeLoopRuntime(options = {}) {
         scope.active.shellFinished = true
         // A local shell terminal is not the terminal of a foreground model turn.
         if (event.status !== "exited" || event.code !== 0) {
-          const run = scope.active
-          const paused = await pauseActive(scope, "shell-failed")
-          const state = await read(scope)
-          const job = (state.jobs || []).find((entry) => entry.id === run.jobID)
-          if (job?.v2Run?.id === run.id) { delete job.v2Run; await save(scope, state) }
-          if (scope.active === run) delete scope.active
-          return paused
+          return settleFailedShell(scope, scope.active)
         }
         return finish(scope)
       }
