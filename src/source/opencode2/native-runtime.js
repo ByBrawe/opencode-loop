@@ -102,6 +102,8 @@ export function createNativeLoopRuntime(options = {}) {
     if (!current(scope) || scope.busy || scope.active || scope.compaction || scope.backgroundPending) return
     const state = await read(scope)
     if (!current(scope) || scope.busy || scope.active || scope.compaction || scope.backgroundPending) return
+    // An unresolved admission reserves the entire session, even if its job is paused.
+    if ((state.jobs || []).some(job => job.v2Run)) return
     let delay = Infinity
     for (const job of state.jobs || []) {
       if (!eligible(job) || job.v2Run || blocked(job).length) continue
@@ -309,6 +311,15 @@ export function createNativeLoopRuntime(options = {}) {
     const epoch = scope.epoch
     const state = await read(scope)
     clear(scope, "companionTimer")
+    if (!current(scope) || scope.epoch !== epoch || scope.busy || scope.compaction || scope.active || scope.backgroundPending) return result({ reason: "host-not-idle" })
+    const unresolved = (state.jobs || []).filter(job => job.v2Run)
+    if (unresolved.length) {
+      const needingReview = unresolved.filter(job => !job.paused)
+      for (const job of needingReview) policy.pause(job, "restart-requires-review")
+      if (needingReview.length) await save(scope, state)
+      clear(scope, "timer")
+      return result({ reason: "restart-requires-review", unresolved: unresolved.length })
+    }
     if (!(state.jobs || []).some(eligible)) return result()
     if (await goalReserves(scope)) {
       deferForGoal(scope)
@@ -317,11 +328,6 @@ export function createNativeLoopRuntime(options = {}) {
     delete scope.goalRetryDelay
     for (const job of state.jobs || []) {
       if (!eligible(job)) continue
-      if (job.v2Run) {
-        policy.pause(job, "restart-requires-review")
-        await save(scope, state)
-        return result({ reason: "restart-requires-review" })
-      }
       if (blocked(job).length) continue
       if (job.watchPaths?.length && await policy.watchChanged(scope.directory, job)) job.watchTriggered = true
       const safe = () => current(scope) && !scope.busy && !scope.compaction && !scope.active && !scope.backgroundPending && scope.epoch === epoch
@@ -393,6 +399,7 @@ export function createNativeLoopRuntime(options = {}) {
     const matches = (job, index) => event.name === "loop-clear" || (exactID !== undefined ? job.id === exactID : matchJob(job, target, index))
     // Freeze the selected identities before awaiting a merged state write.
     const selectedIDs = new Set((state.jobs || []).filter(matches).map(job=>job.id))
+    const hadUnresolved = (state.jobs || []).some(job => job.v2Run)
     let count = 0
     for (const [index, job] of (state.jobs || []).entries()) {
       if (!selectedIDs.has(job.id)) continue
@@ -417,7 +424,7 @@ export function createNativeLoopRuntime(options = {}) {
       await save(scope, state)
     }
     await schedule(scope)
-    return result({ accepted: true, count, target })
+    return result({ accepted: true, count, target, releasedReservation: hadUnresolved && !scope.active && !(state.jobs || []).some(job => job.v2Run) })
   }
 
   async function onEvent(event) {

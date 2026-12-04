@@ -2300,6 +2300,8 @@ function createNativeLoopRuntime(options = {}) {
     const state = await read(scope);
     if (!current(scope) || scope.busy || scope.active || scope.compaction || scope.backgroundPending)
       return;
+    if ((state.jobs || []).some((job) => job.v2Run))
+      return;
     let delay = Infinity;
     for (const job of state.jobs || []) {
       if (!eligible(job) || job.v2Run || blocked(job).length)
@@ -2534,6 +2536,18 @@ ${await policy.buildPrompt(scope.directory, job)}`, delivery: "queue", metadata:
     const epoch = scope.epoch;
     const state = await read(scope);
     clear(scope, "companionTimer");
+    if (!current(scope) || scope.epoch !== epoch || scope.busy || scope.compaction || scope.active || scope.backgroundPending)
+      return result({ reason: "host-not-idle" });
+    const unresolved = (state.jobs || []).filter((job) => job.v2Run);
+    if (unresolved.length) {
+      const needingReview = unresolved.filter((job) => !job.paused);
+      for (const job of needingReview)
+        policy.pause(job, "restart-requires-review");
+      if (needingReview.length)
+        await save(scope, state);
+      clear(scope, "timer");
+      return result({ reason: "restart-requires-review", unresolved: unresolved.length });
+    }
     if (!(state.jobs || []).some(eligible))
       return result();
     if (await goalReserves(scope)) {
@@ -2544,11 +2558,6 @@ ${await policy.buildPrompt(scope.directory, job)}`, delivery: "queue", metadata:
     for (const job of state.jobs || []) {
       if (!eligible(job))
         continue;
-      if (job.v2Run) {
-        policy.pause(job, "restart-requires-review");
-        await save(scope, state);
-        return result({ reason: "restart-requires-review" });
-      }
       if (blocked(job).length)
         continue;
       if (job.watchPaths?.length && await policy.watchChanged(scope.directory, job))
@@ -2630,6 +2639,7 @@ ${await policy.buildPrompt(scope.directory, job)}`, delivery: "queue", metadata:
     const matches = (job, index) => event.name === "loop-clear" || (exactID !== undefined ? job.id === exactID : matchJob(job, target, index));
     // Freeze the selected identities before awaiting a merged state write.
     const selectedIDs = new Set((state.jobs || []).filter(matches).map(job=>job.id));
+    const hadUnresolved = (state.jobs || []).some((job) => job.v2Run);
     let count = 0;
     for (const [index, job] of (state.jobs || []).entries()) {
       if (!selectedIDs.has(job.id)) continue;
@@ -2656,7 +2666,7 @@ ${await policy.buildPrompt(scope.directory, job)}`, delivery: "queue", metadata:
       await save(scope, state);
     }
     await schedule(scope);
-    return result({ accepted: true, count, target });
+    return result({ accepted: true, count, target, releasedReservation: hadUnresolved && !scope.active && !(state.jobs || []).some((job) => job.v2Run) });
   }
   async function onEvent(event) {
     if (disposed)
@@ -4220,7 +4230,7 @@ Use /loop-status for paused/admitted job state.` : HELP;
       const result = await runtime.onEvent(event);
       if (result?.accepted === false)
         throw new Error(result.error || result.blockers?.join(" ") || "Loop command rejected");
-      const shouldWake = result?.job ? result.job.immediate !== false : ["loop-now", "loop-resume"].includes(name);
+      const shouldWake = result?.releasedReservation || (result?.job ? result.job.immediate !== false : ["loop-now", "loop-resume"].includes(name));
       if (result?.accepted && shouldWake)
         await runtime.wake(event);
       return result;

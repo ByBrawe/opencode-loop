@@ -140,7 +140,7 @@ export const OpenCodeLoopNativePlugin = Object.freeze({
       const event = { kind: "command", action: "executed", directory, sessionID, name, arguments: argumentsText }
       const result = await runtime.onEvent(event)
       if (result?.accepted === false) throw new Error(result.error || result.blockers?.join(" ") || "Loop command rejected")
-      const shouldWake = result?.job ? result.job.immediate !== false : ["loop-now", "loop-resume"].includes(name)
+      const shouldWake = result?.releasedReservation || (result?.job ? result.job.immediate !== false : ["loop-now", "loop-resume"].includes(name))
       if (result?.accepted && shouldWake) await runtime.wake(event)
       return result
     }
