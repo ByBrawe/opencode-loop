@@ -259,7 +259,7 @@ function StatusView(ctx,props) {
   function rpcOptions(ref,signal){return {signal,location:{directory:ref.directory,...(ref.workspaceID?{workspaceID:ref.workspaceID}:{})}};}
   function valid(data,ref){return data?.sessionID===ref.id&&data.directory===ref.directory&&typeof data.text==="string";}
   async function getDashboard(ref,signal){
-    const data=await ref.client.rpc(STATUS_RPC).dashboard({sessionID:ref.id},rpcOptions(ref,signal));
+    const data=await withRequestSignal(signal,()=>ref.client.rpc(STATUS_RPC).dashboard({sessionID:ref.id},rpcOptions(ref,signal)));
     if(!valid(data,ref)||data.schemaVersion!==2||!Array.isArray(data.metrics)||!Array.isArray(data.items)||typeof data.token!=="string")throw Error("Invalid dashboard snapshot");
     return data;
   }
@@ -272,7 +272,7 @@ function StatusView(ctx,props) {
     automationExpiry.disabled=busy||!automationReady||automationMode.value!=="every";
   }
   // Enforce cancellation even if a host ignores the request signal.
-  async function withAutomationSignal(signal,fn){
+  async function withRequestSignal(signal,fn){
     if(signal.aborted)throw Error("Request cancelled or timed out");
     let rejectAbort;
     const aborted=new Promise((_,reject)=>{rejectAbort=()=>reject(Error("Request cancelled or timed out"));});
@@ -301,7 +301,7 @@ function StatusView(ctx,props) {
       const controller=new AbortController();automationMutation=controller;
       const timeout=setTimeout(()=>controller.abort(),20000);
       try{
-        const created=await withAutomationSignal(controller.signal,()=>api.create(input,{signal:controller.signal}));
+        const created=await withRequestSignal(controller.signal,()=>api.create(input,{signal:controller.signal}));
         if(!stillCurrent())return;
         if(!created?.id?.startsWith("aut_")||created.sessionID!==ref.id||created.action?.type!=="prompt"||created.action.to?.session!==ref.id)throw Error("Native automation result not confirmed");
         automationName.value="";automationPrompt.value="";
@@ -333,10 +333,10 @@ function StatusView(ctx,props) {
       const controller=new AbortController();automationMutation=controller;
       const timeout=setTimeout(()=>controller.abort(),20000);
       try{
-        const fresh=await withAutomationSignal(controller.signal,()=>api.get({automationID:item.id},{signal:controller.signal}));
+        const fresh=await withRequestSignal(controller.signal,()=>api.get({automationID:item.id},{signal:controller.signal}));
         if(!stillCurrent()||controller.signal.aborted)return;
         if(!fresh||automationIdentity(fresh)!==identity)throw Error(t("Automation changed; refresh and review.","Otomasyon değişti; yenileyip incele."));
-        const result=await withAutomationSignal(controller.signal,()=>api[method]({automationID:item.id},{signal:controller.signal}));
+        const result=await withRequestSignal(controller.signal,()=>api[method]({automationID:item.id},{signal:controller.signal}));
         if(!stillCurrent())return;
         if(controller.signal.aborted||result?.id!==item.id||result?.sessionID!==ref.id||result?.status!==(method==="pause"?"paused":"active"))throw Error(t("Operation result not confirmed; inspect the current state.","İşlem sonucu doğrulanamadı; güncel durumu incele."));
         automationNotice.textContent=t("Native automation updated.","Native otomasyon güncellendi.");
@@ -358,7 +358,7 @@ function StatusView(ctx,props) {
     const active=()=>selected===owner&&current(ref)&&automation.open&&automationPending===controller;
     automationStatus.textContent=t("Loading automations…","Otomasyonlar yükleniyor…");
     try{
-      const list=await withAutomationSignal(controller.signal,()=>api.list({sessionID:ref.id},{signal:controller.signal}));
+      const list=await withRequestSignal(controller.signal,()=>api.list({sessionID:ref.id},{signal:controller.signal}));
       if(!active())return;
       if(controller.signal.aborted||!Array.isArray(list))throw Error("Invalid or timed out automation list");
       const rows=list.filter(item=>item?.sessionID===ref.id&&typeof item.id==="string"&&item.id.startsWith("aut_"));
@@ -404,7 +404,8 @@ function StatusView(ctx,props) {
   const translations={State:"Durum",Requirements:"Gereksinimler",Turns:"Tur",Tokens:"Token",Cost:"Maliyet",Runtime:"Süre",Queued:"Kuyruk",Jobs:"İşler",Runnable:"Çalışabilir",Paused:"Duraklatıldı",Runs:"Çalışma",Failures:"Hata","In flight":"Çalışıyor","More requirements":"Diğer gereksinimler","More jobs":"Diğer işler"};
   const actionLabels={pause:["Pause","Duraklat"],resume:["Resume","Devam et"],clear:["Clear goal","Hedefi sil"],next:["Next goal","Sıradaki hedef"],now:["Run now","Şimdi çalıştır"],stop:["Stop","Durdur"],remove:["Remove reviewed record","İncelenen kaydı kaldır"]};
   function control(label,name,args,danger,expected){
-    const b=button(label,()=>execute(label,name,args,danger,expected),danger?"danger":"");b.dataset.control="1";return b;
+    const owner=selected;
+    const b=button(label,()=>{if(selected===owner&&current(owner))return execute(label,name,args,danger,expected);},danger?"danger":"");b.dataset.control="1";return b;
   }
   function cardFor(item,data){
     const card=el("article","item"),pill=el("span","pill",states[item.status]??item.status);pill.dataset.state=item.status;
@@ -446,6 +447,7 @@ function StatusView(ctx,props) {
     lock();
   }
   function buildForm(){
+  const owner=selected;
   const form=el("form");form.addEventListener("submit",e=>e.preventDefault());
   form.append(el("h3","",t("Create Loop","Loop oluştur")));
   const field=(label,tag,type,placeholder)=>{
@@ -473,6 +475,7 @@ function StatusView(ctx,props) {
   function updateSchedule(){interval.input.disabled=schedule.input.value==="idle";runs.input.disabled=schedule.input.value==="after";}
   schedule.input.addEventListener("change",updateSchedule);updateSchedule();
   const b=button(t("Create Loop","Loop oluştur"),async()=>{
+    if(selected!==owner||!current(owner)||!form.isConnected)return;
     try{
       const text=prompt.input.value.trim().replace(/\s+/g," ");
       const jobName=name.input.value.trim(),file=progress.input.value.trim(),command=verify.input.value.trim();
@@ -511,7 +514,8 @@ function StatusView(ctx,props) {
       try{
         const fresh=await getDashboard(ref,controller.signal);
         if(!stillCurrent()||controller.signal.aborted||!fresh.ready||fresh.token!==expected.token)throw Error(t("State changed; refresh and retry.","Durum değişti; yenileyip tekrar dene."));
-        await ref.client.session.command({sessionID:ref.id,name,text:args,delivery:"steer"},{signal:controller.signal});
+        await withRequestSignal(controller.signal,()=>ref.client.session.command({sessionID:ref.id,name,text:args,delivery:"steer"},{signal:controller.signal}));
+        if(controller.signal.aborted)throw Error("Command response not confirmed");
         if(stillCurrent())notice.textContent=t("Command accepted. Check the updated status; execution may still be pending.","Komut kabul edildi. Durumu kontrol et; çalışma henüz bekliyor olabilir.");
       }finally{clearTimeout(timeout);if(actionController===controller)actionController=undefined;}
     }catch(error){if(stillCurrent())notice.textContent=t("Command not confirmed: ","Komut doğrulanamadı: ")+String(error?.message??error);}
@@ -527,7 +531,7 @@ function StatusView(ctx,props) {
       try{data=await getDashboard(ref,controller.signal);}
       catch(error){
         if(controller.signal.aborted)throw error;
-        const old=await ref.client.rpc(STATUS_RPC).read({sessionID:ref.id},rpcOptions(ref,controller.signal));
+        const old=await withRequestSignal(controller.signal,()=>ref.client.rpc(STATUS_RPC).read({sessionID:ref.id},rpcOptions(ref,controller.signal)));
         if(!valid(old,ref)||old.schemaVersion!==1)throw error;
         data={ready:false,text:old.text,metrics:[],items:[],token:""};
       }
