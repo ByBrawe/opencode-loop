@@ -1547,16 +1547,31 @@ import { randomUUID as randomUUID2 } from "crypto";
 import { createHash } from "crypto";
 import { lstat, readFile } from "fs/promises";
 import path2 from "path";
+async function readCompanionWithDeadline(request) {
+  const controller = new AbortController();
+  let timer;
+  const deadline = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error("Companion ownership query timed out"));
+      controller.abort();
+    }, 3000);
+  });
+  try {
+    return await Promise.race([Promise.resolve().then(() => request(controller.signal)), deadline]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 async function nativeGoalReservesSession(directory, sessionID) {
   const shard = createHash("sha256").update(sessionID).digest("hex").slice(0, 32);
   const root = path2.resolve(directory);
   const parts = [".opencode", "goals", `${shard}.json`];
   let file = root;
   try {
-    for (const part of parts) {
+    for (const [index, part] of parts.entries()) {
       file = path2.join(file, part);
       const info = await lstat(file);
-      if (info.isSymbolicLink())
+      if (info.isSymbolicLink() || (index < 2 ? !info.isDirectory() : !info.isFile() || info.size > 8e6))
         return true;
     }
     const goal = JSON.parse(await readFile(file, "utf8"));
@@ -1604,7 +1619,7 @@ async function nativeOpenCodeGoalReservesSession(ctx, sessionID) {
   if (typeof ctx?.rpc !== "function")
     return true;
   try {
-    const goal = await ctx.rpc(nativeGoalRPC).get({ sessionID });
+    const goal = await readCompanionWithDeadline(signal => ctx.rpc(nativeGoalRPC).get({ sessionID }, { signal }));
     if (goal === null)
       return false;
     if (!goal || typeof goal !== "object" || Array.isArray(goal))
@@ -1619,7 +1634,7 @@ async function nativeOpenCodeGoalReservesSession(ctx, sessionID) {
     if (typeof ctx?.plugin?.list !== "function")
       return expectsBuiltInGoal(ctx?.app?.version);
     try {
-      const response = await ctx.plugin.list();
+      const response = await readCompanionWithDeadline(() => ctx.plugin.list());
       const plugins = Array.isArray(response) ? response : response?.data;
       if (!Array.isArray(plugins))
         return true;
@@ -1635,7 +1650,7 @@ async function byBraweGoalPluginInstalled(ctx) {
   if (typeof ctx?.plugin?.list !== "function")
     return true;
   try {
-    const response = await ctx.plugin.list();
+    const response = await readCompanionWithDeadline(() => ctx.plugin.list());
     const plugins = Array.isArray(response) ? response : response?.data;
     if (!Array.isArray(plugins))
       return true;
