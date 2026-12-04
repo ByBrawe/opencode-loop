@@ -245,6 +245,7 @@ function StatusView(ctx,props) {
     if(actions.childNodes.length)card.append(actions);return card;
   }
   function render(data){
+    const requirementsOpen=cards.querySelector("details")?.open ?? false;
     snapshot=data;metrics.replaceChildren();cards.replaceChildren();output.textContent=data?.text??"";
     if(!data?.ready){connection.textContent=t("Detailed status unavailable; controls disabled.","Ayrıntılı durum alınamadı; kontroller kapalı.");lock();return;}
     connection.textContent=t("Connected · ","Bağlı · ")+new Date().toLocaleTimeString();
@@ -256,7 +257,7 @@ function StatusView(ctx,props) {
     if(!primary.length)cards.append(el("p","sub",t(KIND==="goal"?"No live Goal.":"No Loop jobs.",KIND==="goal"?"Aktif hedef yok.":"Loop işi yok.")));
     const requirements=data.items.filter(i=>i.kind==="requirement");
     if(requirements.length){
-      const section=el("details");section.append(el("summary","",t("Requirements","Gereksinimler")+" ("+requirements.length+")"));
+      const section=el("details");section.open=requirementsOpen;section.append(el("summary","",t("Requirements","Gereksinimler")+" ("+requirements.length+")"));
       for(const item of requirements)section.append(cardFor(item,data));cards.append(section);
     }
     const queue=data.items.filter(i=>i.kind==="queue");
@@ -268,46 +269,60 @@ function StatusView(ctx,props) {
     lock();
   }
   function buildForm(){
-    const form=el("form");form.addEventListener("submit",e=>e.preventDefault());
-    form.append(el("h3","",KIND==="goal"?t("Goal editor","Hedef düzenleyici"):t("Create Loop","Loop oluştur")));
-    const text=el("textarea");text.placeholder=t("Describe the task…","Görevi yaz…");text.maxLength=8000;
-    const select=el("select");
-    for(const option of KIND==="goal"?[["verified",t("Verified","Doğrulamalı")],["continuous",t("Continuous","Sürekli")]]:[["0s",t("Every idle","Her boşta")],["30s","30s"],["1m","1m"],["5m","5m"],["15m","15m"],["1h","1h"]]){
-      const node=el("option","",option[1]);node.value=option[0];select.append(node);
-    }
-    const limit=el("input");limit.type="number";limit.min="1";limit.max="1000";limit.value=KIND==="goal"?"20":"5";
-    const limitLabel=el("label","",KIND==="goal"?t("Maximum turns","Azami tur"):t("Maximum runs","Azami çalışma"));limitLabel.append(limit);
-    const name=el("input");name.placeholder=t("Optional job name","İsteğe bağlı iş adı");name.maxLength=64;
-    form.append(text,select,limitLabel);if(KIND==="loop")form.append(name);
-    const row=el("div","actions");
-    const build=(prefix,label)=>{
-      const b=button(label,async()=>{
-        const task=text.value.trim().replace(/\s+/g," "), count=Number(limit.value);
-        if(!task||task.length>8000||!Number.isInteger(count)||count<1||count>1000){notice.textContent=t("Enter a task and a valid limit.","Görev ve geçerli sınır gir.");return;}
-        let args;
-        if(KIND==="goal"){
-          if(task.startsWith("--")){notice.textContent=t("The objective cannot start with a command option.","Hedef komut seçeneğiyle başlayamaz.");return;}
-          const quoted='"'+task.replace(/\\/g,"\\\\").replace(/"/g,'\\"')+'"';
-          args=(prefix?prefix+" ":"")+"--"+select.value+" --max-turns "+count+" "+quoted;
-        }else{
-          // The current Loop parser recognizes flags even inside quotes.
-          if(/(^|\s)--\S/.test(task)||!/^([A-Za-z0-9_-]{1,64})?$/.test(name.value.trim())){
-            notice.textContent=t("Use plain task text and a simple job name; advanced flags belong in /loop.","Düz görev metni ve basit iş adı kullan; gelişmiş seçenekler /loop içindir.");return;
-          }
-          args=select.value+" --prompt --multi --max-runs "+count+(name.value.trim()?" --name "+name.value.trim():"")+" "+task;
-        }
-        await execute(label,KIND==="goal"?"goalx":"loop",args,false,snapshot);
-      },"primary");b.dataset.control="1";return b;
-    };
-    row.append(build("",t("Create","Oluştur")));
-    if(KIND==="goal")row.append(build("edit",t("Edit","Düzenle")),build("add",t("Queue","Kuyruğa ekle")));
-    form.append(row);formHost.append(form);
+  const form=el("form");form.addEventListener("submit",e=>e.preventDefault());
+  form.append(el("h3","",t("Create Loop","Loop oluştur")));
+  const field=(label,tag,type,placeholder)=>{
+    const wrapper=el("label","",label),input=el(tag);if(type)input.type=type;if(placeholder)input.placeholder=placeholder;input.setAttribute("aria-label",label);wrapper.append(input);return {wrapper,input};
+  };
+  const prompt=field(t("Task","Görev"),"textarea",null,t("Describe the task…","Görevi yaz…"));prompt.input.maxLength=8000;
+  const name=field(t("Optional job name","İsteğe bağlı iş adı"),"input","text");name.input.maxLength=64;
+  const schedule=field(t("Schedule","Zamanlama"),"select"),interval=field(t("Interval","Aralık"),"select");
+  for(const [value,label] of [["idle",t("Every idle","Her boşta")],["immediate",t("Repeat, start now","Tekrarla, hemen başla")],["every",t("Repeat, delayed start","Tekrarla, gecikmeli başla")],["after",t("Run once after delay","Gecikme sonrası bir kez")]]){
+    const option=el("option","",label);option.value=value;schedule.input.append(option);
   }
+  for(const value of ["30s","1m","5m","15m","1h","4h"]){const option=el("option","",value);option.value=value;interval.input.append(option);}
+  const number=(label,max,initial="")=>{
+    const item=field(label,"input","number");item.input.min="1";item.input.max=String(max);item.input.step="1";item.input.value=initial;return item;
+  };
+  const runs=number(t("Maximum runs","Azami çalışma"),1000,"5"),failures=number(t("Maximum failures","Azami hata"),1000),runtime=number(t("Maximum runtime (minutes)","Azami süre (dakika)"),100000);
+  const progress=field(t("Progress file (optional)","İlerleme dosyası (isteğe bağlı)"),"input","text","TASK.md");
+  const checklist=field(t("Stop when checklist is complete","Checklist tamamlanınca dur"),"input","checkbox");
+  const verify=field(t("Optional verification command","İsteğe bağlı doğrulama komutu"),"input","text");
+  const safe=field(t("Safe command heuristic (not a sandbox)","Güvenli komut filtresi (sandbox değil)"),"input","checkbox");safe.input.checked=true;
+  form.append(prompt.wrapper,name.wrapper,schedule.wrapper,interval.wrapper,runs.wrapper);
+  const advanced=el("details");advanced.append(el("summary","",t("Stop conditions and limits","Durma koşulları ve sınırlar")),failures.wrapper,runtime.wrapper,progress.wrapper,checklist.wrapper,verify.wrapper,safe.wrapper,
+    el("p","sub",t("No verification command is run unless you enter one. A delayed job waits for an idle boundary.","Komut girmezsen doğrulama komutu çalıştırılmaz. Gecikmeli iş boşta kalma sınırını bekler.")));
+  form.append(advanced);
+  function updateSchedule(){interval.input.disabled=schedule.input.value==="idle";runs.input.disabled=schedule.input.value==="after";}
+  schedule.input.addEventListener("change",updateSchedule);updateSchedule();
+  const b=button(t("Create Loop","Loop oluştur"),async()=>{
+    try{
+      const text=prompt.input.value.trim().replace(/\s+/g," ");
+      const jobName=name.input.value.trim(),file=progress.input.value.trim(),command=verify.input.value.trim();
+      const unsafeOption=value=>/(^|\s)--\S/.test(value);
+      const quoted=value=>{if(/["\r\n]/.test(value)||unsafeOption(value))throw Error(t("Path/command contains unsupported quotes or flags; use the native slash command.","Dosya/komut desteklenmeyen tırnak veya seçenek içeriyor; native slash komutunu kullan."));return '"'+value+'"';};
+      if(!text||text.length>8000||unsafeOption(text)||!/^([A-Za-z0-9_-]{1,64})?$/.test(jobName))throw Error(t("Use plain task text and a simple job name.","Düz görev metni ve basit iş adı kullan."));
+      const bounded=(item,required=false)=>{const raw=item.input.value.trim();if(!raw&&!required)return undefined;const value=Number(raw);if(!Number.isSafeInteger(value)||value<1||value>Number(item.input.max))throw Error(t("Invalid run or runtime limit.","Geçersiz çalışma veya süre sınırı."));return value;};
+      const mode=schedule.input.value,count=mode==="after"?1:bounded(runs,true);
+      const when=mode==="idle"?"idle":mode==="immediate"?interval.input.value:mode+" "+interval.input.value;
+      const flags=["--prompt","--multi","--no-overlap","--max-runs",String(count)];
+      if(jobName)flags.push("--name",jobName);
+      if(safe.input.checked)flags.push("--safe");
+      const fail=bounded(failures),mins=bounded(runtime);
+      if(fail)flags.push("--max-failures",String(fail));
+      if(mins)flags.push("--max-runtime",String(mins)+"m");
+      if(file)flags.push("--progress-file",quoted(file));
+      if(checklist.input.checked){if(!file)throw Error(t("Checklist stopping requires a progress file.","Checklist durdurma için ilerleme dosyası gerekli."));flags.push("--until-checklist-complete");}
+      if(command)flags.push("--verify",quoted(command),"--pause-on-verify-fail");
+      await execute(t("Create Loop","Loop oluştur"),"loop",when+" "+flags.join(" ")+" "+text,false,snapshot);
+    }catch(err){notice.textContent=String(err?.message??err);}
+  },"primary");b.dataset.control="1";form.append(b);formHost.append(form);
+}
   async function execute(label,name,args,danger,expected){
     const ref=scope();if(actionBusy||!current(ref)||!expected?.ready||!snapshot?.ready)return;
     actionBusy=true;lock();
     try{
-      const ok=await ctx.dialogs.confirm({title:label,description:"/"+name+" "+args+"\n\n"+t("This acts on the selected session. GoalX pause/edit/clear can interrupt current work; commands may incur provider costs.","İşlem seçili oturumu etkiler. GoalX duraklatma/düzenleme/silme mevcut çalışmayı kesebilir; komutlar model ücreti doğurabilir."),confirm:label,danger});
+      const ok=await ctx.dialogs.confirm({title:label,description:"/"+name+" "+args+"\n\n"+t("This acts on the selected session. Commands may start model work or run explicitly configured verification commands; GoalX pause/edit/clear can interrupt current work.","İşlem seçili oturumu etkiler. Model veya açıkça girilen doğrulama komutları çalışabilir. GoalX duraklatma/düzenleme/silme mevcut çalışmayı kesebilir."),confirm:label,danger});
       if(!ok||!current(ref))return;
       const controller=new AbortController();actionController=controller;
       const timeout=setTimeout(()=>controller.abort(),20000);

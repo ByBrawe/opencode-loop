@@ -2592,13 +2592,15 @@ ${await policy.buildPrompt(scope.directory, job)}`, delivery: "queue", metadata:
     }
     if (!["loop-now", "loop-pause", "loop-resume", "loop-stop", "loop-remove", "loop-clear"].includes(event.name))
       return { handled: false };
+    if (event.name === "loop-clear" && target.toLowerCase() !== "all") return result({accepted:false,error:"/loop-clear accepts no job selector; use /loop-stop id:<job-id>."});
     const exactID = target.startsWith("id:") ? target.slice(3) : undefined;
     if (exactID !== undefined && (state.jobs || []).filter(job => job.id === exactID).length !== 1) return result({accepted:false,error:"Selected Loop job no longer exists or its identity is ambiguous."});
     const matches = (job, index) => event.name === "loop-clear" || (exactID !== undefined ? job.id === exactID : matchJob(job, target, index));
+    // Freeze the selected identities before awaiting a merged state write.
+    const selectedIDs = new Set((state.jobs || []).filter(matches).map(job=>job.id));
     let count = 0;
     for (const [index, job] of (state.jobs || []).entries()) {
-      if (!matches(job, index))
-        continue;
+      if (!selectedIDs.has(job.id)) continue;
       count++;
       if (["loop-pause", "loop-stop", "loop-remove", "loop-clear"].includes(event.name)) {
         const stopping = event.name !== "loop-pause";
@@ -2616,11 +2618,10 @@ ${await policy.buildPrompt(scope.directory, job)}`, delivery: "queue", metadata:
     if (state.jobs.some((job) => job.id === scope.active?.jobID && job.paused))
       await cancelPending(scope, state);
     if (["loop-stop", "loop-remove", "loop-clear"].includes(event.name)) {
-      state.jobs = state.jobs.filter((job, index) => !matches(job, index) || scope.active?.jobID === job.id || (job.v2Run && event.name !== "loop-remove"));
-      if (!state.jobs.length)
-        await removeState(scope.directory, scope.sessionID);
-      else
-        await save(scope, state);
+      state.jobs = state.jobs.filter(job => !selectedIDs.has(job.id) || scope.active?.jobID === job.id || (job.v2Run && event.name !== "loop-remove"));
+      // Save through the merge-aware writer, including an empty selection.
+      // Unlinking the shard could erase a concurrently created unrelated job.
+      await save(scope, state);
     }
     await schedule(scope);
     return result({ accepted: true, count, target });
