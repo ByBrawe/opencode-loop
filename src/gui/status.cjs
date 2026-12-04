@@ -210,8 +210,8 @@ function StatusView(ctx,props) {
     if(!session?.id||session.pending||!session.key||!location?.directory||!server?.connected)return undefined;
     return {key:session.key,id:session.id,client:server.client,directory:location.directory,workspaceID:location.workspaceID};
   }
-  const same=(a,b)=>!!a&&!!b&&a.key===b.key&&a.id===b.id&&a.client===b.client&&a.directory===b.directory&&a.workspaceID===b.workspaceID;
-  const current=ref=>!disposed&&same(ref,selected)&&same(ref,scope());
+  const same=(a,b)=>a===b||!!a&&!!b&&a.key===b.key&&a.id===b.id&&a.client===b.client&&a.directory===b.directory&&a.workspaceID===b.workspaceID;
+  const current=ref=>!disposed&&!!ref&&same(ref,selected)&&same(ref,scope());
   function stop(){pending?.abort();pending=undefined;actionController?.abort();if(timer!==undefined)clearInterval(timer);timer=undefined;}
   function rpcOptions(ref,signal){return {signal,location:{directory:ref.directory,...(ref.workspaceID?{workspaceID:ref.workspaceID}:{})}};}
   function valid(data,ref){return data?.sessionID===ref.id&&data.directory===ref.directory&&typeof data.text==="string";}
@@ -221,6 +221,7 @@ function StatusView(ctx,props) {
     return data;
   }
   function lock(){
+    refresh.disabled=disposed||!selected||actionBusy;
     root.querySelectorAll("[data-control]").forEach(n=>{n.disabled=actionBusy||!snapshot?.ready;});
   }
   const translations={State:"Durum",Requirements:"Gereksinimler",Turns:"Tur",Tokens:"Token",Cost:"Maliyet",Runtime:"Süre",Queued:"Kuyruk",Jobs:"İşler",Runnable:"Çalışabilir",Paused:"Duraklatıldı",Runs:"Çalışma",Failures:"Hata","In flight":"Çalışıyor","More requirements":"Diğer gereksinimler","More jobs":"Diğer işler"};
@@ -319,22 +320,26 @@ function StatusView(ctx,props) {
   },"primary");b.dataset.control="1";form.append(b);formHost.append(form);
 }
   async function execute(label,name,args,danger,expected){
-    const ref=scope();if(actionBusy||!current(ref)||!expected?.ready||!snapshot?.ready)return;
+    const ref=scope(), owner=selected;
+    const stillCurrent=()=>selected===owner&&current(ref);
+    if(actionBusy||!stillCurrent()||!expected?.ready||!snapshot?.ready||snapshot.token!==expected.token)return;
+    // Cancel a read started before confirmation; it must not replace the confirmed snapshot.
+    pending?.abort();pending=undefined;
     actionBusy=true;lock();
     try{
       const review=name==="loop-remove"?"\n\n"+t("Review native inbox and history first. Removing an unresolved record does not cancel a native prompt or stop a running tool.","Önce native kuyruk ve geçmişi incele. Belirsiz kaydı kaldırmak native mesajı veya çalışan aracı iptal etmez."):"";
-      const ok=await ctx.dialogs.confirm({title:label,description:"/"+name+" "+args+"\n\n"+t("This acts on the selected session. Commands may start model work or run explicitly configured verification commands; GoalX pause/edit/clear can interrupt current work.","İşlem seçili oturumu etkiler. Model veya açıkça girilen doğrulama komutları çalışabilir. GoalX duraklatma/düzenleme/silme mevcut çalışmayı kesebilir.")+review,confirm:label,danger});
-      if(!ok||!current(ref))return;
+      const ok=await ctx.dialogs.confirm({title:label,description:"/"+name+" "+args+"\n\n"+t("This acts on the selected session. Commands may start model work or run explicitly configured verification commands; Loop commands act on the selected job or create a new one.","İşlem seçili oturumu etkiler. Model veya açıkça girilen doğrulama komutları çalışabilir. Loop komutları seçilen işi etkiler veya yeni iş oluşturur.")+review,confirm:label,danger});
+      if(!ok||!stillCurrent())return;
       const controller=new AbortController();actionController=controller;
       const timeout=setTimeout(()=>controller.abort(),20000);
       try{
         const fresh=await getDashboard(ref,controller.signal);
-        if(!current(ref)||controller.signal.aborted||!fresh.ready||fresh.token!==expected.token)throw Error(t("State changed; refresh and retry.","Durum değişti; yenileyip tekrar dene."));
+        if(!stillCurrent()||controller.signal.aborted||!fresh.ready||fresh.token!==expected.token)throw Error(t("State changed; refresh and retry.","Durum değişti; yenileyip tekrar dene."));
         await ref.client.session.command({sessionID:ref.id,name,text:args,delivery:"steer"},{signal:controller.signal});
-        if(current(ref))notice.textContent=t("Command accepted. Check the updated status; execution may still be pending.","Komut kabul edildi. Durumu kontrol et; çalışma henüz bekliyor olabilir.");
+        if(stillCurrent())notice.textContent=t("Command accepted. Check the updated status; execution may still be pending.","Komut kabul edildi. Durumu kontrol et; çalışma henüz bekliyor olabilir.");
       }finally{clearTimeout(timeout);if(actionController===controller)actionController=undefined;}
-    }catch(error){if(current(ref))notice.textContent=t("Command not confirmed: ","Komut doğrulanamadı: ")+String(error?.message??error);}
-    finally{actionBusy=false;lock();void readStatus();}
+    }catch(error){if(stillCurrent())notice.textContent=t("Command not confirmed: ","Komut doğrulanamadı: ")+String(error?.message??error);}
+    finally{actionBusy=false;if(!disposed){lock();void readStatus();}}
   }
   async function readStatus(){
     if(disposed||pending||actionBusy)return;
@@ -357,7 +362,7 @@ function StatusView(ctx,props) {
   createEffect(()=>{
     const next=scope();if(same(next,selected))return;
     stop();selected=next;snapshot=undefined;metrics.replaceChildren();cards.replaceChildren();formHost.replaceChildren();output.textContent="";notice.textContent="";
-    refresh.disabled=!next;connection.textContent=next?t("Loading…","Yükleniyor…"):t("Waiting for a connected session…","Bağlı oturum bekleniyor…");
+    refresh.disabled=!next||actionBusy;connection.textContent=next?t("Loading…","Yükleniyor…"):t("Waiting for a connected session…","Bağlı oturum bekleniyor…");
     if(next){void readStatus();timer=setInterval(()=>{if(auto.checked)void readStatus();},10000);}
   });
   onCleanup(()=>{disposed=true;stop();});
