@@ -482,3 +482,7 @@ Native verification hardening (unreleased): Loop checks the checklist digest bot
 ### Experimental OpenCode 2.4.4 Desktop status panel (unreleased)
 
 Open `/loop-panel` in the Desktop command palette or choose **Loop** in the session panel menu. The panel uses the existing location-scoped read-only status RPC, shows the selected server's session, aborts obsolete reads after routing changes, and refreshes every 10 seconds while mounted. It does not send prompts, run tools, alter lifecycle state, or require the other ByBrawe plugins. It is a single host-module CommonJS entry; real Desktop/Web host validation is still required. Existing server and TUI command behavior is unchanged.
+
+### Loop Desktop management dashboard (unreleased)
+
+Open `/loop-panel` or select Loop in the session panel menu. The dashboard shows each job, schedule, run and failure counts, pause reason, and confirmed per-job pause/resume/run-now/stop plus a bounded prompt-job creation form. Turkish and English UI labels follow the host locale. Structured status is read-only and refreshes every 10 seconds (can be disabled). An older server falls back to read-only text. Mutations call existing native commands, require confirmation, and re-read the selected session snapshot before dispatch. Command acceptance is not execution completion; commands may use models, and GoalX pause/edit/clear can interrupt a session. This is not an atomic compare-and-swap across the command boundary. Real Desktop validation is pending.

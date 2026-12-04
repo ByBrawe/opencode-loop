@@ -1,13 +1,9 @@
-// Read-only OpenCode 2.4.4 Desktop/Web GUI entry.
-// The host provides its own plugin SDK and Solid runtime. No local filesystem,
-// command execution, prompt admission, or cross-plugin imports.
 "use strict";
-const { Plugin, Panel, Command, MenuItem, Style } = require("@opencode/plugin/gui");
-const { createEffect, onCleanup } = require("solid-js");
-
-const TITLE = "Loop";
-const CLASS = "bybrawe-loop-status";
-const STATUS_RPC = Object.freeze({
+// Host-provided SDK and Solid; no local filesystem or cross-plugin import.
+const { Plugin, Panel, Command, MenuItem, Style }=require("@opencode/plugin/gui");
+const {createEffect,onCleanup}=require("solid-js");
+const TITLE="Loop", KIND="loop", CLASS="bybrawe-loop-status";
+const STATUS_RPC=Object.freeze({
   "id": "bybrawe-opencode-loop-status",
   "methods": {
     "read": {
@@ -51,142 +47,312 @@ const STATUS_RPC = Object.freeze({
           "text"
         ]
       }
+    },
+    "dashboard": {
+      "input": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "sessionID": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          }
+        },
+        "required": [
+          "sessionID"
+        ]
+      },
+      "output": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "schemaVersion": {
+            "type": "integer",
+            "const": 2
+          },
+          "sessionID": {
+            "type": "string",
+            "maxLength": 256
+          },
+          "directory": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string",
+            "maxLength": 4096
+          },
+          "ready": {
+            "type": "boolean"
+          },
+          "token": {
+            "type": "string",
+            "maxLength": 64
+          },
+          "metrics": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "label": {
+                  "type": "string",
+                  "maxLength": 60
+                },
+                "value": {
+                  "type": "string",
+                  "maxLength": 120
+                }
+              },
+              "required": [
+                "label",
+                "value"
+              ]
+            },
+            "maxItems": 10
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "maxLength": 256
+                },
+                "kind": {
+                  "type": "string",
+                  "maxLength": 20
+                },
+                "title": {
+                  "type": "string",
+                  "maxLength": 500
+                },
+                "status": {
+                  "type": "string",
+                  "maxLength": 40
+                },
+                "detail": {
+                  "type": "string",
+                  "maxLength": 500
+                },
+                "meta": {
+                  "type": "string",
+                  "maxLength": 500
+                },
+                "current": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "total": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "actions": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "maxLength": 20
+                  },
+                  "maxItems": 6
+                }
+              },
+              "required": [
+                "id",
+                "kind",
+                "title",
+                "status",
+                "detail",
+                "meta",
+                "current",
+                "total",
+                "actions"
+              ]
+            },
+            "maxItems": 80
+          }
+        },
+        "required": [
+          "schemaVersion",
+          "sessionID",
+          "directory",
+          "text",
+          "ready",
+          "token",
+          "metrics",
+          "items"
+        ]
+      }
     }
   },
   "events": {}
 });
-const css = `
-.${CLASS} { box-sizing:border-box; display:flex; flex-direction:column; gap:12px; height:100%; min-height:0; padding:14px; color:var(--text-base,inherit); }
-.${CLASS} header { display:flex; align-items:center; justify-content:space-between; gap:8px; }
-.${CLASS} h2 { margin:0; font-size:14px; font-weight:600; }
-.${CLASS} button { font:inherit; cursor:pointer; padding:5px 10px; border:1px solid var(--border-base,#666); border-radius:6px; background:transparent; color:inherit; }
-.${CLASS} pre { flex:1; min-height:0; overflow:auto; white-space:pre-wrap; overflow-wrap:anywhere; margin:0; line-height:1.65; font-size:12px; user-select:text; }
-.${CLASS} small { opacity:.7; }
-`;
-
-function StatusView(ctx, props) {
-  const root = document.createElement("section");
-  root.className = CLASS;
-  const header = document.createElement("header");
-  const heading = document.createElement("h2");
-  heading.textContent = TITLE;
-  const refresh = document.createElement("button");
-  refresh.type = "button";
-  refresh.textContent = "Refresh";
-  header.append(heading, refresh);
-  const output = document.createElement("pre");
-  output.setAttribute("role", "status");
-  output.setAttribute("aria-live", "polite");
-  const note = document.createElement("small");
-  note.textContent = "Read-only status from the session's OpenCode server. No model calls.";
-  root.append(header, output, note);
-
-  let disposed = false;
-  let pending;
-  let timer;
-  let selected;
-  function scope() {
-    const session = props.session;
-    const location = session?.location;
-    const server = session?.server;
-    if (!session?.id || session.pending || !session.key || !location?.directory || !server?.connected) return undefined;
-    return {
-      key: session.key, id: session.id, client: server.client,
-      directory: location.directory, workspaceID: location.workspaceID,
+const css="\n.bybrawe-loop-status {box-sizing:border-box;height:100%;overflow:auto;padding:14px;color:var(--text-base,inherit);font-size:12px}\n.bybrawe-loop-status *{box-sizing:border-box}.bybrawe-loop-status h2{font-size:16px;margin:0}.bybrawe-loop-status h3{font-size:12px;margin:12px 0 6px}\n.bybrawe-loop-status header,.bybrawe-loop-status .actions{display:flex;gap:6px;align-items:center;flex-wrap:wrap}.bybrawe-loop-status header{justify-content:space-between}\n.bybrawe-loop-status button,.bybrawe-loop-status input,.bybrawe-loop-status textarea,.bybrawe-loop-status select{font:inherit;color:inherit;background:var(--surface-raised,transparent);border:1px solid var(--border-base,#777);border-radius:6px;padding:7px 9px}\n.bybrawe-loop-status button{cursor:pointer}.bybrawe-loop-status button:disabled{opacity:.45;cursor:default}.bybrawe-loop-status .primary{border-color:var(--text-accent,#6499e8)}.bybrawe-loop-status .danger{border-color:var(--text-error,#c96767)}\n.bybrawe-loop-status .metrics{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px;margin:12px 0}\n.bybrawe-loop-status .metric,.bybrawe-loop-status .item,.bybrawe-loop-status form{border:1px solid var(--border-base,#777);border-radius:9px;padding:10px;margin-bottom:7px}\n.bybrawe-loop-status .metric strong{display:block;font-size:17px;overflow-wrap:anywhere;margin-top:4px}.bybrawe-loop-status .sub{opacity:.75;overflow-wrap:anywhere}\n.bybrawe-loop-status .item strong{display:block;margin:5px 0;white-space:pre-wrap;overflow-wrap:anywhere}.bybrawe-loop-status .item p{white-space:pre-wrap;overflow-wrap:anywhere;margin:5px 0}\n.bybrawe-loop-status .pill{display:inline-block;padding:3px 6px;border-radius:5px;border:1px solid var(--border-base,#666);font-size:11px}\n.bybrawe-loop-status .pill[data-state=active],.bybrawe-loop-status .pill[data-state=proven],.bybrawe-loop-status .pill[data-state=completed],.bybrawe-loop-status .pill[data-state=runnable]{color:var(--text-success,#5dba82)}\n.bybrawe-loop-status .pill[data-state=paused],.bybrawe-loop-status .pill[data-state=waiting_user],.bybrawe-loop-status .pill[data-state=in-flight]{color:var(--text-warning,#dca755)}\n.bybrawe-loop-status .pill[data-state=failed],.bybrawe-loop-status .pill[data-state=blocked]{color:var(--text-error,#e66c6c)}\n.bybrawe-loop-status progress{width:100%;height:8px;accent-color:var(--text-accent,#6499e8)}.bybrawe-loop-status textarea{width:100%;min-height:80px;resize:vertical;display:block;margin:6px 0}\n.bybrawe-loop-status form label{display:block;margin:6px 0}.bybrawe-loop-status form input[type=number]{width:85px;margin-left:8px}.bybrawe-loop-status pre{white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.6;user-select:text}.bybrawe-loop-status details{margin:10px 0}.bybrawe-loop-status summary{cursor:pointer}\n";
+function StatusView(ctx,props) {
+  const tr=()=>String(ctx.locale?.locale?.()??"").toLowerCase().startsWith("tr");
+  const t=(en,tu)=>tr()?tu:en;
+  const el=(tag,cls,text)=>{const n=document.createElement(tag);if(cls)n.className=cls;if(text!==undefined)n.textContent=text;return n;};
+  const button=(label,fn,cls)=>{const n=el("button",cls,label);n.type="button";n.addEventListener("click",()=>void fn());return n;};
+  const root=el("section",CLASS);
+  const header=el("header");const refresh=button(t("Refresh","Yenile"),()=>readStatus());
+  header.append(el("h2","",TITLE),refresh);
+  const connection=el("p","sub"), metrics=el("div","metrics"), cards=el("div"), formHost=el("div");
+  const raw=el("details");raw.append(el("summary","",t("Raw server status","Ham sunucu durumu")));const output=el("pre");raw.append(output);
+  const notice=el("p","sub");notice.setAttribute("role","status");
+  const footer=el("small","sub",t("Status reads use no model. Confirmed native commands can start work.","Durum sorguları model kullanmaz. Onaylanan native komutlar çalışma başlatabilir."));
+  const auto=el("input");auto.type="checkbox";auto.checked=true;
+  const autoLabel=el("label","sub");autoLabel.append(auto,document.createTextNode(t(" Auto refresh"," Otomatik yenile")));
+  root.append(header,autoLabel,connection,metrics,cards,formHost,raw,notice,footer);
+  let disposed=false,pending,timer,selected,snapshot,actionBusy=false,actionController;
+  function scope(){
+    const session=props.session, location=session?.location, server=session?.server;
+    if(!session?.id||session.pending||!session.key||!location?.directory||!server?.connected)return undefined;
+    return {key:session.key,id:session.id,client:server.client,directory:location.directory,workspaceID:location.workspaceID};
+  }
+  const same=(a,b)=>!!a&&!!b&&a.key===b.key&&a.id===b.id&&a.client===b.client&&a.directory===b.directory&&a.workspaceID===b.workspaceID;
+  const current=ref=>!disposed&&same(ref,selected)&&same(ref,scope());
+  function stop(){pending?.abort();pending=undefined;actionController?.abort();if(timer!==undefined)clearInterval(timer);timer=undefined;}
+  function rpcOptions(ref,signal){return {signal,location:{directory:ref.directory,...(ref.workspaceID?{workspaceID:ref.workspaceID}:{})}};}
+  function valid(data,ref){return data?.sessionID===ref.id&&data.directory===ref.directory&&typeof data.text==="string";}
+  async function getDashboard(ref,signal){
+    const data=await ref.client.rpc(STATUS_RPC).dashboard({sessionID:ref.id},rpcOptions(ref,signal));
+    if(!valid(data,ref)||data.schemaVersion!==2||!Array.isArray(data.metrics)||!Array.isArray(data.items)||typeof data.token!=="string")throw Error("Invalid dashboard snapshot");
+    return data;
+  }
+  function lock(){
+    root.querySelectorAll("[data-control]").forEach(n=>{n.disabled=actionBusy||!snapshot?.ready;});
+  }
+  const translations={State:"Durum",Requirements:"Gereksinimler",Turns:"Tur",Tokens:"Token",Cost:"Maliyet",Runtime:"Süre",Queued:"Kuyruk",Jobs:"İşler",Runnable:"Çalışabilir",Paused:"Duraklatıldı",Runs:"Çalışma",Failures:"Hata","In flight":"Çalışıyor","More requirements":"Diğer gereksinimler","More jobs":"Diğer işler"};
+  const actionLabels={pause:["Pause","Duraklat"],resume:["Resume","Devam et"],clear:["Clear goal","Hedefi sil"],next:["Next goal","Sıradaki hedef"],now:["Run now","Şimdi çalıştır"],stop:["Stop / remove","Durdur / kaldır"]};
+  function control(label,name,args,danger,expected){
+    const b=button(label,()=>execute(label,name,args,danger,expected),danger?"danger":"");b.dataset.control="1";return b;
+  }
+  function cardFor(item,data){
+    const card=el("article","item"),pill=el("span","pill",item.status);pill.dataset.state=item.status;
+    card.append(pill,el("strong","",item.title));
+    if(item.meta)card.append(el("p","sub",item.meta));if(item.detail)card.append(el("p","",item.detail));
+    if(item.total>0){const bar=el("progress");bar.max=item.total;bar.value=Math.min(item.total,item.current);bar.setAttribute("aria-label",t("Recorded progress","Kayıtlı ilerleme"));card.append(bar,el("p","sub",item.current+" / "+item.total));}
+    const actions=el("div","actions");
+    for(const action of item.actions??[]){
+      if(!Object.hasOwn(actionLabels,action))continue;
+      if(KIND==="goal"&&!["pause","resume","clear"].includes(action))continue;
+      if(KIND==="loop"&&!["pause","resume","now","stop"].includes(action))continue;
+      if(KIND==="loop"&&!/^[A-Za-z0-9_.-]{1,80}$/.test(item.id))continue;
+      const label=t(...actionLabels[action]), name=KIND==="goal"?"goalx":"loop-"+action,args=KIND==="goal"?action:"id:"+item.id;
+      actions.append(control(label,name,args,["clear","stop","pause"].includes(action),data));
+    }
+    if(actions.childNodes.length)card.append(actions);return card;
+  }
+  function render(data){
+    snapshot=data;metrics.replaceChildren();cards.replaceChildren();output.textContent=data?.text??"";
+    if(!data?.ready){connection.textContent=t("Detailed status unavailable; controls disabled.","Ayrıntılı durum alınamadı; kontroller kapalı.");lock();return;}
+    connection.textContent=t("Connected · ","Bağlı · ")+new Date().toLocaleTimeString();
+    for(const metric of data.metrics.slice(0,10)){
+      const box=el("div","metric");box.append(el("span","sub",tr()?translations[metric.label]??metric.label:metric.label),el("strong","",metric.value));metrics.append(box);
+    }
+    const primary=data.items.filter(i=>i.kind===(KIND==="goal"?"goal":"job"));
+    for(const item of primary)cards.append(cardFor(item,data));
+    if(!primary.length)cards.append(el("p","sub",t(KIND==="goal"?"No live Goal.":"No Loop jobs.",KIND==="goal"?"Aktif hedef yok.":"Loop işi yok.")));
+    const requirements=data.items.filter(i=>i.kind==="requirement");
+    if(requirements.length){
+      const section=el("details");section.append(el("summary","",t("Requirements","Gereksinimler")+" ("+requirements.length+")"));
+      for(const item of requirements)section.append(cardFor(item,data));cards.append(section);
+    }
+    const queue=data.items.filter(i=>i.kind==="queue");
+    if(queue.length){
+      cards.append(el("h3","",t("Goal queue","Hedef kuyruğu")));for(const item of queue)cards.append(cardFor(item,data));
+      if(!primary.length||primary[0].status==="completed")cards.append(control(t(...actionLabels.next),"goalx","next",false,data));
+    }
+    if(!formHost.firstChild)buildForm();
+    lock();
+  }
+  function buildForm(){
+    const form=el("form");form.addEventListener("submit",e=>e.preventDefault());
+    form.append(el("h3","",KIND==="goal"?t("Goal editor","Hedef düzenleyici"):t("Create Loop","Loop oluştur")));
+    const text=el("textarea");text.placeholder=t("Describe the task…","Görevi yaz…");text.maxLength=8000;
+    const select=el("select");
+    for(const option of KIND==="goal"?[["verified",t("Verified","Doğrulamalı")],["continuous",t("Continuous","Sürekli")]]:[["0s",t("Every idle","Her boşta")],["30s","30s"],["1m","1m"],["5m","5m"],["15m","15m"],["1h","1h"]]){
+      const node=el("option","",option[1]);node.value=option[0];select.append(node);
+    }
+    const limit=el("input");limit.type="number";limit.min="1";limit.max="1000";limit.value=KIND==="goal"?"20":"5";
+    const limitLabel=el("label","",KIND==="goal"?t("Maximum turns","Azami tur"):t("Maximum runs","Azami çalışma"));limitLabel.append(limit);
+    const name=el("input");name.placeholder=t("Optional job name","İsteğe bağlı iş adı");name.maxLength=64;
+    form.append(text,select,limitLabel);if(KIND==="loop")form.append(name);
+    const row=el("div","actions");
+    const build=(prefix,label)=>{
+      const b=button(label,async()=>{
+        const task=text.value.trim().replace(/\s+/g," "), count=Number(limit.value);
+        if(!task||task.length>8000||!Number.isInteger(count)||count<1||count>1000){notice.textContent=t("Enter a task and a valid limit.","Görev ve geçerli sınır gir.");return;}
+        let args;
+        if(KIND==="goal"){
+          if(task.startsWith("--")){notice.textContent=t("The objective cannot start with a command option.","Hedef komut seçeneğiyle başlayamaz.");return;}
+          const quoted='"'+task.replace(/\\/g,"\\\\").replace(/"/g,'\\"')+'"';
+          args=(prefix?prefix+" ":"")+"--"+select.value+" --max-turns "+count+" "+quoted;
+        }else{
+          // The current Loop parser recognizes flags even inside quotes.
+          if(/(^|\s)--\S/.test(task)||!/^([A-Za-z0-9_-]{1,64})?$/.test(name.value.trim())){
+            notice.textContent=t("Use plain task text and a simple job name; advanced flags belong in /loop.","Düz görev metni ve basit iş adı kullan; gelişmiş seçenekler /loop içindir.");return;
+          }
+          args=select.value+" --prompt --multi --max-runs "+count+(name.value.trim()?" --name "+name.value.trim():"")+" "+task;
+        }
+        await execute(label,KIND==="goal"?"goalx":"loop",args,false,snapshot);
+      },"primary");b.dataset.control="1";return b;
     };
+    row.append(build("",t("Create","Oluştur")));
+    if(KIND==="goal")row.append(build("edit",t("Edit","Düzenle")),build("add",t("Queue","Kuyruğa ekle")));
+    form.append(row);formHost.append(form);
   }
-  function same(a, b) {
-    return !!a && !!b && a.key === b.key && a.id === b.id && a.client === b.client &&
-      a.directory === b.directory && a.workspaceID === b.workspaceID;
+  async function execute(label,name,args,danger,expected){
+    const ref=scope();if(actionBusy||!current(ref)||!expected?.ready||!snapshot?.ready)return;
+    actionBusy=true;lock();
+    try{
+      const ok=await ctx.dialogs.confirm({title:label,description:"/"+name+" "+args+"\n\n"+t("This acts on the selected session. GoalX pause/edit/clear can interrupt current work; commands may incur provider costs.","İşlem seçili oturumu etkiler. GoalX duraklatma/düzenleme/silme mevcut çalışmayı kesebilir; komutlar model ücreti doğurabilir."),confirm:label,danger});
+      if(!ok||!current(ref))return;
+      const controller=new AbortController();actionController=controller;
+      const timeout=setTimeout(()=>controller.abort(),20000);
+      try{
+        const fresh=await getDashboard(ref,controller.signal);
+        if(!current(ref)||controller.signal.aborted||!fresh.ready||fresh.token!==expected.token)throw Error(t("State changed; refresh and retry.","Durum değişti; yenileyip tekrar dene."));
+        await ref.client.session.command({sessionID:ref.id,name,text:args,delivery:"steer"},{signal:controller.signal});
+        if(current(ref))notice.textContent=t("Command accepted. Check the updated status; execution may still be pending.","Komut kabul edildi. Durumu kontrol et; çalışma henüz bekliyor olabilir.");
+      }finally{clearTimeout(timeout);if(actionController===controller)actionController=undefined;}
+    }catch(error){if(current(ref))notice.textContent=t("Command not confirmed: ","Komut doğrulanamadı: ")+String(error?.message??error);}
+    finally{actionBusy=false;lock();void readStatus();}
   }
-  function stop() {
-    pending?.abort();
-    pending = undefined;
-    if (timer !== undefined) clearInterval(timer);
-    timer = undefined;
-  }
-  async function read() {
-    if (disposed || pending) return;
-    const ref = scope();
-    if (!same(ref, selected)) return;
-    if (typeof ref.client?.rpc !== "function") {
-      output.textContent = "This OpenCode server does not expose the status RPC.";
-      return;
-    }
-    const controller = new AbortController();
-    pending = controller;
-    const timeout = setTimeout(() => controller.abort(), 8000);
-    const valid = () => !disposed && pending === controller && same(ref, scope()) && same(ref, selected);
-    try {
-      const result = await ref.client.rpc(STATUS_RPC).read(
-        { sessionID: ref.id },
-        { signal: controller.signal, location: { directory: ref.directory, ...(ref.workspaceID ? { workspaceID: ref.workspaceID } : {}) } }
-      );
-      if (!valid() || controller.signal.aborted) return;
-      if (result?.schemaVersion !== 1 || result.sessionID !== ref.id ||
-          result.directory !== ref.directory || typeof result.text !== "string") {
-        output.textContent = "Status response did not match the selected session location.";
-        return;
+  async function readStatus(){
+    if(disposed||pending||actionBusy)return;
+    const ref=scope();if(!current(ref))return;
+    const controller=new AbortController();pending=controller;const timeout=setTimeout(()=>controller.abort(),8000);
+    const isCurrent=()=>current(ref)&&pending===controller;
+    try{
+      let data;
+      try{data=await getDashboard(ref,controller.signal);}
+      catch(error){
+        if(controller.signal.aborted)throw error;
+        const old=await ref.client.rpc(STATUS_RPC).read({sessionID:ref.id},rpcOptions(ref,controller.signal));
+        if(!valid(old,ref)||old.schemaVersion!==1)throw error;
+        data={ready:false,text:old.text,metrics:[],items:[],token:""};
       }
-      output.textContent = result.text.slice(0, 4096);
-    } catch {
-      if (valid()) output.textContent = controller.signal.aborted
-        ? "Status request timed out. Refresh to retry."
-        : TITLE + " server status unavailable. Check that the matching server plugin is installed and active.";
-    } finally {
-      clearTimeout(timeout);
-      if (pending === controller) pending = undefined;
-    }
+      if(isCurrent()&&!controller.signal.aborted)render(data);
+    }catch{if(isCurrent()){render(null);connection.textContent=t("Server status unavailable. Check the matching plugin.","Sunucu durumu alınamadı. Eklentiyi kontrol et.");}}
+    finally{clearTimeout(timeout);if(pending===controller)pending=undefined;}
   }
-  refresh.addEventListener("click", () => { void read(); });
-  createEffect(() => {
-    const next = scope();
-    if (same(next, selected)) return;
-    stop();
-    selected = next;
-    if (!next) {
-      output.textContent = "Waiting for a connected session and its workspace location.";
-      refresh.disabled = true;
-      return;
-    }
-    refresh.disabled = false;
-    output.textContent = "Loading server status...";
-    void read();
-    timer = setInterval(() => { void read(); }, 10000);
+  createEffect(()=>{
+    const next=scope();if(same(next,selected))return;
+    stop();selected=next;snapshot=undefined;metrics.replaceChildren();cards.replaceChildren();formHost.replaceChildren();output.textContent="";notice.textContent="";
+    refresh.disabled=!next;connection.textContent=next?t("Loading…","Yükleniyor…"):t("Waiting for a connected session…","Bağlı oturum bekleniyor…");
+    if(next){void readStatus();timer=setInterval(()=>{if(auto.checked)void readStatus();},10000);}
   });
-  onCleanup(() => { disposed = true; stop(); });
+  onCleanup(()=>{disposed=true;stop();});
   return root;
 }
-
-const definition = Plugin.define({
-  setup(ctx) {
-    const tab = { id: "status", title: TITLE, closable: "compact", fallback: true };
-    const open = () => {
-      const session = ctx.sessions.current();
-      if (!session) {
-        ctx.toast.show({ title: TITLE, description: "Open an existing session first.", variant: "info" });
-        return;
-      }
-      ctx.layout.open(`${ctx.id}:status`, session, { tab: "select" });
-    };
-    ctx.add(Style, css);
-    ctx.add(Panel, {
-      id: "status", region: "side", width: 340,
-      list: (input) => input.open.includes("status") ? [tab] : [],
-      render: (props) => StatusView(ctx, props),
-      mobile: { title: TITLE, kind: "menu", order: 46 },
-    });
-    ctx.add(Command, {
-      id: "status.open", title: "Open " + TITLE + " status",
-      group: TITLE, section: "session", featured: true,
-      slash: { name: "loop-panel" }, run: open,
-    });
-    ctx.add(MenuItem, () => {
-      const session = ctx.sessions.current();
-      return { menu: "session.panel", id: "status.open", title: TITLE,
-        opened: !!session && ctx.layout.state(`${ctx.id}:status`, session) !== "closed", run: open };
-    });
-  },
-});
-
-module.exports = { default: definition };
+const definition = Plugin.define({ setup(ctx) {
+  const tab={id:"status",title:TITLE,closable:"compact",fallback:true};
+  const open=()=>{const session=ctx.sessions.current();if(!session){ctx.toast.show({title:TITLE,description:"Open an existing session first.",variant:"info"});return;}ctx.layout.open(ctx.id+":status",session,{tab:"select"});};
+  ctx.add(Style,css);
+  ctx.add(Panel,{id:"status",region:"side",width:410,list:input=>input.open.includes("status")?[tab]:[],render:props=>StatusView(ctx,props),mobile:{title:TITLE,kind:"menu",order:46}});
+  ctx.add(Command,{id:"status.open",title:"Open "+TITLE+" dashboard",group:TITLE,section:"session",featured:true,slash:{name:"loop-panel"},run:open});
+  ctx.add(MenuItem,()=>{const session=ctx.sessions.current();return {menu:"session.panel",id:"status.open",title:TITLE,opened:!!session&&ctx.layout.state(ctx.id+":status",session)!=="closed",run:open};});
+}});
+module.exports={default:definition};

@@ -367,7 +367,9 @@ export function createNativeLoopRuntime(options = {}) {
       return result({ accepted: true, status })
     }
     if (!["loop-now", "loop-pause", "loop-resume", "loop-stop", "loop-remove", "loop-clear"].includes(event.name)) return { handled: false }
-    const matches = (job, index) => event.name === "loop-clear" || matchJob(job, target, index)
+    const exactID = target.startsWith("id:") ? target.slice(3) : undefined
+    if (exactID !== undefined && (state.jobs || []).filter(job => job.id === exactID).length !== 1) return result({accepted:false,error:"Selected Loop job no longer exists or its identity is ambiguous."})
+    const matches = (job, index) => event.name === "loop-clear" || (exactID !== undefined ? job.id === exactID : matchJob(job, target, index))
     let count = 0
     for (const [index, job] of (state.jobs || []).entries()) {
       if (!matches(job, index)) continue

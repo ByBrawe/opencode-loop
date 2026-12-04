@@ -1,4 +1,6 @@
 import path from "node:path"
+import { createHash as dashboardHash } from "node:crypto"
+import { jobRunnable, scheduleDescription, scheduleState } from "../runtime/schedule-policy.js"
 import { peekState } from "../core/state.js"
 import { LoopStatusRpc } from "../status-rpc.js"
 import { formatLoopSidebar } from "../tui/format.js"
@@ -11,6 +13,29 @@ const CONTROL_CHARS = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g
 
 // Presentation only. This handler never dispatches work, never mutates Loop
 // state and never takes continuation ownership of the session it reports.
+function createHashForDashboard(value) { return dashboardHash("sha256").update(value).digest("hex"); }
+function loopSnapshot(state,now) {
+  const clean=(v,n=500)=>String(v??"").replace(/[\u0000-\u001f\u007f-\u009f]/g," ").trim().slice(0,n);
+  const n=v=>Math.max(0,Math.min(Number.MAX_SAFE_INTEGER,Math.floor(Number(v)||0)));
+  const jobs=state.jobs.filter(j=>j&&typeof j==="object");
+  const counts=new Map();
+  for(const j of jobs)counts.set(j.id,(counts.get(j.id)||0)+1);
+  const metrics=[{label:"Jobs",value:String(jobs.length)},{label:"Runnable",value:String(jobs.filter(jobRunnable).length)},{label:"Paused",value:String(jobs.filter(j=>j.paused).length)},{label:"In flight",value:String(jobs.filter(j=>j.v2Run).length)},{label:"Runs",value:String(jobs.reduce((a,j)=>a+n(j.runCount),0))},{label:"Failures",value:String(jobs.reduce((a,j)=>a+n(j.failureCount),0))}];
+  if(jobs.length>80)metrics.push({label:"More jobs",value:String(jobs.length-80)});
+  const items=jobs.slice(0,80).map(j=>{
+    const id=clean(j.id,256), valid=/^[A-Za-z0-9_.-]{1,80}$/.test(id)&&id===j.id&&counts.get(j.id)===1;
+    const status=j.paused?"paused":j.v2Run?"in-flight":jobRunnable(j)?"runnable":"stopped";
+    const actions=valid?["stop"]:[];
+    if(valid&&!j.v2Run&&j.enabled!==false){
+      if(j.paused)actions.unshift("resume");else if(jobRunnable(j))actions.unshift("pause","now");
+    }else if(valid&&j.v2Run&&!j.paused)actions.unshift("pause");
+    const kind=clean(j.kind||"prompt",20);
+    return {id,kind:"job",title:clean(j.name||id),status,detail:clean(j.pauseReason||j.lastFailureReason||(kind==="prompt"?j.action:"")||""),meta:clean(kind+" · "+scheduleDescription(j)+" · "+scheduleState(j,now)+" · runs "+n(j.runCount)+" · failures "+n(j.failureCount)+(j.v2Run?" · "+j.v2Run.status:"")),current:n(j.runCount),total:n(j.maxRuns),actions};
+  });
+  // Token only represents the state relevant to selection/commands, not the ticking due countdown.
+  const token=createHashForDashboard(JSON.stringify(jobs.map(j=>[j.id,j.name,j.enabled,j.paused,j.runCount,j.v2Run?.id,j.maxRuns,j.lastRunAt,j.action,j.kind,j.intervalMs])));
+  return {ready:true,token,metrics,items};
+}
 export async function registerLoopStatusRpc(ctx) {
   // Historical prototype hosts remain usable for lifecycle tests; their
   // missing RPC is not emulated by client-local filesystem reads.
@@ -22,8 +47,7 @@ export async function registerLoopStatusRpc(ctx) {
   let closed = false
   let disposal
 
-  const registration = await ctx.rpc.register(LoopStatusRpc, {
-    read: async (input, context) => {
+  const resolve = async (input, context) => {
       const request = record(input)
       const sessionID = request?.sessionID
       if (
@@ -52,6 +76,11 @@ export async function registerLoopStatusRpc(ctx) {
       }
       if ((location?.workspaceID ?? "") !== (ctx?.location?.workspaceID ?? "")) throw unavailable()
 
+      return { sessionID, actual };
+  };
+  const registration = await ctx.rpc.register(LoopStatusRpc, {
+    read: async (input, context) => {
+      const {sessionID,actual}=await resolve(input,context);
       let text
       try {
         const state = await peekState(actual, sessionID)
@@ -63,6 +92,17 @@ export async function registerLoopStatusRpc(ctx) {
       }
       text = text.replace(CONTROL_CHARS, "").slice(0, 4096)
       return { schemaVersion: 1, sessionID, directory: actual, text }
+    },
+    dashboard: async (input, context) => {
+      const {sessionID,actual}=await resolve(input,context);
+      let snapshot, text;
+      try {
+        const state=await peekState(actual,sessionID);
+        snapshot=loopSnapshot(state,Date.now());
+        text=formatLoopSidebar(state,Date.now());
+      }catch{snapshot={ready:false,token:"",metrics:[],items:[]};text="Loop storage unavailable";}
+      if(closed||context?.signal?.aborted)throw unavailable();
+      return {schemaVersion:2,sessionID,directory:actual,text:text.replace(CONTROL_CHARS,"").slice(0,4096),...snapshot};
     },
   })
 

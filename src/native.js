@@ -2589,7 +2589,9 @@ ${await policy.buildPrompt(scope.directory, job)}`, delivery: "queue", metadata:
     }
     if (!["loop-now", "loop-pause", "loop-resume", "loop-stop", "loop-remove", "loop-clear"].includes(event.name))
       return { handled: false };
-    const matches = (job, index) => event.name === "loop-clear" || matchJob(job, target, index);
+    const exactID = target.startsWith("id:") ? target.slice(3) : undefined;
+    if (exactID !== undefined && (state.jobs || []).filter(job => job.id === exactID).length !== 1) return result({accepted:false,error:"Selected Loop job no longer exists or its identity is ambiguous."});
+    const matches = (job, index) => event.name === "loop-clear" || (exactID !== undefined ? job.id === exactID : matchJob(job, target, index));
     let count = 0;
     for (const [index, job] of (state.jobs || []).entries()) {
       if (!matches(job, index))
@@ -3468,6 +3470,143 @@ function assertNoReservedErrors(definition) {
 var LoopStatusRpc = Object.freeze({
   id: "bybrawe-opencode-loop-status",
   methods: Object.freeze({
+    dashboard: Object.freeze({
+      "input": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "sessionID": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          }
+        },
+        "required": [
+          "sessionID"
+        ]
+      },
+      "output": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "schemaVersion": {
+            "type": "integer",
+            "const": 2
+          },
+          "sessionID": {
+            "type": "string",
+            "maxLength": 256
+          },
+          "directory": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string",
+            "maxLength": 4096
+          },
+          "ready": {
+            "type": "boolean"
+          },
+          "token": {
+            "type": "string",
+            "maxLength": 64
+          },
+          "metrics": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "label": {
+                  "type": "string",
+                  "maxLength": 60
+                },
+                "value": {
+                  "type": "string",
+                  "maxLength": 120
+                }
+              },
+              "required": [
+                "label",
+                "value"
+              ]
+            },
+            "maxItems": 10
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "maxLength": 256
+                },
+                "kind": {
+                  "type": "string",
+                  "maxLength": 20
+                },
+                "title": {
+                  "type": "string",
+                  "maxLength": 500
+                },
+                "status": {
+                  "type": "string",
+                  "maxLength": 40
+                },
+                "detail": {
+                  "type": "string",
+                  "maxLength": 500
+                },
+                "meta": {
+                  "type": "string",
+                  "maxLength": 500
+                },
+                "current": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "total": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "actions": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "maxLength": 20
+                  },
+                  "maxItems": 6
+                }
+              },
+              "required": [
+                "id",
+                "kind",
+                "title",
+                "status",
+                "detail",
+                "meta",
+                "current",
+                "total",
+                "actions"
+              ]
+            },
+            "maxItems": 80
+          }
+        },
+        "required": [
+          "schemaVersion",
+          "sessionID",
+          "directory",
+          "text",
+          "ready",
+          "token",
+          "metrics",
+          "items"
+        ]
+      }
+    }),
     read: Object.freeze({
       input: Object.freeze({
         type: "object",
@@ -3670,6 +3809,30 @@ function jobKindLabel(job) {
 var unavailable2 = () => new Error("Loop status is unavailable for this session location.");
 var record3 = (value) => value !== null && typeof value === "object" && !Array.isArray(value) ? value : undefined;
 var CONTROL_CHARS = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g;
+import { createHash as dashboardHash } from "node:crypto";
+function createHashForDashboard(value) { return dashboardHash("sha256").update(value).digest("hex"); }
+function loopSnapshot(state,now) {
+  const clean=(v,n=500)=>String(v??"").replace(/[\u0000-\u001f\u007f-\u009f]/g," ").trim().slice(0,n);
+  const n=v=>Math.max(0,Math.min(Number.MAX_SAFE_INTEGER,Math.floor(Number(v)||0)));
+  const jobs=state.jobs.filter(j=>j&&typeof j==="object");
+  const counts=new Map();
+  for(const j of jobs)counts.set(j.id,(counts.get(j.id)||0)+1);
+  const metrics=[{label:"Jobs",value:String(jobs.length)},{label:"Runnable",value:String(jobs.filter(jobRunnable).length)},{label:"Paused",value:String(jobs.filter(j=>j.paused).length)},{label:"In flight",value:String(jobs.filter(j=>j.v2Run).length)},{label:"Runs",value:String(jobs.reduce((a,j)=>a+n(j.runCount),0))},{label:"Failures",value:String(jobs.reduce((a,j)=>a+n(j.failureCount),0))}];
+  if(jobs.length>80)metrics.push({label:"More jobs",value:String(jobs.length-80)});
+  const items=jobs.slice(0,80).map(j=>{
+    const id=clean(j.id,256), valid=/^[A-Za-z0-9_.-]{1,80}$/.test(id)&&id===j.id&&counts.get(j.id)===1;
+    const status=j.paused?"paused":j.v2Run?"in-flight":jobRunnable(j)?"runnable":"stopped";
+    const actions=valid?["stop"]:[];
+    if(valid&&!j.v2Run&&j.enabled!==false){
+      if(j.paused)actions.unshift("resume");else if(jobRunnable(j))actions.unshift("pause","now");
+    }else if(valid&&j.v2Run&&!j.paused)actions.unshift("pause");
+    const kind=clean(j.kind||"prompt",20);
+    return {id,kind:"job",title:clean(j.name||id),status,detail:clean(j.pauseReason||j.lastFailureReason||(kind==="prompt"?j.action:"")||""),meta:clean(kind+" · "+scheduleDescription(j)+" · "+scheduleState(j,now)+" · runs "+n(j.runCount)+" · failures "+n(j.failureCount)+(j.v2Run?" · "+j.v2Run.status:"")),current:n(j.runCount),total:n(j.maxRuns),actions};
+  });
+  // Token only represents the state relevant to selection/commands, not the ticking due countdown.
+  const token=createHashForDashboard(JSON.stringify(jobs.map(j=>[j.id,j.name,j.enabled,j.paused,j.runCount,j.v2Run?.id,j.maxRuns,j.lastRunAt,j.action,j.kind,j.intervalMs])));
+  return {ready:true,token,metrics,items};
+}
 async function registerLoopStatusRpc(ctx) {
   if (typeof ctx?.rpc?.register !== "function")
     return async () => {};
@@ -3678,8 +3841,7 @@ async function registerLoopStatusRpc(ctx) {
     throw unavailable2();
   let closed = false;
   let disposal;
-  const registration = await ctx.rpc.register(LoopStatusRpc, {
-    read: async (input, context) => {
+  const resolve = async (input, context) => {
       const request = record3(input);
       const sessionID = request?.sessionID;
       if (!request || Object.keys(request).some((key) => key !== "sessionID") || typeof sessionID !== "string" || !sessionID || sessionID.length > 256) {
@@ -3697,6 +3859,11 @@ async function registerLoopStatusRpc(ctx) {
       }
       if ((location?.workspaceID ?? "") !== (ctx?.location?.workspaceID ?? ""))
         throw unavailable2();
+      return { sessionID, actual };
+  };
+  const registration = await ctx.rpc.register(LoopStatusRpc, {
+    read: async (input, context) => {
+      const {sessionID,actual}=await resolve(input,context);
       let text;
       try {
         const state = await peekState(actual, sessionID);
@@ -3711,6 +3878,17 @@ async function registerLoopStatusRpc(ctx) {
       }
       text = text.replace(CONTROL_CHARS, "").slice(0, 4096);
       return { schemaVersion: 1, sessionID, directory: actual, text };
+    },
+    dashboard: async (input, context) => {
+      const {sessionID,actual}=await resolve(input,context);
+      let snapshot, text;
+      try {
+        const state=await peekState(actual,sessionID);
+        snapshot=loopSnapshot(state,Date.now());
+        text=formatLoopSidebar(state,Date.now());
+      }catch{snapshot={ready:false,token:"",metrics:[],items:[]};text="Loop storage unavailable";}
+      if(closed||context?.signal?.aborted)throw unavailable2();
+      return {schemaVersion:2,sessionID,directory:actual,text:text.replace(CONTROL_CHARS,"").slice(0,4096),...snapshot};
     }
   });
   return () => {
