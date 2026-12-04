@@ -478,3 +478,7 @@ See [docs/SCHEDULING.md](./docs/SCHEDULING.md) for the scheduling contract and [
 MIT
 
 Native verification hardening (unreleased): Loop checks the checklist digest both before and after its verification command. Changed/unavailable checklists cannot inherit a passing result; an interrupted terminal boundary cannot finalize the run. Goal reservations are rechecked after persisting an admission marker, before calling the host. This is a conservative recheck, not an atomic cross-plugin lease. Real-host validation remains pending.
+
+### Experimental OpenCode 2.4.4 Desktop status panel (unreleased)
+
+Open `/loop-panel` in the Desktop command palette or choose **Loop** in the session panel menu. The panel uses the existing location-scoped read-only status RPC, shows the selected server's session, aborts obsolete reads after routing changes, and refreshes every 10 seconds while mounted. It does not send prompts, run tools, alter lifecycle state, or require the other ByBrawe plugins. It is a single host-module CommonJS entry; real Desktop/Web host validation is still required. Existing server and TUI command behavior is unchanged.

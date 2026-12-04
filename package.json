@@ -10,7 +10,8 @@
     "./v2": "./src/v2.js",
     "./v1": "./src/index.js",
     "./tui": "./src/source/tui/index.js",
-    "./rpc": "./src/source/status-rpc.js"
+    "./rpc": "./src/source/status-rpc.js",
+    "./gui-experimental": "./src/gui/status.cjs"
   },
   "files": [
     "src",
