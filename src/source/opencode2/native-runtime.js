@@ -660,7 +660,15 @@ export function createNativeLoopRuntime(options = {}) {
       return result({ reason: "foreground-admission" })
     }
     if (event.kind === "compaction" && event.action === "started") {
-      scope.compaction = {ended:false,terminal:false,inputID:event.inputID};
+      // The generic compaction hook and the raw start event describe the
+      // same boundary. The hook has no input ID; never erase the raw identity
+      // or already observed terminal information with that weaker signal.
+      const existing = scope.compaction;
+      if (!existing || (existing.inputID && event.inputID && existing.inputID !== event.inputID)) {
+        scope.compaction = {ended:false,terminal:false,inputID:event.inputID};
+      } else if (event.inputID && !existing.inputID) {
+        existing.inputID = event.inputID;
+      }
       // Host versions may differ in compaction inbox-delivery events. The
       // authoritative boundary is the published manual-compaction inputID
       // matching our admitted durable item, not delivery alone.
@@ -724,7 +732,7 @@ export function createNativeLoopRuntime(options = {}) {
         // and a different manual inputID cannot settle our pending request.
         if (event.kind === "compaction" && event.action === "failed") {
           const owned = ["compact","cadence"].includes(run?.kind) && event.reason==="manual" &&
-            ((event.inputID && event.inputID===run.inboxID) || (!event.inputID && run.compactionStarted));
+            ((event.inputID && event.inputID===run.inboxID) || (!event.inputID && run.compactionStarted && scope.compaction?.inputID===run.inboxID));
           if (!owned) {
             // An unrelated summary error does not prove the foreground
             // execution has ended. Wait for its actual terminal boundary.
@@ -760,7 +768,7 @@ export function createNativeLoopRuntime(options = {}) {
         scope.compaction ||= { ended: false, terminal: false }
         scope.compaction.ended = true
         if (["compact","cadence"].includes(scope.active?.kind) && scope.active.compactionStarted &&
-            event.reason==="manual" && (!event.inputID || event.inputID===scope.active.inboxID)) scope.active.compactFinished=true;
+            event.reason==="manual" && (event.inputID===scope.active.inboxID || (!event.inputID && scope.compaction.inputID===scope.active.inboxID))) scope.active.compactFinished=true;
         if (!scope.compaction.terminal) return result({ reason: "awaiting-execution-terminal" })
       } else if (event.kind === "session" && event.action === "idle") {
         if (scope.compaction) { scope.compaction.terminal = true; if (!scope.compaction.ended) return result({ reason: "awaiting-compaction-end" }) }

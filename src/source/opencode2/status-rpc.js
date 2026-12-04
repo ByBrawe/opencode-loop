@@ -4,6 +4,7 @@ import { jobRunnable, scheduleDescription, scheduleState } from "../runtime/sche
 import { peekState } from "../core/state.js"
 import { LoopStatusRpc } from "../status-rpc.js"
 import { formatLoopSidebar } from "../tui/format.js"
+import { readNativeSessionWithin } from "./session-location.js"
 
 const unavailable = () => new Error("Loop status is unavailable for this session location.")
 const record = (value) => (value !== null && typeof value === "object" && !Array.isArray(value) ? value : undefined)
@@ -58,8 +59,9 @@ export async function registerLoopStatusRpc(ctx, liveAdmission = () => false, st
   const directory = ctx?.location?.directory
   if (!directory || !path.isAbsolute(directory) || typeof ctx?.session?.get !== "function") throw unavailable()
 
-  let closed = false
-  let disposal
+  let closed = false;
+  const lifetime = new AbortController();
+  let disposal;
 
   const resolve = async (input, context) => {
       const request = record(input)
@@ -75,7 +77,10 @@ export async function registerLoopStatusRpc(ctx, liveAdmission = () => false, st
       }
       if (closed || context?.signal?.aborted) throw unavailable()
 
-      const session = record(await ctx.session.get({ sessionID }))
+      let session;
+      try {
+        session = record(await readNativeSessionWithin(input=>ctx.session.get(input),sessionID,[context?.signal,lifetime.signal]));
+      } catch { throw unavailable(); }
       if (closed || context?.signal?.aborted || session?.id !== sessionID) throw unavailable()
 
       // Only this server instance reports on a session it actually owns.
@@ -138,7 +143,8 @@ export async function registerLoopStatusRpc(ctx, liveAdmission = () => false, st
 
   return () => {
     if (disposal) return disposal
-    closed = true
+    closed = true;
+    lifetime.abort();
     disposal = Promise.resolve().then(async () => {
       await registration.dispose()
     })

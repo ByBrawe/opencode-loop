@@ -1414,13 +1414,36 @@ import path11 from "path";
 
 // src/source/opencode2/session-location.js
 import path from "path";
+// Bound the wait, not the host operation: a non-cooperative server may
+// still answer later, but that response cannot authorize this attempt.
+async function readNativeSessionWithin(getSession, sessionID, signals = []) {
+  if (signals.some(signal=>signal?.aborted)) throw new Error("Session lookup cancelled");
+  let timer;
+  let rejectWait;
+  const cancelled = new Promise((_,reject)=>{
+    rejectWait=reject;
+    timer=setTimeout(()=>reject(new Error("Session lookup timed out")),5000);
+  });
+  const abort=()=>rejectWait(new Error("Session lookup cancelled"));
+  for (const signal of signals) signal?.addEventListener("abort",abort,{once:true});
+  try {
+    return await Promise.race([cancelled,Promise.resolve().then(()=>{
+      if (signals.some(signal=>signal?.aborted)) throw new Error("Session lookup cancelled");
+      return getSession({sessionID});
+    })]);
+  } finally {
+    clearTimeout(timer);
+    for (const signal of signals) signal?.removeEventListener("abort",abort);
+  }
+}
+
 function createNativeSessionLocationGuard({ directory, workspaceID, getSession }) {
   const expected = path.resolve(directory);
   return async (sessionID) => {
     if (typeof sessionID !== "string" || !sessionID || typeof getSession !== "function")
       return false;
     try {
-      const session = await getSession({ sessionID });
+      const session = await readNativeSessionWithin(getSession, sessionID);
       if (session?.id !== sessionID || typeof session.location?.directory !== "string" || !path.isAbsolute(session.location.directory))
         return false;
       if (path.relative(expected, path.resolve(session.location.directory)) !== "")
@@ -2903,7 +2926,15 @@ function createNativeLoopRuntime(options = {}) {
       return result({ reason: "foreground-admission" });
     }
     if (event.kind === "compaction" && event.action === "started") {
-      scope.compaction = {ended:false,terminal:false,inputID:event.inputID};
+      // The generic compaction hook and the raw start event describe the
+      // same boundary. The hook has no input ID; never erase the raw identity
+      // or already observed terminal information with that weaker signal.
+      const existing = scope.compaction;
+      if (!existing || (existing.inputID && event.inputID && existing.inputID !== event.inputID)) {
+        scope.compaction = {ended:false,terminal:false,inputID:event.inputID};
+      } else if (event.inputID && !existing.inputID) {
+        existing.inputID = event.inputID;
+      }
       if (["compact", "cadence"].includes(scope.active?.kind) && event.reason === "manual" && event.inputID && event.inputID === scope.active.inboxID)
         scope.active.compactionStarted = true;
       scope.busy = true;
@@ -2961,7 +2992,7 @@ function createNativeLoopRuntime(options = {}) {
         const run = scope.active;
         if (event.kind === "compaction" && event.action === "failed") {
           const owned = ["compact","cadence"].includes(run?.kind) && event.reason==="manual" &&
-            ((event.inputID && event.inputID===run.inboxID) || (!event.inputID && run.compactionStarted));
+            ((event.inputID && event.inputID===run.inboxID) || (!event.inputID && run.compactionStarted && scope.compaction?.inputID===run.inboxID));
           if (!owned) {
             // An unrelated summary error does not prove the foreground
             // execution has ended. Wait for its actual terminal boundary.
@@ -2995,7 +3026,7 @@ function createNativeLoopRuntime(options = {}) {
         scope.compaction ||= { ended: false, terminal: false };
         scope.compaction.ended = true;
         if (["compact","cadence"].includes(scope.active?.kind) && scope.active.compactionStarted &&
-            event.reason==="manual" && (!event.inputID || event.inputID===scope.active.inboxID)) scope.active.compactFinished=true;
+            event.reason==="manual" && (event.inputID===scope.active.inboxID || (!event.inputID && scope.compaction.inputID===scope.active.inboxID))) scope.active.compactFinished=true;
         if (!scope.compaction.terminal)
           return result({ reason: "awaiting-execution-terminal" });
       } else if (event.kind === "session" && event.action === "idle") {
@@ -4197,6 +4228,7 @@ async function registerLoopStatusRpc(ctx, liveAdmission = () => false, streamAva
   if (!directory || !path9.isAbsolute(directory) || typeof ctx?.session?.get !== "function")
     throw unavailable2();
   let closed = false;
+  const lifetime = new AbortController();
   let disposal;
   const resolve = async (input, context) => {
       const request = record3(input);
@@ -4206,7 +4238,10 @@ async function registerLoopStatusRpc(ctx, liveAdmission = () => false, streamAva
       }
       if (closed || context?.signal?.aborted)
         throw unavailable2();
-      const session = record3(await ctx.session.get({ sessionID }));
+      let session;
+      try {
+        session = record3(await readNativeSessionWithin(input=>ctx.session.get(input),sessionID,[context?.signal,lifetime.signal]));
+      } catch { throw unavailable2(); }
       if (closed || context?.signal?.aborted || session?.id !== sessionID)
         throw unavailable2();
       const location = record3(session?.location);
@@ -4268,6 +4303,7 @@ async function registerLoopStatusRpc(ctx, liveAdmission = () => false, streamAva
     if (disposal)
       return disposal;
     closed = true;
+    lifetime.abort();
     disposal = Promise.resolve().then(async () => {
       await registration.dispose();
     });
