@@ -36,7 +36,7 @@ function loopSnapshot(state,now) {
   const token=createHashForDashboard(JSON.stringify(jobs.map(j=>[j.id,j.name,j.enabled,j.paused,j.runCount,j.v2Run?.id,j.maxRuns,j.lastRunAt,j.action,j.kind,j.intervalMs])));
   return {ready:true,token,metrics,items};
 }
-export async function registerLoopStatusRpc(ctx) {
+export async function registerLoopStatusRpc(ctx, liveAdmission = () => false) {
   // Historical prototype hosts remain usable for lifecycle tests; their
   // missing RPC is not emulated by client-local filesystem reads.
   if (typeof ctx?.rpc?.register !== "function") return async () => {}
@@ -92,6 +92,21 @@ export async function registerLoopStatusRpc(ctx) {
       }
       text = text.replace(CONTROL_CHARS, "").slice(0, 4096)
       return { schemaVersion: 1, sessionID, directory: actual, text }
+    },
+    reservation: async (input, context) => {
+      const {sessionID,actual}=await resolve(input,context);
+      let reserved=true, reason="state-unavailable";
+      try {
+        // Read live admission both before and after the durable read. A stop
+        // command must not hide work still owned by the running runtime.
+        const before=liveAdmission(sessionID);
+        const state=await peekState(actual,sessionID);
+        const live=before||liveAdmission(sessionID);
+        reserved=Boolean(live||state.jobs.some(job=>job?.v2Run));
+        reason=live?"live-loop-admission":reserved?"persisted-loop-admission":"none";
+      } catch {}
+      if(closed||context?.signal?.aborted)throw unavailable();
+      return {schemaVersion:1,sessionID,directory:actual,reserved,reason};
     },
     dashboard: async (input, context) => {
       const {sessionID,actual}=await resolve(input,context);

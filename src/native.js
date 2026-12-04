@@ -2222,10 +2222,11 @@ function createNativeLoopRuntime(options = {}) {
     clear(scope, "companionTimer");
     if (!current(scope))
       return;
+    scope.goalRetryDelay = Math.min(30000, Math.max(1000, (scope.goalRetryDelay || 500) * 2));
     scope.companionTimer = setTimer(() => {
       delete scope.companionTimer;
       return enqueue(scope, () => advance(scope)).catch(report);
-    }, 1000);
+    }, scope.goalRetryDelay);
     scope.companionTimer?.unref?.();
   }
   function enqueue(scope, task) {
@@ -2369,9 +2370,9 @@ function createNativeLoopRuntime(options = {}) {
       if (!settled()) return result({ reason: "terminal-boundary-changed" });
       delete job.v2Run;
       job.lastCompletedAt = now();
+      if (job.stopRequested) state.jobs = state.jobs.filter(entry => entry.id !== job.id);
       await save(scope, state);
-      if (job.paused || job.enabled === false)
-        await policy.notify(scope, job, job.pauseReason || "completed");
+      if (!job.stopRequested && (job.paused || job.enabled === false)) await policy.notify(scope, job, job.pauseReason || "completed");
     }
     clear(scope, "deadline");
     if (scope.active === run) delete scope.active;
@@ -2421,8 +2422,9 @@ ${await policy.buildPrompt(scope.directory, job)}`, delivery: "queue", metadata:
       delivered: false,
       previous: { runCount: job.runCount || 0, lastRunAt: job.lastRunAt || 0, enabled: job.enabled }
     };
+    scope.admissionPending = true;
     job.v2Run = { id: run.id, kind, status: "admitting", createdAt: run.createdAt };
-    await save(scope, state);
+    try { await save(scope, state) } finally { scope.admissionPending = false }
     job = state.jobs.find((entry) => entry.id === run.jobID);
     if (!isCurrent() || !job || !eligible(job)) {
       if (job?.v2Run?.id === run.id) {
@@ -2506,6 +2508,7 @@ ${await policy.buildPrompt(scope.directory, job)}`, delivery: "queue", metadata:
       deferForGoal(scope);
       return result({ reason: "goal-owns-session" });
     }
+    delete scope.goalRetryDelay;
     for (const job of state.jobs || []) {
       if (!eligible(job))
         continue;
@@ -2598,10 +2601,13 @@ ${await policy.buildPrompt(scope.directory, job)}`, delivery: "queue", metadata:
         continue;
       count++;
       if (["loop-pause", "loop-stop", "loop-remove", "loop-clear"].includes(event.name)) {
-        policy.pause(job, "user-paused");
+        const stopping = event.name !== "loop-pause";
+        policy.pause(job, stopping && (job.v2Run || scope.active?.jobID === job.id) ? "stop-awaiting-terminal" : "user-paused");
+        if (stopping && (job.v2Run || scope.active?.jobID === job.id)) job.stopRequested = true;
       } else if (!job.v2Run) {
         job.paused = false;
         delete job.pauseReason;
+        delete job.stopRequested;
         if (event.name === "loop-now" || event.name === "loop-resume")
           job.runNowRequestedAt = Math.max(1, now());
       }
@@ -2610,7 +2616,7 @@ ${await policy.buildPrompt(scope.directory, job)}`, delivery: "queue", metadata:
     if (state.jobs.some((job) => job.id === scope.active?.jobID && job.paused))
       await cancelPending(scope, state);
     if (["loop-stop", "loop-remove", "loop-clear"].includes(event.name)) {
-      state.jobs = state.jobs.filter((job, index) => !matches(job, index));
+      state.jobs = state.jobs.filter((job, index) => !matches(job, index) || scope.active?.jobID === job.id || (job.v2Run && event.name !== "loop-remove"));
       if (!state.jobs.length)
         await removeState(scope.directory, scope.sessionID);
       else
@@ -2778,7 +2784,7 @@ ${await policy.buildPrompt(scope.directory, job)}`, delivery: "queue", metadata:
     scopes.clear();
     return true;
   }
-  return Object.freeze({ onEvent, wake, dispose, scheduledCount: () => [...scopes.values()].filter((scope) => scope.timer !== undefined).length });
+  return Object.freeze({ onEvent, wake, dispose, hasAdmission: (sessionID) => [...scopes.values()].some(scope => current(scope) && scope.sessionID === sessionID && Boolean(scope.active || scope.admissionPending)), scheduledCount: () => [...scopes.values()].filter((scope) => scope.timer !== undefined).length });
 }
 
 // src/source/runtime/events.js
@@ -3470,6 +3476,52 @@ function assertNoReservedErrors(definition) {
 var LoopStatusRpc = Object.freeze({
   id: "bybrawe-opencode-loop-status",
   methods: Object.freeze({
+    reservation: Object.freeze({
+      "input": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "sessionID": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          }
+        },
+        "required": [
+          "sessionID"
+        ]
+      },
+      "output": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "schemaVersion": {
+            "type": "integer",
+            "const": 1
+          },
+          "sessionID": {
+            "type": "string"
+          },
+          "directory": {
+            "type": "string"
+          },
+          "reserved": {
+            "type": "boolean"
+          },
+          "reason": {
+            "type": "string",
+            "maxLength": 100
+          }
+        },
+        "required": [
+          "schemaVersion",
+          "sessionID",
+          "directory",
+          "reserved",
+          "reason"
+        ]
+      }
+    }),
     dashboard: Object.freeze({
       "input": {
         "type": "object",
@@ -3843,7 +3895,7 @@ function loopSnapshot(state,now) {
   const token=createHashForDashboard(JSON.stringify(jobs.map(j=>[j.id,j.name,j.enabled,j.paused,j.runCount,j.v2Run?.id,j.maxRuns,j.lastRunAt,j.action,j.kind,j.intervalMs])));
   return {ready:true,token,metrics,items};
 }
-async function registerLoopStatusRpc(ctx) {
+async function registerLoopStatusRpc(ctx, liveAdmission = () => false) {
   if (typeof ctx?.rpc?.register !== "function")
     return async () => {};
   const directory = ctx?.location?.directory;
@@ -3888,6 +3940,21 @@ async function registerLoopStatusRpc(ctx) {
       }
       text = text.replace(CONTROL_CHARS, "").slice(0, 4096);
       return { schemaVersion: 1, sessionID, directory: actual, text };
+    },
+    reservation: async (input, context) => {
+      const {sessionID,actual}=await resolve(input,context);
+      let reserved=true, reason="state-unavailable";
+      try {
+        // Read live admission both before and after the durable read. A stop
+        // command must not hide work still owned by the running runtime.
+        const before=liveAdmission(sessionID);
+        const state=await peekState(actual,sessionID);
+        const live=before||liveAdmission(sessionID);
+        reserved=Boolean(live||state.jobs.some(job=>job?.v2Run));
+        reason=live?"live-loop-admission":reserved?"persisted-loop-admission":"none";
+      } catch {}
+      if(closed||context?.signal?.aborted)throw unavailable2();
+      return {schemaVersion:1,sessionID,directory:actual,reserved,reason};
     },
     dashboard: async (input, context) => {
       const {sessionID,actual}=await resolve(input,context);
@@ -4020,10 +4087,11 @@ var OpenCodeLoopNativePlugin = Object.freeze({
       getSession: (input) => ctx.session.get(input)
     });
     const registrations = [];
+    let runtime;
     let statusRpcState = "unsupported";
     let stopStatusRpc = async () => {};
     try {
-      stopStatusRpc = await registerLoopStatusRpc(ctx);
+      stopStatusRpc = await registerLoopStatusRpc(ctx, sessionID => runtime ? runtime.hasAdmission(sessionID) : true);
       statusRpcState = typeof ctx.rpc?.register === "function" ? "registered" : "unsupported";
     } catch (error) {
       statusRpcState = "unavailable";
@@ -4044,7 +4112,7 @@ var OpenCodeLoopNativePlugin = Object.freeze({
         appendLoopLog(directory, "v2-shell-error", { message: String(error?.message || error) }).catch(() => {});
       }
     });
-    const runtime = createNativeLoopRuntime({
+    runtime = createNativeLoopRuntime({
       directory,
       scopeAllowed: (scope) => ownsSession(scope.sessionID),
       nativeGoalReservesSession: (sessionID) => nativeOpenCodeGoalReservesSession(ctx, sessionID),

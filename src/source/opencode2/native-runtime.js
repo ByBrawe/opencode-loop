@@ -53,10 +53,11 @@ export function createNativeLoopRuntime(options = {}) {
   function deferForGoal(scope) {
     clear(scope, "companionTimer")
     if (!current(scope)) return
+    scope.goalRetryDelay = Math.min(30000, Math.max(1000, (scope.goalRetryDelay || 500) * 2))
     scope.companionTimer = setTimer(() => {
       delete scope.companionTimer
       return enqueue(scope, () => advance(scope)).catch(report)
-    }, 1000)
+    }, scope.goalRetryDelay)
     scope.companionTimer?.unref?.()
   }
   function enqueue(scope, task) {
@@ -177,8 +178,9 @@ export function createNativeLoopRuntime(options = {}) {
       if (!settled()) return result({ reason: "terminal-boundary-changed" })
       delete job.v2Run
       job.lastCompletedAt = now()
+      if (job.stopRequested) state.jobs = state.jobs.filter(entry => entry.id !== job.id)
       await save(scope, state)
-      if (job.paused || job.enabled === false) await policy.notify(scope, job, job.pauseReason || "completed")
+      if (!job.stopRequested && (job.paused || job.enabled === false)) await policy.notify(scope, job, job.pauseReason || "completed")
     }
     clear(scope, "deadline")
     if (scope.active === run) delete scope.active
@@ -221,8 +223,9 @@ export function createNativeLoopRuntime(options = {}) {
       id: request.id || id(), jobID: job.id, kind, createdAt: now(), delivered: false,
       previous: { runCount: job.runCount || 0, lastRunAt: job.lastRunAt || 0, enabled: job.enabled },
     }
+    scope.admissionPending = true
     job.v2Run = { id: run.id, kind, status: "admitting", createdAt: run.createdAt }
-    await save(scope, state)
+    try { await save(scope, state) } finally { scope.admissionPending = false }
     job = state.jobs.find((entry) => entry.id === run.jobID)
     if (!isCurrent() || !job || !eligible(job)) {
       if (job?.v2Run?.id === run.id) { delete job.v2Run; await save(scope, state) }
@@ -295,6 +298,7 @@ export function createNativeLoopRuntime(options = {}) {
       deferForGoal(scope)
       return result({ reason: "goal-owns-session" })
     }
+    delete scope.goalRetryDelay
     for (const job of state.jobs || []) {
       if (!eligible(job)) continue
       if (job.v2Run) {
@@ -375,17 +379,20 @@ export function createNativeLoopRuntime(options = {}) {
       if (!matches(job, index)) continue
       count++
       if (["loop-pause", "loop-stop", "loop-remove", "loop-clear"].includes(event.name)) {
-        policy.pause(job, "user-paused")
+        const stopping = event.name !== "loop-pause"
+        policy.pause(job, stopping && (job.v2Run || scope.active?.jobID === job.id) ? "stop-awaiting-terminal" : "user-paused")
+        if (stopping && (job.v2Run || scope.active?.jobID === job.id)) job.stopRequested = true
       } else if (!job.v2Run) {
         job.paused = false
         delete job.pauseReason
+        delete job.stopRequested
         if (event.name === "loop-now" || event.name === "loop-resume") job.runNowRequestedAt = Math.max(1, now())
       }
     }
     await save(scope, state)
     if (state.jobs.some((job) => job.id === scope.active?.jobID && job.paused)) await cancelPending(scope, state)
     if (["loop-stop", "loop-remove", "loop-clear"].includes(event.name)) {
-      state.jobs = state.jobs.filter((job, index) => !matches(job, index))
+      state.jobs = state.jobs.filter((job, index) => !matches(job, index) || scope.active?.jobID === job.id || (job.v2Run && event.name !== "loop-remove"))
       if (!state.jobs.length) await removeState(scope.directory, scope.sessionID)
       else await save(scope, state)
     }
@@ -536,5 +543,5 @@ export function createNativeLoopRuntime(options = {}) {
     scopes.clear()
     return true
   }
-  return Object.freeze({ onEvent, wake, dispose, scheduledCount: () => [...scopes.values()].filter((scope) => scope.timer !== undefined).length })
+  return Object.freeze({ onEvent, wake, dispose, hasAdmission: (sessionID) => [...scopes.values()].some(scope => current(scope) && scope.sessionID === sessionID && Boolean(scope.active || scope.admissionPending)), scheduledCount: () => [...scopes.values()].filter((scope) => scope.timer !== undefined).length })
 }

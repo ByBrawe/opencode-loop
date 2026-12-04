@@ -24,6 +24,52 @@ function assertNoReservedErrors(definition) {
 export const LoopStatusRpc = Object.freeze({
   id: "bybrawe-opencode-loop-status",
   methods: Object.freeze({
+    reservation: Object.freeze({
+      "input": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "sessionID": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          }
+        },
+        "required": [
+          "sessionID"
+        ]
+      },
+      "output": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "schemaVersion": {
+            "type": "integer",
+            "const": 1
+          },
+          "sessionID": {
+            "type": "string"
+          },
+          "directory": {
+            "type": "string"
+          },
+          "reserved": {
+            "type": "boolean"
+          },
+          "reason": {
+            "type": "string",
+            "maxLength": 100
+          }
+        },
+        "required": [
+          "schemaVersion",
+          "sessionID",
+          "directory",
+          "reserved",
+          "reason"
+        ]
+      }
+    }),
     dashboard: Object.freeze({
       "input": {
         "type": "object",

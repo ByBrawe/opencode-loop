@@ -55,10 +55,11 @@ export const OpenCodeLoopNativePlugin = Object.freeze({
     const registrations = []
     // The sidebar is a read-only optional *view* of scheduler-owned state.
     // RPC failure must never prevent native /loop or /goal coexistence.
+    let runtime
     let statusRpcState = "unsupported"
     let stopStatusRpc = async () => {}
     try {
-      stopStatusRpc = await registerLoopStatusRpc(ctx)
+      stopStatusRpc = await registerLoopStatusRpc(ctx, sessionID => runtime ? runtime.hasAdmission(sessionID) : true)
       statusRpcState = typeof ctx.rpc?.register === "function" ? "registered" : "unsupported"
     } catch (error) {
       statusRpcState = "unavailable"
@@ -77,7 +78,7 @@ export const OpenCodeLoopNativePlugin = Object.freeze({
       onTerminal: (event) => runtime.onEvent(event),
       onError: (error) => { void appendLoopLog(directory, "v2-shell-error", { message: String(error?.message || error) }).catch(() => {}) },
     })
-    const runtime = createNativeLoopRuntime({
+    runtime = createNativeLoopRuntime({
       directory,
       scopeAllowed: (scope) => ownsSession(scope.sessionID),
       nativeGoalReservesSession: (sessionID) => nativeOpenCodeGoalReservesSession(ctx, sessionID),
