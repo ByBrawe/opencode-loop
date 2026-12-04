@@ -224,7 +224,7 @@ function StatusView(ctx,props) {
     root.querySelectorAll("[data-control]").forEach(n=>{n.disabled=actionBusy||!snapshot?.ready;});
   }
   const translations={State:"Durum",Requirements:"Gereksinimler",Turns:"Tur",Tokens:"Token",Cost:"Maliyet",Runtime:"Süre",Queued:"Kuyruk",Jobs:"İşler",Runnable:"Çalışabilir",Paused:"Duraklatıldı",Runs:"Çalışma",Failures:"Hata","In flight":"Çalışıyor","More requirements":"Diğer gereksinimler","More jobs":"Diğer işler"};
-  const actionLabels={pause:["Pause","Duraklat"],resume:["Resume","Devam et"],clear:["Clear goal","Hedefi sil"],next:["Next goal","Sıradaki hedef"],now:["Run now","Şimdi çalıştır"],stop:["Stop / remove","Durdur / kaldır"]};
+  const actionLabels={pause:["Pause","Duraklat"],resume:["Resume","Devam et"],clear:["Clear goal","Hedefi sil"],next:["Next goal","Sıradaki hedef"],now:["Run now","Şimdi çalıştır"],stop:["Stop","Durdur"],remove:["Remove reviewed record","İncelenen kaydı kaldır"]};
   function control(label,name,args,danger,expected){
     const b=button(label,()=>execute(label,name,args,danger,expected),danger?"danger":"");b.dataset.control="1";return b;
   }
@@ -237,10 +237,10 @@ function StatusView(ctx,props) {
     for(const action of item.actions??[]){
       if(!Object.hasOwn(actionLabels,action))continue;
       if(KIND==="goal"&&!["pause","resume","clear"].includes(action))continue;
-      if(KIND==="loop"&&!["pause","resume","now","stop"].includes(action))continue;
+      if(KIND==="loop"&&!["pause","resume","now","stop","remove"].includes(action))continue;
       if(KIND==="loop"&&!/^[A-Za-z0-9_.-]{1,80}$/.test(item.id))continue;
       const label=t(...actionLabels[action]), name=KIND==="goal"?"goalx":"loop-"+action,args=KIND==="goal"?action:"id:"+item.id;
-      actions.append(control(label,name,args,["clear","stop","pause"].includes(action),data));
+      actions.append(control(label,name,args,["clear","stop","pause","remove"].includes(action),data));
     }
     if(actions.childNodes.length)card.append(actions);return card;
   }
@@ -322,7 +322,8 @@ function StatusView(ctx,props) {
     const ref=scope();if(actionBusy||!current(ref)||!expected?.ready||!snapshot?.ready)return;
     actionBusy=true;lock();
     try{
-      const ok=await ctx.dialogs.confirm({title:label,description:"/"+name+" "+args+"\n\n"+t("This acts on the selected session. Commands may start model work or run explicitly configured verification commands; GoalX pause/edit/clear can interrupt current work.","İşlem seçili oturumu etkiler. Model veya açıkça girilen doğrulama komutları çalışabilir. GoalX duraklatma/düzenleme/silme mevcut çalışmayı kesebilir."),confirm:label,danger});
+      const review=name==="loop-remove"?"\n\n"+t("Review native inbox and history first. Removing an unresolved record does not cancel a native prompt or stop a running tool.","Önce native kuyruk ve geçmişi incele. Belirsiz kaydı kaldırmak native mesajı veya çalışan aracı iptal etmez."):"";
+      const ok=await ctx.dialogs.confirm({title:label,description:"/"+name+" "+args+"\n\n"+t("This acts on the selected session. Commands may start model work or run explicitly configured verification commands; GoalX pause/edit/clear can interrupt current work.","İşlem seçili oturumu etkiler. Model veya açıkça girilen doğrulama komutları çalışabilir. GoalX duraklatma/düzenleme/silme mevcut çalışmayı kesebilir.")+review,confirm:label,danger});
       if(!ok||!current(ref))return;
       const controller=new AbortController();actionController=controller;
       const timeout=setTimeout(()=>controller.abort(),20000);

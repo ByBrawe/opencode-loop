@@ -3884,16 +3884,16 @@ function loopSnapshot(state,now) {
   if(jobs.length>80)metrics.push({label:"More jobs",value:String(jobs.length-80)});
   const items=jobs.slice(0,80).map(j=>{
     const id=clean(j.id,256), valid=/^[A-Za-z0-9_.-]{1,80}$/.test(id)&&id===j.id&&counts.get(j.id)===1;
-    const status=j.paused?"paused":j.v2Run?"in-flight":jobRunnable(j)?"runnable":"stopped";
-    const actions=valid?["stop"]:[];
+    const status=j.stopRequested&&j.v2Run?"stopping":j.paused?"paused":j.v2Run?"in-flight":jobRunnable(j)?"runnable":"stopped";
+    const actions=valid?(j.stopRequested&&j.v2Run?["remove"]:["stop"]):[];
     if(valid&&!j.v2Run&&j.enabled!==false){
       if(j.paused)actions.unshift("resume");else if(jobRunnable(j))actions.unshift("pause","now");
-    }else if(valid&&j.v2Run&&!j.paused)actions.unshift("pause");
+    }else if(valid&&j.v2Run&&!j.paused&&!j.stopRequested)actions.unshift("pause");
     const kind=clean(j.kind||"prompt",20);
     return {id,kind:"job",title:clean(j.name||id),status,detail:clean(j.pauseReason||j.lastFailureReason||(kind==="prompt"?j.action:"")||""),meta:clean(kind+" · "+scheduleDescription(j)+" · "+scheduleState(j,now)+" · runs "+n(j.runCount)+" · failures "+n(j.failureCount)+(j.v2Run?" · "+j.v2Run.status:"")),current:n(j.runCount),total:n(j.maxRuns),actions};
   });
   // Token only represents the state relevant to selection/commands, not the ticking due countdown.
-  const token=createHashForDashboard(JSON.stringify(jobs.map(j=>[j.id,j.name,j.enabled,j.paused,j.runCount,j.v2Run?.id,j.maxRuns,j.lastRunAt,j.action,j.kind,j.intervalMs])));
+  const token=createHashForDashboard(JSON.stringify(jobs.map(j=>[j.id,j.name,j.enabled,j.paused,j.runCount,j.v2Run?.id,j.v2Run?.status,j.stopRequested,j.maxRuns,j.lastRunAt,j.action,j.kind,j.intervalMs])));
   return {ready:true,token,metrics,items};
 }
 async function registerLoopStatusRpc(ctx, liveAdmission = () => false) {
