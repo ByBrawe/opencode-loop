@@ -93,7 +93,10 @@ export const OpenCodeLoopNativePlugin = Object.freeze({
       cancel: undefined,
       onError: (error) => { void appendLoopLog(directory, "v2-native-error", { message: String(error?.message || error) }).catch(() => {}) },
     })
-    const bridge = createOpenCode2EventBridge({ directory, allowInboxCommands: false, onEvent: async (event) => {
+    const bridge = createOpenCode2EventBridge({ directory, allowInboxCommands: false, onStreamLost: () => {
+      runtime.suspendEventStream();
+      void appendLoopLog(directory, "v2-native-event-stream-lost", { message: "New Loop work blocked until plugin reload; unresolved admissions retained." }).catch(() => {});
+    }, onEvent: async (event) => {
       if (event.sessionID && !(event.kind === "session" && event.action === "deleted") && !await ownsSession(event.sessionID)) return
       return runtime.onEvent(event)
     }, onError: (error) => { void appendLoopLog(directory, "v2-native-event-error", { message: String(error?.message || error) }).catch(() => {}) } })
@@ -132,7 +135,7 @@ export const OpenCodeLoopNativePlugin = Object.freeze({
         const text = name === "loop-logs"
           ? (await readSmallTextFile(path.join(stateDir(directory), "loop.log"), 2_000_000)).split("\n").slice(-60).join("\n") || "No Loop log entries."
           : name === "loop-doctor"
-            ? `Native OpenCode Loop\nHost: ${ctx.app?.version || "unknown"}\nDirectory: ${directory}\nPrompt hooks: enabled\nCompaction ownership: native host\nDelivery: durable queue\nScheduled timers: ${runtime.scheduledCount()}\nSidebar RPC: ${statusRpcState}\nUse /loop-status for paused/admitted job state.`
+            ? `Native OpenCode Loop\nHost: ${ctx.app?.version || "unknown"}\nDirectory: ${directory}\nPrompt hooks: enabled\nCompaction ownership: native host\nDelivery: durable queue\nScheduled timers: ${runtime.scheduledCount()}\nEvent stream: ${runtime.eventStreamAvailable() ? "connected" : "unavailable; reload OpenCode"}\nSidebar RPC: ${statusRpcState}\nUse /loop-status for paused/admitted job state.`
             : HELP
         await prompt({ sessionID, text, resume: false })
         return { handled: true, accepted: true }

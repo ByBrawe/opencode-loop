@@ -29,6 +29,7 @@ export function createOpenCode2EventBridge({
   allowInboxCommands = true,
   onEvent = async () => {},
   onError = () => {},
+  onStreamLost = () => {},
   runtimeManager = createSessionRuntimeManager(),
 } = {}) {
   if (typeof onEvent !== "function") throw new TypeError("OpenCode 2 event bridge requires onEvent to be a function")
@@ -132,6 +133,11 @@ export function createOpenCode2EventBridge({
     } catch (error) {
       if (!stopped) report(error)
     } finally {
+      // EOF or a failed event handler invalidates the scheduler's observations.
+      // Do not treat an ended stream as an idle host.
+      if (!stopped) {
+        try { onStreamLost() } catch (error) { report(error) }
+      }
       if (stopped && !iteratorClosed) await closeIterator().catch(() => undefined)
       if (iterator === current) iterator = undefined
     }

@@ -2218,6 +2218,7 @@ function createNativeLoopRuntime(options = {}) {
   const policy = createNativeJobPolicy({ ...options, now });
   const scopes = new Map;
   let disposed = false;
+  let eventStreamLost = false;
   function scopeFor(event) {
     const sessionID = String(event?.sessionID || "").trim();
     const directory = String(event?.directory || options.directory || "").trim();
@@ -2248,7 +2249,7 @@ function createNativeLoopRuntime(options = {}) {
   }
   function deferForGoal(scope) {
     clear(scope, "companionTimer");
-    if (!current(scope))
+    if (eventStreamLost || !current(scope))
       return;
     scope.goalRetryDelay = Math.min(30000, Math.max(1000, (scope.goalRetryDelay || 500) * 2));
     scope.companionTimer = setTimer(() => {
@@ -2308,10 +2309,10 @@ function createNativeLoopRuntime(options = {}) {
   }
   async function schedule(scope) {
     clear(scope, "timer");
-    if (!current(scope) || scope.busy || scope.active || scope.compaction || scope.backgroundPending)
+    if (eventStreamLost || !current(scope) || scope.busy || scope.active || scope.compaction || scope.backgroundPending)
       return;
     const state = await read(scope);
-    if (!current(scope) || scope.busy || scope.active || scope.compaction || scope.backgroundPending)
+    if (eventStreamLost || !current(scope) || scope.busy || scope.active || scope.compaction || scope.backgroundPending)
       return;
     const jobs = state.jobs || [];
     const reserved = jobs.some((job) => job.v2Run);
@@ -2403,7 +2404,7 @@ function createNativeLoopRuntime(options = {}) {
       return result({ reason: "awaiting-owned-completion" });
     }
     const epoch = scope.epoch;
-    const settled = () => current(scope) && scope.active === run && scope.epoch === epoch && !scope.busy && !scope.compaction && !scope.backgroundPending;
+    const settled = () => !eventStreamLost && current(scope) && scope.active === run && scope.epoch === epoch && !scope.busy && !scope.compaction && !scope.backgroundPending;
     const state = await read(scope);
     if (!settled()) return result({ reason: "terminal-boundary-changed" });
     const job = (state.jobs || []).find((entry) => entry.id === run.jobID);
@@ -2428,7 +2429,7 @@ function createNativeLoopRuntime(options = {}) {
   }
   async function dispatch(scope, state, job, kind) {
     const epoch = scope.epoch;
-    const isCurrent = () => current(scope) && scope.epoch === epoch && !scope.busy && !scope.compaction && !scope.backgroundPending;
+    const isCurrent = () => !eventStreamLost && current(scope) && scope.epoch === epoch && !scope.busy && !scope.compaction && !scope.backgroundPending;
     let request;
     if (kind === "prompt")
       request = { sessionID: scope.sessionID, id: id(), text: `${PREFIX}
@@ -2569,12 +2570,13 @@ ${await policy.buildPrompt(scope.directory, job)}`, delivery: "queue", metadata:
     }
   }
   async function advance(scope) {
+    if (eventStreamLost) return result({ reason: "event-stream-unavailable" });
     if (!current(scope) || scope.busy || scope.compaction || scope.active || scope.backgroundPending)
       return result({ reason: "host-not-idle" });
     const epoch = scope.epoch;
     const state = await read(scope);
     clear(scope, "companionTimer");
-    if (!current(scope) || scope.epoch !== epoch || scope.busy || scope.compaction || scope.active || scope.backgroundPending)
+    if (eventStreamLost || !current(scope) || scope.epoch !== epoch || scope.busy || scope.compaction || scope.active || scope.backgroundPending)
       return result({ reason: "host-not-idle" });
     const unresolved = (state.jobs || []).filter((job) => job.v2Run);
     if (unresolved.length) {
@@ -2595,12 +2597,13 @@ ${await policy.buildPrompt(scope.directory, job)}`, delivery: "queue", metadata:
         continue;
       if (job.watchPaths?.length && await policy.watchChanged(scope.directory, job))
         job.watchTriggered = true;
-      const safe = () => current(scope) && !scope.busy && !scope.compaction && !scope.active && !scope.backgroundPending && scope.epoch === epoch;
+      const safe = () => !eventStreamLost && current(scope) && !scope.busy && !scope.compaction && !scope.active && !scope.backgroundPending && scope.epoch === epoch;
       if (!safe())
         return result({ reason: "foreground-or-compaction" });
       if (!await policy.checkStop(scope, job)) {
+        if (!safe()) return result({ reason: "terminal-boundary-changed" });
         await save(scope, state);
-        await policy.notify(scope, job, job.pauseReason);
+        if (safe()) await policy.notify(scope, job, job.pauseReason);
         return advance(scope);
       }
       if (dueAt(job) > now())
@@ -2621,6 +2624,9 @@ ${await policy.buildPrompt(scope.directory, job)}`, delivery: "queue", metadata:
     return result();
   }
   async function command(scope, event) {
+    if (eventStreamLost && (event.name === "loop" || OPENCODE_LOOP_V2_PRESET_NAMES.includes(event.name) || ["loop-now", "loop-resume"].includes(event.name))) {
+      return result({ accepted: false, error: "Loop event stream unavailable. Reload OpenCode and review unresolved admissions before starting or resuming work." });
+    }
     const state = await read(scope);
     const target = String(event.arguments || "").trim() || "all";
     if (event.name === "loop" || OPENCODE_LOOP_V2_PRESET_NAMES.includes(event.name)) {
@@ -2848,6 +2854,16 @@ ${await policy.buildPrompt(scope.directory, job)}`, delivery: "queue", metadata:
     const scope = scopeFor(event);
     return scope ? enqueue(scope, () => advance(scope)) : { handled: false };
   }
+  function suspendEventStream() {
+    if (eventStreamLost || disposed) return;
+    eventStreamLost = true;
+    for (const scope of scopes.values()) {
+      scope.epoch++;
+      clear(scope, "timer");
+      clear(scope, "deadline");
+      clear(scope, "companionTimer");
+    }
+  }
   async function dispose() {
     if (disposed)
       return false;
@@ -2861,7 +2877,7 @@ ${await policy.buildPrompt(scope.directory, job)}`, delivery: "queue", metadata:
     scopes.clear();
     return true;
   }
-  return Object.freeze({ onEvent, wake, dispose, hasAdmission: (sessionID) => [...scopes.values()].some(scope => current(scope) && scope.sessionID === sessionID && Boolean(scope.active || scope.admissionPending)), scheduledCount: () => [...scopes.values()].filter((scope) => scope.timer !== undefined).length });
+  return Object.freeze({ onEvent, wake, dispose, suspendEventStream, eventStreamAvailable: () => !eventStreamLost && !disposed, hasAdmission: (sessionID) => [...scopes.values()].some(scope => current(scope) && scope.sessionID === sessionID && Boolean(scope.active || scope.admissionPending)), scheduledCount: () => [...scopes.values()].filter((scope) => scope.timer !== undefined).length });
 }
 
 // src/source/runtime/events.js
@@ -3365,6 +3381,7 @@ function createOpenCode2EventBridge({
   allowInboxCommands = true,
   onEvent = async () => {},
   onError = () => {},
+  onStreamLost = () => {},
   runtimeManager = createSessionRuntimeManager()
 } = {}) {
   if (typeof onEvent !== "function")
@@ -3474,6 +3491,11 @@ function createOpenCode2EventBridge({
       if (!stopped)
         report(error);
     } finally {
+      // EOF or a failed event handler invalidates the scheduler's observations.
+      // Do not treat an ended stream as an idle host.
+      if (!stopped) {
+        try { onStreamLost() } catch (error) { report(error) }
+      }
       if (stopped && !iteratorClosed)
         await closeIterator().catch(() => {
           return;
@@ -4205,7 +4227,10 @@ var OpenCodeLoopNativePlugin = Object.freeze({
         appendLoopLog(directory, "v2-native-error", { message: String(error?.message || error) }).catch(() => {});
       }
     });
-    const bridge = createOpenCode2EventBridge({ directory, allowInboxCommands: false, onEvent: async (event) => {
+    const bridge = createOpenCode2EventBridge({ directory, allowInboxCommands: false, onStreamLost: () => {
+      runtime.suspendEventStream();
+      void appendLoopLog(directory, "v2-native-event-stream-lost", { message: "New Loop work blocked until plugin reload; unresolved admissions retained." }).catch(() => {});
+    }, onEvent: async (event) => {
       if (event.sessionID && !(event.kind === "session" && event.action === "deleted") && !await ownsSession(event.sessionID))
         return;
       return runtime.onEvent(event);
@@ -4266,6 +4291,7 @@ Prompt hooks: enabled
 Compaction ownership: native host
 Delivery: durable queue
 Scheduled timers: ${runtime.scheduledCount()}
+Event stream: ${runtime.eventStreamAvailable() ? "connected" : "unavailable; reload OpenCode"}
 Sidebar RPC: ${statusRpcState}
 Use /loop-status for paused/admitted job state.` : HELP;
         await prompt({ sessionID, text, resume: false });

@@ -22,6 +22,7 @@ export function createNativeLoopRuntime(options = {}) {
   const policy = createNativeJobPolicy({ ...options, now })
   const scopes = new Map()
   let disposed = false
+  let eventStreamLost = false
 
   function scopeFor(event) {
     const sessionID = String(event?.sessionID || "").trim()
@@ -52,7 +53,7 @@ export function createNativeLoopRuntime(options = {}) {
   }
   function deferForGoal(scope) {
     clear(scope, "companionTimer")
-    if (!current(scope)) return
+    if (eventStreamLost || !current(scope)) return
     scope.goalRetryDelay = Math.min(30000, Math.max(1000, (scope.goalRetryDelay || 500) * 2))
     scope.companionTimer = setTimer(() => {
       delete scope.companionTimer
@@ -99,9 +100,9 @@ export function createNativeLoopRuntime(options = {}) {
 
   async function schedule(scope) {
     clear(scope, "timer")
-    if (!current(scope) || scope.busy || scope.active || scope.compaction || scope.backgroundPending) return
+    if (eventStreamLost || !current(scope) || scope.busy || scope.active || scope.compaction || scope.backgroundPending) return
     const state = await read(scope)
-    if (!current(scope) || scope.busy || scope.active || scope.compaction || scope.backgroundPending) return
+    if (eventStreamLost || !current(scope) || scope.busy || scope.active || scope.compaction || scope.backgroundPending) return
     // Do not interpret a persisted reservation as proof of a crashed owner.
     // Another Loop process may still be admitting or executing it.
     const jobs = state.jobs || []
@@ -184,7 +185,7 @@ export function createNativeLoopRuntime(options = {}) {
       return result({ reason: "awaiting-owned-completion" })
     }
     const epoch = scope.epoch
-    const settled = () => current(scope) && scope.active === run && scope.epoch === epoch && !scope.busy && !scope.compaction && !scope.backgroundPending
+    const settled = () => !eventStreamLost && current(scope) && scope.active === run && scope.epoch === epoch && !scope.busy && !scope.compaction && !scope.backgroundPending
     const state = await read(scope)
     if (!settled()) return result({ reason: "terminal-boundary-changed" })
     const job = (state.jobs || []).find((entry) => entry.id === run.jobID)
@@ -210,7 +211,7 @@ export function createNativeLoopRuntime(options = {}) {
 
   async function dispatch(scope, state, job, kind) {
     const epoch = scope.epoch
-    const isCurrent = () => current(scope) && scope.epoch === epoch && !scope.busy && !scope.compaction && !scope.backgroundPending
+    const isCurrent = () => !eventStreamLost && current(scope) && scope.epoch === epoch && !scope.busy && !scope.compaction && !scope.backgroundPending
     let request
     if (kind === "prompt") request = { sessionID: scope.sessionID, id: id(), text: `${PREFIX}\n\n${await policy.buildPrompt(scope.directory, job)}`, delivery: "queue", metadata: { opencode_loop_v2: true, opencode_loop_job: job.id } }
     else if (kind === "compact" || kind === "cadence") request = { sessionID: scope.sessionID, id: id(), delivery: "queue" }
@@ -334,11 +335,12 @@ export function createNativeLoopRuntime(options = {}) {
   }
 
   async function advance(scope) {
+    if (eventStreamLost) return result({ reason: "event-stream-unavailable" })
     if (!current(scope) || scope.busy || scope.compaction || scope.active || scope.backgroundPending) return result({ reason: "host-not-idle" })
     const epoch = scope.epoch
     const state = await read(scope)
     clear(scope, "companionTimer")
-    if (!current(scope) || scope.epoch !== epoch || scope.busy || scope.compaction || scope.active || scope.backgroundPending) return result({ reason: "host-not-idle" })
+    if (eventStreamLost || !current(scope) || scope.epoch !== epoch || scope.busy || scope.compaction || scope.active || scope.backgroundPending) return result({ reason: "host-not-idle" })
     const unresolved = (state.jobs || []).filter(job => job.v2Run)
     if (unresolved.length) {
       // A competing live writer and an orphaned restart look identical here.
@@ -356,12 +358,13 @@ export function createNativeLoopRuntime(options = {}) {
       if (!eligible(job)) continue
       if (blocked(job).length) continue
       if (job.watchPaths?.length && await policy.watchChanged(scope.directory, job)) job.watchTriggered = true
-      const safe = () => current(scope) && !scope.busy && !scope.compaction && !scope.active && !scope.backgroundPending && scope.epoch === epoch
+      const safe = () => !eventStreamLost && current(scope) && !scope.busy && !scope.compaction && !scope.active && !scope.backgroundPending && scope.epoch === epoch
       if (!safe()) return result({ reason: "foreground-or-compaction" })
       // Stop conditions apply even when a future timer or watch is not due.
       if (!await policy.checkStop(scope, job)) {
+        if (!safe()) return result({ reason: "terminal-boundary-changed" })
         await save(scope, state)
-        await policy.notify(scope, job, job.pauseReason)
+        if (safe()) await policy.notify(scope, job, job.pauseReason)
         return advance(scope)
       }
       if (dueAt(job) > now()) continue
@@ -381,6 +384,9 @@ export function createNativeLoopRuntime(options = {}) {
   }
 
   async function command(scope, event) {
+    if (eventStreamLost && (event.name === "loop" || OPENCODE_LOOP_V2_PRESET_NAMES.includes(event.name) || ["loop-now", "loop-resume"].includes(event.name))) {
+      return result({ accepted: false, error: "Loop event stream unavailable. Reload OpenCode and review unresolved admissions before starting or resuming work." })
+    }
     const state = await read(scope)
     const target = String(event.arguments || "").trim() || "all"
     if (event.name === "loop" || OPENCODE_LOOP_V2_PRESET_NAMES.includes(event.name)) {
@@ -594,6 +600,16 @@ export function createNativeLoopRuntime(options = {}) {
     const scope = scopeFor(event)
     return scope ? enqueue(scope, () => advance(scope)) : { handled: false }
   }
+  function suspendEventStream() {
+    if (eventStreamLost || disposed) return
+    eventStreamLost = true
+    for (const scope of scopes.values()) {
+      scope.epoch++
+      clear(scope, "timer")
+      clear(scope, "deadline")
+      clear(scope, "companionTimer")
+    }
+  }
   async function dispose() {
     if (disposed) return false
     disposed = true
@@ -602,5 +618,5 @@ export function createNativeLoopRuntime(options = {}) {
     scopes.clear()
     return true
   }
-  return Object.freeze({ onEvent, wake, dispose, hasAdmission: (sessionID) => [...scopes.values()].some(scope => current(scope) && scope.sessionID === sessionID && Boolean(scope.active || scope.admissionPending)), scheduledCount: () => [...scopes.values()].filter((scope) => scope.timer !== undefined).length })
+  return Object.freeze({ onEvent, wake, dispose, suspendEventStream, eventStreamAvailable: () => !eventStreamLost && !disposed, hasAdmission: (sessionID) => [...scopes.values()].some(scope => current(scope) && scope.sessionID === sessionID && Boolean(scope.active || scope.admissionPending)), scheduledCount: () => [...scopes.values()].filter((scope) => scope.timer !== undefined).length })
 }
