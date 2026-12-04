@@ -983,21 +983,34 @@ function mergeStateJobs(baseJobs, intendedJobs, currentJobs) {
   }
   return merged;
 }
-async function writeState(directory, sessionID, state) {
-  await withStateWriteLock(directory, sessionID, async () => {
+async function writeState(directory, sessionID, state, { admission } = {}) {
+  return withStateWriteLock(directory, sessionID, async () => {
     const target = statePath(directory, sessionID);
     await assertStatePathSafe(directory, target);
     const current = await readStateFile(directory, sessionID);
     const baseline = state?.[STATE_BASELINE];
+    if (admission) {
+      // Claim the durable session reservation inside the existing process lock.
+      // Ordinary merge semantics alone can silently discard a competing marker.
+      const matches = (rows) => (rows || []).filter(job => job?.id === admission.jobID);
+      const before = matches(baseline), live = matches(current.jobs), intended = matches(state.jobs);
+      if (!Array.isArray(baseline) || before.length !== 1 || live.length !== 1 || intended.length !== 1
+        || (current.jobs || []).some(job => job?.v2Run)
+        || !stateValuesEqual(before[0], live[0])
+        || intended[0].v2Run?.id !== admission.runID) return false;
+    }
     let jobs = structuredClone(state.jobs || []);
     if (Array.isArray(baseline)) {
       jobs = mergeStateJobs(baseline, jobs, current.jobs || []);
     }
+    if (admission && (jobs.filter(job => job?.v2Run).length !== 1 ||
+      !jobs.some(job => job?.id === admission.jobID && job.v2Run?.id === admission.runID))) return false;
     const payload = JSON.stringify({ version: 4, jobs }, null, 2);
     await writeFileAtomically(target, payload);
     state.jobs = structuredClone(jobs);
     if (Array.isArray(baseline))
       state[STATE_BASELINE] = structuredClone(jobs);
+    return true;
   });
 }
 async function removeState(directory, sessionID) {
@@ -2458,7 +2471,15 @@ ${await policy.buildPrompt(scope.directory, job)}`, delivery: "queue", metadata:
     };
     scope.admissionPending = true;
     job.v2Run = { id: run.id, kind, status: "admitting", createdAt: run.createdAt };
-    try { await save(scope, state) } finally { scope.admissionPending = false }
+    let claimed;
+    try {
+      claimed = await writeState(scope.directory, scope.sessionID, state, { admission: { jobID: run.jobID, runID: run.id } });
+    } finally { scope.admissionPending = false; }
+    if (!claimed) {
+      await note(scope, "admission-conflict", { jobID: run.jobID });
+      await schedule(scope);
+      return result({ reason: "admission-conflict" });
+    }
     job = state.jobs.find((entry) => entry.id === run.jobID);
     if (!isCurrent() || !job || !eligible(job)) {
       if (job?.v2Run?.id === run.id) {
@@ -2476,6 +2497,23 @@ ${await policy.buildPrompt(scope.directory, job)}`, delivery: "queue", metadata:
       if (reserved) deferForGoal(scope);
       return result({ reason: reserved ? "goal-owns-session" : "admission-withdrawn" });
     }
+    // Recheck the exact persisted marker after the async peer lookup. A
+    // concurrent pause, remove or edit must not authorize the stale request.
+    const latest = await read(scope);
+    const liveJob = latest.jobs.find(entry => entry.id === run.jobID);
+    if (!isCurrent() || !liveJob || !eligible(liveJob) ||
+      liveJob.v2Run?.id !== run.id ||
+      latest.jobs.some(entry => entry.id !== run.jobID && entry.v2Run) ||
+      JSON.stringify(liveJob) !== JSON.stringify(job)) {
+      if (liveJob?.v2Run?.id === run.id) {
+        delete liveJob.v2Run;
+        await save(scope, latest);
+      }
+      await schedule(scope);
+      return result({ reason: "admission-withdrawn" });
+    }
+    state = latest;
+    job = liveJob;
     scope.active = run;
     clear(scope, "timer");
     try {

@@ -436,21 +436,34 @@ function mergeStateJobs(baseJobs, intendedJobs, currentJobs) {
   return merged
 }
 
-export async function writeState(directory, sessionID, state) {
-  await withStateWriteLock(directory, sessionID, async () => {
+export async function writeState(directory, sessionID, state, { admission } = {}) {
+  return withStateWriteLock(directory, sessionID, async () => {
     const target = statePath(directory, sessionID)
     await assertStatePathSafe(directory, target)
     const current = await readStateFile(directory, sessionID)
     const baseline = state?.[STATE_BASELINE]
+    if (admission) {
+      // Claim the durable session reservation inside the existing process lock.
+      // Ordinary merge semantics alone can silently discard a competing marker.
+      const matches = (rows) => (rows || []).filter(job => job?.id === admission.jobID)
+      const before = matches(baseline), live = matches(current.jobs), intended = matches(state.jobs)
+      if (!Array.isArray(baseline) || before.length !== 1 || live.length !== 1 || intended.length !== 1
+        || (current.jobs || []).some(job => job?.v2Run)
+        || !stateValuesEqual(before[0], live[0])
+        || intended[0].v2Run?.id !== admission.runID) return false
+    }
     let jobs = structuredClone(state.jobs || [])
     if (Array.isArray(baseline)) {
       jobs = mergeStateJobs(baseline, jobs, current.jobs || [])
     }
+    if (admission && (jobs.filter(job => job?.v2Run).length !== 1 ||
+      !jobs.some(job => job?.id === admission.jobID && job.v2Run?.id === admission.runID))) return false
     const payload = JSON.stringify({ version: 4, jobs }, null, 2)
     await writeFileAtomically(target, payload)
     // A failed disk write must not advance the in-memory snapshot baseline.
     state.jobs = structuredClone(jobs)
     if (Array.isArray(baseline)) state[STATE_BASELINE] = structuredClone(jobs)
+    return true
   })
 }
 
