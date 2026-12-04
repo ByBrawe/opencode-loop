@@ -93,12 +93,15 @@ export const OpenCodeLoopNativePlugin = Object.freeze({
       cancel: undefined,
       onError: (error) => { void appendLoopLog(directory, "v2-native-error", { message: String(error?.message || error) }).catch(() => {}) },
     })
-    const bridge = createOpenCode2EventBridge({ directory, allowInboxCommands: false, onStreamLost: () => {
+    const bridge = createOpenCode2EventBridge({ directory, workspaceID:ctx.location?.workspaceID, allowInboxCommands: false, onStreamLost: () => {
       runtime.suspendEventStream();
       lifecycleAbort.abort();
       void appendLoopLog(directory, "v2-native-event-stream-lost", { message: "New Loop work blocked until plugin reload; unresolved admissions retained." }).catch(() => {});
     }, onEvent: async (event) => {
-      if (event.sessionID && !(event.kind === "session" && event.action === "deleted") && !await ownsSession(event.sessionID)) return
+      if (event.sessionID && !(event.kind === "session" && event.action === "deleted") && !await ownsSession(event.sessionID)) {
+        runtime.suspendSession(event.sessionID);
+        return;
+      }
       return runtime.onEvent(event)
     }, onError: (error) => { void appendLoopLog(directory, "v2-native-event-error", { message: String(error?.message || error) }).catch(() => {}) } })
     let closed = false

@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto"
+import path from "node:path"
 import { nativeGoalReservesSession } from "./native-companion.js"
 import { parseLoopArgs, splitFirst } from "../core/args.js"
 import { actionKind, matchJob, presetDefaults, applyTestfixPreset } from "../core/jobs.js"
@@ -37,14 +38,32 @@ export function createNativeLoopRuntime(options = {}) {
   let eventStreamLost = false
 
   function scopeFor(event) {
-    const sessionID = String(event?.sessionID || "").trim()
-    const directory = String(event?.directory || options.directory || "").trim()
-    if (!sessionID || !directory) return undefined
-    const key = `${directory}\u0000${sessionID}`
-    if (!scopes.has(key)) scopes.set(key, { key, sessionID, directory, epoch: 0, busy: false, queue: Promise.resolve() })
-    return scopes.get(key)
+    if (disposed) return undefined;
+    const sessionID = String(event?.sessionID || "").trim();
+    const reported = String(event?.directory || options.directory || "").trim();
+    if (!sessionID || !reported || !path.isAbsolute(reported)) return undefined;
+    const configured = typeof options.directory === "string" && options.directory.trim() ? options.directory : undefined;
+    if (configured && (!path.isAbsolute(configured) || path.relative(path.resolve(configured),path.resolve(reported)) !== "")) return undefined;
+    // The same Windows path with different case, separators or a trailing
+    // slash must not create a second scheduler for the same native session.
+    const directory = path.resolve(configured || reported);
+    const canonical = process.platform === "win32" ? directory.toLowerCase() : directory;
+    const key = JSON.stringify([canonical,sessionID]);
+    if (!scopes.has(key)) scopes.set(key,{key,sessionID,directory,epoch:0,busy:false,queue:Promise.resolve()});
+    return scopes.get(key);
   }
-  const current = (scope) => !disposed && !scope.deleted
+  const current = scope => !disposed && !scope.deleted && scopes.get(scope.key)===scope;
+  // A failed location observation is not an idle boundary. Invalidate
+  // in-flight preparation but retain the exact native admission for review.
+  function suspendSession(sessionID) {
+    for (const scope of scopes.values()) {
+      if (scope.sessionID!==sessionID) continue;
+      scope.epoch++;
+      scope.busy=true;
+      if (scope.active) scope.active.foreground=true;
+      clear(scope,"timer");clear(scope,"deadline");clear(scope,"companionTimer");
+    }
+  }
   const read = (scope) => readState(scope.directory, scope.sessionID)
   const save = (scope, state) => writeState(scope.directory, scope.sessionID, state)
   const report = (error) => { try { options.onError?.(error) } catch {} }
@@ -80,8 +99,7 @@ export function createNativeLoopRuntime(options = {}) {
     const pending = scope.queue.catch(() => {}).then(async () => {
       if (!current(scope)) return result({ reason: "disposed" })
       if (typeof options.scopeAllowed === "function" && !await options.scopeAllowed(scope)) {
-        scope.epoch++
-        clear(scope, "timer"); clear(scope, "deadline"); clear(scope, "companionTimer")
+        suspendSession(scope.sessionID)
         return result({ accepted: false, reason: "session-location-mismatch", error: "Native session location cannot be verified for this project/worktree." })
       }
       return current(scope) ? task() : result({ reason: "disposed" })
@@ -803,5 +821,5 @@ export function createNativeLoopRuntime(options = {}) {
     scopes.clear()
     return true
   }
-  return Object.freeze({ onEvent, wake, dispose, suspendEventStream, eventStreamAvailable: () => !eventStreamLost && !disposed, hasAdmission: (sessionID) => [...scopes.values()].some(scope => current(scope) && scope.sessionID === sessionID && Boolean(scope.active || scope.admissionPending)), scheduledCount: () => [...scopes.values()].filter((scope) => scope.timer !== undefined).length })
+  return Object.freeze({ onEvent, wake, dispose, suspendSession, suspendEventStream, eventStreamAvailable: () => !eventStreamLost && !disposed, hasAdmission: (sessionID) => [...scopes.values()].some(scope => current(scope) && scope.sessionID === sessionID && Boolean(scope.active || scope.admissionPending)), scheduledCount: () => [...scopes.values()].filter((scope) => scope.timer !== undefined).length })
 }

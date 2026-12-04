@@ -1,3 +1,4 @@
+import path from "node:path"
 import { normalizeOpenCodeEvent } from "../runtime/events.js"
 import { createSessionRuntimeManager } from "../runtime/session-manager.js"
 import { normalizeOpenCode2NativeEvent } from "./events.js"
@@ -20,12 +21,14 @@ function eventStream(registration) {
 }
 
 function sameDirectory(expected, actual) {
-  if (!expected || !actual) return true
-  return String(expected) === String(actual)
+  if (!expected || !actual) return true;
+  if (!path.isAbsolute(String(expected)) || !path.isAbsolute(String(actual))) return false;
+  return path.relative(path.resolve(String(expected)),path.resolve(String(actual))) === "";
 }
 
 export function createOpenCode2EventBridge({
   directory,
+  workspaceID,
   allowInboxCommands = true,
   onEvent = async () => {},
   onError = () => {},
@@ -105,6 +108,10 @@ export function createOpenCode2EventBridge({
     if (!allowInboxCommands && raw?.type === "session.inbox.enqueued") return undefined
     const event = normalize(raw)
     if (!event || !sameDirectory(directory, event.directory)) return undefined
+    // Only reject an explicitly different workspace. Older events may omit
+    // workspace identity; native session.get still verifies those events.
+    const eventWorkspace=raw?.location?.workspaceID ?? raw?.data?.location?.workspaceID;
+    if (eventWorkspace!=null && eventWorkspace!==(workspaceID??"")) return undefined
     if (typeof raw?.id === "string") {
       if (seenEventIDs.has(raw.id)) return undefined
       seenEventIDs.add(raw.id)

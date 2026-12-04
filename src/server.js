@@ -2266,16 +2266,32 @@ function createNativeLoopRuntime(options = {}) {
   let disposed = false;
   let eventStreamLost = false;
   function scopeFor(event) {
+    if (disposed) return undefined;
     const sessionID = String(event?.sessionID || "").trim();
-    const directory = String(event?.directory || options.directory || "").trim();
-    if (!sessionID || !directory)
-      return;
-    const key = `${directory}\x00${sessionID}`;
-    if (!scopes.has(key))
-      scopes.set(key, { key, sessionID, directory, epoch: 0, busy: false, queue: Promise.resolve() });
+    const reported = String(event?.directory || options.directory || "").trim();
+    if (!sessionID || !reported || !path.isAbsolute(reported)) return undefined;
+    const configured = typeof options.directory === "string" && options.directory.trim() ? options.directory : undefined;
+    if (configured && (!path.isAbsolute(configured) || path.relative(path.resolve(configured),path.resolve(reported)) !== "")) return undefined;
+    // The same Windows path with different case, separators or a trailing
+    // slash must not create a second scheduler for the same native session.
+    const directory = path.resolve(configured || reported);
+    const canonical = process.platform === "win32" ? directory.toLowerCase() : directory;
+    const key = JSON.stringify([canonical,sessionID]);
+    if (!scopes.has(key)) scopes.set(key,{key,sessionID,directory,epoch:0,busy:false,queue:Promise.resolve()});
     return scopes.get(key);
   }
-  const current = (scope) => !disposed && !scope.deleted;
+  const current = scope => !disposed && !scope.deleted && scopes.get(scope.key)===scope;
+  // A failed location observation is not an idle boundary. Invalidate
+  // in-flight preparation but retain the exact native admission for review.
+  function suspendSession(sessionID) {
+    for (const scope of scopes.values()) {
+      if (scope.sessionID!==sessionID) continue;
+      scope.epoch++;
+      scope.busy=true;
+      if (scope.active) scope.active.foreground=true;
+      clear(scope,"timer");clear(scope,"deadline");clear(scope,"companionTimer");
+    }
+  }
   const read = (scope) => readState(scope.directory, scope.sessionID);
   const save = (scope, state) => writeState(scope.directory, scope.sessionID, state);
   const report = (error) => {
@@ -2312,10 +2328,7 @@ function createNativeLoopRuntime(options = {}) {
       if (!current(scope))
         return result({ reason: "disposed" });
       if (typeof options.scopeAllowed === "function" && !await options.scopeAllowed(scope)) {
-        scope.epoch++;
-        clear(scope, "timer");
-        clear(scope, "deadline");
-        clear(scope, "companionTimer");
+        suspendSession(scope.sessionID);
         return result({ accepted: false, reason: "session-location-mismatch", error: "Native session location cannot be verified for this project/worktree." });
       }
       return current(scope) ? task() : result({ reason: "disposed" });
@@ -3072,7 +3085,7 @@ function createNativeLoopRuntime(options = {}) {
     scopes.clear();
     return true;
   }
-  return Object.freeze({ onEvent, wake, dispose, suspendEventStream, eventStreamAvailable: () => !eventStreamLost && !disposed, hasAdmission: (sessionID) => [...scopes.values()].some(scope => current(scope) && scope.sessionID === sessionID && Boolean(scope.active || scope.admissionPending)), scheduledCount: () => [...scopes.values()].filter((scope) => scope.timer !== undefined).length });
+  return Object.freeze({ onEvent, wake, dispose, suspendSession, suspendEventStream, eventStreamAvailable: () => !eventStreamLost && !disposed, hasAdmission: (sessionID) => [...scopes.values()].some(scope => current(scope) && scope.sessionID === sessionID && Boolean(scope.active || scope.admissionPending)), scheduledCount: () => [...scopes.values()].filter((scope) => scope.timer !== undefined).length });
 }
 
 // src/source/runtime/events.js
@@ -3567,12 +3580,14 @@ function eventStream(registration) {
   return stream;
 }
 function sameDirectory(expected, actual) {
-  if (!expected || !actual)
-    return true;
-  return String(expected) === String(actual);
+  if (!expected || !actual) return true;
+  if (!path.isAbsolute(String(expected)) || !path.isAbsolute(String(actual))) return false;
+  return path.relative(path.resolve(String(expected)),path.resolve(String(actual))) === "";
 }
+
 function createOpenCode2EventBridge({
   directory,
+  workspaceID,
   allowInboxCommands = true,
   onEvent = async () => {},
   onError = () => {},
@@ -3652,6 +3667,10 @@ function createOpenCode2EventBridge({
     if (!allowInboxCommands && raw?.type === "session.inbox.enqueued") return undefined
     const event = normalize(raw)
     if (!event || !sameDirectory(directory, event.directory)) return undefined
+    // Only reject an explicitly different workspace. Older events may omit
+    // workspace identity; native session.get still verifies those events.
+    const eventWorkspace=raw?.location?.workspaceID ?? raw?.data?.location?.workspaceID;
+    if (eventWorkspace!=null && eventWorkspace!==(workspaceID??"")) return undefined
     if (typeof raw?.id === "string") {
       if (seenEventIDs.has(raw.id)) return undefined
       seenEventIDs.add(raw.id)
@@ -4459,13 +4478,15 @@ var OpenCodeLoopNativePlugin = Object.freeze({
         appendLoopLog(directory, "v2-native-error", { message: String(error?.message || error) }).catch(() => {});
       }
     });
-    const bridge = createOpenCode2EventBridge({ directory, allowInboxCommands: false, onStreamLost: () => {
+    const bridge = createOpenCode2EventBridge({ directory, workspaceID:ctx.location?.workspaceID, allowInboxCommands: false, onStreamLost: () => {
       runtime.suspendEventStream();
       lifecycleAbort.abort();
       void appendLoopLog(directory, "v2-native-event-stream-lost", { message: "New Loop work blocked until plugin reload; unresolved admissions retained." }).catch(() => {});
     }, onEvent: async (event) => {
-      if (event.sessionID && !(event.kind === "session" && event.action === "deleted") && !await ownsSession(event.sessionID))
+      if (event.sessionID && !(event.kind === "session" && event.action === "deleted") && !await ownsSession(event.sessionID)) {
+        runtime.suspendSession(event.sessionID);
         return;
+      }
       return runtime.onEvent(event);
     }, onError: (error) => {
       appendLoopLog(directory, "v2-native-event-error", { message: String(error?.message || error) }).catch(() => {});
