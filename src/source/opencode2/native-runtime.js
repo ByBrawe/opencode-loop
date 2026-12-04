@@ -444,7 +444,7 @@ export function createNativeLoopRuntime(options = {}) {
     await save(scope, state)
     if (state.jobs.some((job) => job.id === scope.active?.jobID && job.paused)) await cancelPending(scope, state)
     if (["loop-stop", "loop-remove", "loop-clear"].includes(event.name)) {
-      state.jobs = state.jobs.filter(job => !selectedIDs.has(job.id) || scope.active?.jobID === job.id || (job.v2Run && event.name !== "loop-remove"))
+      state.jobs = state.jobs.filter(job => !selectedIDs.has(job.id) || scope.active?.jobID === job.id || job.v2Run)
       // Save through the merge-aware writer, including an empty selection.
       // Unlinking the shard could erase a concurrently created unrelated job.
       await save(scope, state)
