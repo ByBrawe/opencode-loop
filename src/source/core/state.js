@@ -265,6 +265,23 @@ async function withStateWriteLock(directory, sessionID, fn) {
   }
 }
 
+function assertStoredLoopJobs(jobs) {
+  if (!Array.isArray(jobs)) throw new SyntaxError("invalid Loop state schema: jobs must be an array");
+  const ids = new Set();
+  for (const job of jobs) {
+    if (!job || typeof job !== "object" || Array.isArray(job) ||
+        typeof job.id !== "string" || !job.id.trim() || ids.has(job.id)) {
+      throw new SyntaxError("invalid or duplicate Loop job identity");
+    }
+    ids.add(job.id);
+    if (job.v2Run != null && (typeof job.v2Run !== "object" || Array.isArray(job.v2Run) ||
+        typeof job.v2Run.id !== "string" || !job.v2Run.id.trim())) {
+      throw new SyntaxError("invalid Loop admission identity");
+    }
+  }
+  return jobs;
+}
+
 async function readStateFile(directory, sessionID, { backupCorrupt = true } = {}) {
   const target = statePath(directory, sessionID)
   await assertStatePathSafe(directory, target)
@@ -275,7 +292,7 @@ async function readStateFile(directory, sessionID, { backupCorrupt = true } = {}
       if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.jobs)) {
         throw new SyntaxError("invalid Loop state schema: jobs must be an array")
       }
-      return { version: 4, jobs: parsed.jobs }
+      return { version: 4, jobs: assertStoredLoopJobs(parsed.jobs) }
     } catch (error) {
       if (error?.code === "ENOENT") return { version: 4, jobs: [] }
       const transient = error instanceof SyntaxError || isRetriableStateWriteError(error)
@@ -445,6 +462,7 @@ export async function writeState(directory, sessionID, state, { admission, expec
     }
     if (admission && (jobs.filter(job => job?.v2Run).length !== 1 ||
       !jobs.some(job => job?.id === admission.jobID && job.v2Run?.id === admission.runID))) return false
+    assertStoredLoopJobs(jobs);
     const payload = JSON.stringify({ version: 4, jobs }, null, 2)
     await writeFileAtomically(target, payload)
     // A failed disk write must not advance the in-memory snapshot baseline.

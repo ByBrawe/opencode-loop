@@ -52,13 +52,16 @@ export function createNativeLoopRuntime(options = {}) {
     }
   }
   function deferForGoal(scope) {
+    clear(scope, "timer");
     clear(scope, "companionTimer")
     if (eventStreamLost || !current(scope)) return
     scope.goalRetryDelay = Math.min(30000, Math.max(1000, (scope.goalRetryDelay || 500) * 2))
-    scope.companionTimer = setTimer(() => {
+    const timer = setTimer(() => {
+      if (scope.companionTimer !== timer) return;
       delete scope.companionTimer
       return enqueue(scope, () => advance(scope)).catch(report)
     }, scope.goalRetryDelay)
+    scope.companionTimer = timer;
     scope.companionTimer?.unref?.()
   }
   function enqueue(scope, task) {
@@ -105,7 +108,9 @@ export function createNativeLoopRuntime(options = {}) {
     if (eventStreamLost || !current(scope) || scope.busy || scope.active || scope.compaction || scope.backgroundPending) return
     // Do not interpret a persisted reservation as proof of a crashed owner.
     // Another Loop process may still be admitting or executing it.
-    const jobs = state.jobs || []
+    const jobs = state.jobs || [];
+    if (!jobs.some(job => eligible(job) && !blocked(job).length)) { clear(scope, "companionTimer"); return; }
+    if (scope.companionTimer !== undefined) return;
     const reserved = jobs.some(job => job.v2Run)
     let delay = reserved && jobs.some(job => !job.v2Run && eligible(job) && !blocked(job).length) ? 30_000 : Infinity
     for (const job of reserved ? [] : jobs) {
@@ -121,10 +126,12 @@ export function createNativeLoopRuntime(options = {}) {
       if (job.maxRuntimeMs > 0 && Number.isFinite(expiresAt)) delay = Math.min(delay, Math.max(1, expiresAt - now()))
     }
     if (!Number.isFinite(delay)) return
-    scope.timer = setTimer(() => {
+    const timer = setTimer(() => {
+      if (scope.timer !== timer) return;
       delete scope.timer
       return enqueue(scope, () => advance(scope)).catch(report)
     }, Math.max(1, Math.min(delay, 2_147_483_647)))
+    scope.timer = timer;
     scope.timer?.unref?.()
   }
 
@@ -215,16 +222,23 @@ export function createNativeLoopRuntime(options = {}) {
   // No native request has been invoked on this path. Release only our exact
   // durable marker, preserving a concurrent stop and never touching a peer.
   async function withdrawPreparation(scope, run, reason, pauseForReview = false) {
-    const fresh = await read(scope)
-    const job = fresh.jobs.find(entry => entry.id === run.jobID)
-    if (job?.v2Run?.id === run.id) {
-      if (pauseForReview && !job.paused && !job.stopRequested) policy.pause(job, reason)
-      delete job.v2Run
-      if (job.stopRequested) fresh.jobs = fresh.jobs.filter(entry => entry.id !== job.id)
-      await save(scope, fresh)
+    const expectedReservation = {jobID:run.jobID,runID:run.id};
+    for (let attempt=0; attempt<3; attempt++) {
+      const fresh = await read(scope);
+      const job = fresh.jobs.find(entry => entry.id === run.jobID);
+      if (job?.v2Run?.id !== run.id) break;
+      if (pauseForReview && !job.paused && !job.stopRequested) policy.pause(job, reason);
+      delete job.v2Run;
+      if (job.stopRequested) fresh.jobs = fresh.jobs.filter(entry => entry.id !== job.id);
+      if (await writeState(scope.directory, scope.sessionID, fresh, {expectedReservation})) break;
+      if (attempt === 2) {
+        await note(scope, "preparation-release-conflict", {jobID:run.jobID});
+        await schedule(scope);
+        return result({reason:"preparation-release-conflict"});
+      }
     }
-    await schedule(scope)
-    return result({ reason })
+    await schedule(scope);
+    return result({ reason });
   }
 
   async function dispatch(scope, state, job, kind) {
@@ -296,12 +310,24 @@ export function createNativeLoopRuntime(options = {}) {
     // Preflight and branch changes are real side effects. They must not run
     // before the reservation is durable, even when no model prompt is sent.
     const expectedReservation = {jobID:run.jobID,runID:run.id};
+    const preparationBaseline = JSON.stringify(job);
+    const canPrepare = async () => {
+      if (!isCurrent()) return false;
+      if (typeof options.scopeAllowed === "function" && !await options.scopeAllowed(scope)) return false;
+      if (!isCurrent() || await goalReserves(scope) || !isCurrent()) return false;
+      const observed = await read(scope);
+      const entry = observed.jobs.find(candidate=>candidate.id===run.jobID);
+      return isCurrent() && entry?.v2Run?.id===run.id && eligible(entry) &&
+        !observed.jobs.some(candidate=>candidate.id!==run.jobID && candidate.v2Run) &&
+        JSON.stringify(entry)===preparationBaseline;
+    };
     let prepared = false;
     try {
-      prepared = await policy.prepare(scope, job, isCurrent);
-      if (prepared && isCurrent() && kind === "prompt") {
+      prepared = await policy.prepare(scope, job, canPrepare);
+      if (prepared && await canPrepare() && kind === "prompt") {
         request.text = `${PREFIX}\n\n${await policy.buildPrompt(scope.directory, job)}`;
       }
+      if (prepared) prepared = await canPrepare();
     } catch (error) {
       policy.pause(job, "preparation-failed", true);
       job.lastError = String(error?.message || error);
@@ -545,8 +571,9 @@ export function createNativeLoopRuntime(options = {}) {
       return result({ reason: "compacting" })
     }
     if (event.kind === "session" && event.action === "status" && ["busy", "retry"].includes(event.status)) {
-      scope.busy = true
-      clear(scope, "timer")
+      if (!scope.busy) scope.epoch++;
+      scope.busy = true;
+      clear(scope, "timer");
       return result()
     }
     if (event.kind === "session" && event.action === "deleted") {

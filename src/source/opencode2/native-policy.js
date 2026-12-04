@@ -63,19 +63,19 @@ export function createNativeJobPolicy(options = {}) {
   }
 
   async function prepare(scope, job, isCurrent = () => true) {
-    if (!await checkStop(scope, job) || !isCurrent()) return false
+    if (!await checkStop(scope, job) || !await isCurrent()) return false
     if (job.dryRun) return true
     if (job.preflightCommand) {
       const result = await shell(scope, job, job.preflightCommand, "preflight")
       job.lastPreflightCode = result.code
       if (result.code !== 0) return pause(job, "preflight-failed", true)
     }
-    if (!isCurrent()) return false
+    if (!await isCurrent()) return false
     if (job.branch) {
       await workspace.ensureBranch(scope.directory, job, undefined, scope.sessionID)
       if (!job.branchDone) return pause(job, "branch-unavailable", true)
     }
-    return isCurrent()
+    return Boolean(await isCurrent())
   }
 
   async function finish(scope, job, isCurrent = () => true) {

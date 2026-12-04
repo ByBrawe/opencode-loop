@@ -826,6 +826,23 @@ async function withStateWriteLock(directory, sessionID, fn) {
     }
   }
 }
+function assertStoredLoopJobs(jobs) {
+  if (!Array.isArray(jobs)) throw new SyntaxError("invalid Loop state schema: jobs must be an array");
+  const ids = new Set();
+  for (const job of jobs) {
+    if (!job || typeof job !== "object" || Array.isArray(job) ||
+        typeof job.id !== "string" || !job.id.trim() || ids.has(job.id)) {
+      throw new SyntaxError("invalid or duplicate Loop job identity");
+    }
+    ids.add(job.id);
+    if (job.v2Run != null && (typeof job.v2Run !== "object" || Array.isArray(job.v2Run) ||
+        typeof job.v2Run.id !== "string" || !job.v2Run.id.trim())) {
+      throw new SyntaxError("invalid Loop admission identity");
+    }
+  }
+  return jobs;
+}
+
 async function readStateFile(directory, sessionID, { backupCorrupt = true } = {}) {
   const target = statePath(directory, sessionID);
   await assertStatePathSafe(directory, target);
@@ -836,7 +853,7 @@ async function readStateFile(directory, sessionID, { backupCorrupt = true } = {}
       if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.jobs)) {
         throw new SyntaxError("invalid Loop state schema: jobs must be an array");
       }
-      return { version: 4, jobs: parsed.jobs };
+      return { version: 4, jobs: assertStoredLoopJobs(parsed.jobs) };
     } catch (error) {
       if (error?.code === "ENOENT")
         return { version: 4, jobs: [] };
@@ -998,6 +1015,7 @@ async function writeState(directory, sessionID, state, { admission, expectedRese
     }
     if (admission && (jobs.filter(job => job?.v2Run).length !== 1 ||
       !jobs.some(job => job?.id === admission.jobID && job.v2Run?.id === admission.runID))) return false;
+    assertStoredLoopJobs(jobs);
     const payload = JSON.stringify({ version: 4, jobs }, null, 2);
     await writeFileAtomically(target, payload);
     state.jobs = structuredClone(jobs);
@@ -2106,7 +2124,7 @@ function createNativeJobPolicy(options = {}) {
     return true;
   }
   async function prepare(scope, job, isCurrent = () => true) {
-    if (!await checkStop(scope, job) || !isCurrent())
+    if (!await checkStop(scope, job) || !await isCurrent())
       return false;
     if (job.dryRun)
       return true;
@@ -2116,14 +2134,14 @@ function createNativeJobPolicy(options = {}) {
       if (result.code !== 0)
         return pause(job, "preflight-failed", true);
     }
-    if (!isCurrent())
+    if (!await isCurrent())
       return false;
     if (job.branch) {
       await workspace.ensureBranch(scope.directory, job, undefined, scope.sessionID);
       if (!job.branchDone)
         return pause(job, "branch-unavailable", true);
     }
-    return isCurrent();
+    return Boolean(await isCurrent());
   }
   async function finish(scope, job, isCurrent = () => true) {
     if (!isCurrent() || job.dryRun)
@@ -2241,14 +2259,17 @@ function createNativeLoopRuntime(options = {}) {
     }
   }
   function deferForGoal(scope) {
+    clear(scope, "timer");
     clear(scope, "companionTimer");
     if (eventStreamLost || !current(scope))
       return;
     scope.goalRetryDelay = Math.min(30000, Math.max(1000, (scope.goalRetryDelay || 500) * 2));
-    scope.companionTimer = setTimer(() => {
+    const timer = setTimer(() => {
+      if (scope.companionTimer !== timer) return;
       delete scope.companionTimer;
       return enqueue(scope, () => advance(scope)).catch(report);
     }, scope.goalRetryDelay);
+    scope.companionTimer = timer;
     scope.companionTimer?.unref?.();
   }
   function enqueue(scope, task) {
@@ -2308,6 +2329,8 @@ function createNativeLoopRuntime(options = {}) {
     if (eventStreamLost || !current(scope) || scope.busy || scope.active || scope.compaction || scope.backgroundPending)
       return;
     const jobs = state.jobs || [];
+    if (!jobs.some(job => eligible(job) && !blocked(job).length)) { clear(scope, "companionTimer"); return; }
+    if (scope.companionTimer !== undefined) return;
     const reserved = jobs.some((job) => job.v2Run);
     let delay = reserved && jobs.some((job) => !job.v2Run && eligible(job) && !blocked(job).length) ? 30000 : Infinity;
     for (const job of reserved ? [] : jobs) {
@@ -2328,10 +2351,12 @@ function createNativeLoopRuntime(options = {}) {
     }
     if (!Number.isFinite(delay))
       return;
-    scope.timer = setTimer(() => {
+    const timer = setTimer(() => {
+      if (scope.timer !== timer) return;
       delete scope.timer;
       return enqueue(scope, () => advance(scope)).catch(report);
     }, Math.max(1, Math.min(delay, 2147483647)));
+    scope.timer = timer;
     scope.timer?.unref?.();
   }
   async function note(scope, name, detail = {}) {
@@ -2425,16 +2450,23 @@ function createNativeLoopRuntime(options = {}) {
   // No native request has been invoked on this path. Release only our exact
   // durable marker, preserving a concurrent stop and never touching a peer.
   async function withdrawPreparation(scope, run, reason, pauseForReview = false) {
-    const fresh = await read(scope)
-    const job = fresh.jobs.find(entry => entry.id === run.jobID)
-    if (job?.v2Run?.id === run.id) {
-      if (pauseForReview && !job.paused && !job.stopRequested) policy.pause(job, reason)
-      delete job.v2Run
-      if (job.stopRequested) fresh.jobs = fresh.jobs.filter(entry => entry.id !== job.id)
-      await save(scope, fresh)
+    const expectedReservation = {jobID:run.jobID,runID:run.id};
+    for (let attempt=0; attempt<3; attempt++) {
+      const fresh = await read(scope);
+      const job = fresh.jobs.find(entry => entry.id === run.jobID);
+      if (job?.v2Run?.id !== run.id) break;
+      if (pauseForReview && !job.paused && !job.stopRequested) policy.pause(job, reason);
+      delete job.v2Run;
+      if (job.stopRequested) fresh.jobs = fresh.jobs.filter(entry => entry.id !== job.id);
+      if (await writeState(scope.directory, scope.sessionID, fresh, {expectedReservation})) break;
+      if (attempt === 2) {
+        await note(scope, "preparation-release-conflict", {jobID:run.jobID});
+        await schedule(scope);
+        return result({reason:"preparation-release-conflict"});
+      }
     }
-    await schedule(scope)
-    return result({ reason })
+    await schedule(scope);
+    return result({ reason });
   }
 
   async function dispatch(scope, state, job, kind) {
@@ -2512,12 +2544,24 @@ function createNativeLoopRuntime(options = {}) {
     // Preflight and branch changes are real side effects. They must not run
     // before the reservation is durable, even when no model prompt is sent.
     const expectedReservation = {jobID:run.jobID,runID:run.id};
+    const preparationBaseline = JSON.stringify(job);
+    const canPrepare = async () => {
+      if (!isCurrent()) return false;
+      if (typeof options.scopeAllowed === "function" && !await options.scopeAllowed(scope)) return false;
+      if (!isCurrent() || await goalReserves(scope) || !isCurrent()) return false;
+      const observed = await read(scope);
+      const entry = observed.jobs.find(candidate=>candidate.id===run.jobID);
+      return isCurrent() && entry?.v2Run?.id===run.id && eligible(entry) &&
+        !observed.jobs.some(candidate=>candidate.id!==run.jobID && candidate.v2Run) &&
+        JSON.stringify(entry)===preparationBaseline;
+    };
     let prepared = false;
     try {
-      prepared = await policy.prepare(scope, job, isCurrent);
-      if (prepared && isCurrent() && kind === "prompt") {
+      prepared = await policy.prepare(scope, job, canPrepare);
+      if (prepared && await canPrepare() && kind === "prompt") {
         request.text = `${PREFIX}\n\n${await policy.buildPrompt(scope.directory, job)}`;
       }
+      if (prepared) prepared = await canPrepare();
     } catch (error) {
       policy.pause(job, "preparation-failed", true);
       job.lastError = String(error?.message || error);
@@ -2775,6 +2819,7 @@ function createNativeLoopRuntime(options = {}) {
       return result({ reason: "compacting" });
     }
     if (event.kind === "session" && event.action === "status" && ["busy", "retry"].includes(event.status)) {
+      if (!scope.busy) scope.epoch++;
       scope.busy = true;
       clear(scope, "timer");
       return result();
