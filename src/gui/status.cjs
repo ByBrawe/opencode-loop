@@ -416,7 +416,7 @@ function StatusView(ctx,props) {
     for(const action of item.actions??[]){
       if(!Object.hasOwn(actionLabels,action))continue;
       if(KIND==="goal"&&!["pause","resume","clear"].includes(action))continue;
-      if(KIND==="loop"&&!["pause","resume","now","stop","remove"].includes(action))continue;
+      if(KIND==="loop"&&!["pause","resume","now","stop"].includes(action))continue;
       if(KIND==="loop"&&!/^[A-Za-z0-9_.-]{1,80}$/.test(item.id))continue;
       const label=t(...actionLabels[action]), name=KIND==="goal"?"goalx":"loop-"+action,args=KIND==="goal"?action:"id:"+item.id;
       actions.append(control(label,name,args,["clear","stop","pause","remove"].includes(action),data));
@@ -506,7 +506,7 @@ function StatusView(ctx,props) {
     pending?.abort();pending=undefined;
     actionBusy=true;lock();
     try{
-      const review=name==="loop-remove"?"\n\n"+t("Review native inbox and history first. Removing an unresolved record does not cancel a native prompt or stop a running tool.","Önce native kuyruk ve geçmişi incele. Belirsiz kaydı kaldırmak native mesajı veya çalışan aracı iptal etmez."):"";
+      const review=name==="loop-stop"?"\n\n"+t("An unresolved admission stays reserved until its terminal event is verified. Stopping does not forcibly interrupt host work.","Belirsiz kabul, bitiş olayı doğrulanana kadar oturumu korur. Durdurma host işini zorla kesmez."):"";
       const ok=await ctx.dialogs.confirm({title:label,description:"/"+name+" "+args+"\n\n"+t("This acts on the selected session. Commands may start model work or run explicitly configured verification commands; Loop commands act on the selected job or create a new one.","İşlem seçili oturumu etkiler. Model veya açıkça girilen doğrulama komutları çalışabilir. Loop komutları seçilen işi etkiler veya yeni iş oluşturur.")+review,confirm:label,danger});
       if(!ok||!stillCurrent())return;
       const controller=new AbortController();actionController=controller;

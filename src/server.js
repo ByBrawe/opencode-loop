@@ -2676,6 +2676,8 @@ ${await policy.buildPrompt(scope.directory, job)}`, delivery: "queue", metadata:
     let count = 0;
     for (const [index, job] of (state.jobs || []).entries()) {
       if (!selectedIDs.has(job.id)) continue;
+      // Resume/run-now must not report success for an unresolved admission.
+      if (["loop-now", "loop-resume"].includes(event.name) && job.v2Run) continue;
       count++;
       if (["loop-pause", "loop-stop", "loop-remove", "loop-clear"].includes(event.name)) {
         const stopping = event.name !== "loop-pause";
@@ -2689,6 +2691,7 @@ ${await policy.buildPrompt(scope.directory, job)}`, delivery: "queue", metadata:
           job.runNowRequestedAt = Math.max(1, now());
       }
     }
+    if (!count) return result({ accepted: false, error: selectedIDs.size ? "Selected jobs have unresolved admissions; review native work before resuming." : "No matching Loop jobs." });
     await save(scope, state);
     if (state.jobs.some((job) => job.id === scope.active?.jobID && job.paused))
       await cancelPending(scope, state);
@@ -2803,16 +2806,19 @@ ${await policy.buildPrompt(scope.directory, job)}`, delivery: "queue", metadata:
         const detail = String(event.error || "").replace(/\s+/g, " ").trim().slice(0, 160);
         const reason = event.kind === "compaction" ? `compaction-failed${detail ? `: ${detail}` : ""}` : event.reason || `${event.kind}-${event.action}`;
         const paused = await pauseActive(scope, reason);
-        if (run && (run.delivered || ["compact", "cadence", "shell"].includes(run.kind))) {
+        // A session error is not proof of an independent shell/compaction terminal.
+        if (run && ((run.kind === "prompt" && run.delivered) || (["compact", "cadence"].includes(run.kind) && event.kind === "compaction" && event.action === "failed"))) {
           const state = await read(scope);
           const job = (state.jobs || []).find((entry) => entry.id === run.jobID);
           if (job?.v2Run?.id === run.id) {
             delete job.v2Run;
+            if (job.stopRequested) state.jobs = state.jobs.filter(entry => entry.id !== job.id);
             await save(scope, state);
           }
           if (scope.active === run)
             delete scope.active;
         }
+        if (!scope.active) await schedule(scope);
         return paused;
       }
       if (event.kind === "compaction" && event.action === "ended") {
@@ -3956,12 +3962,12 @@ function loopSnapshot(state,now) {
   const items=jobs.slice(0,80).map(j=>{
     const id=clean(j.id,256), valid=/^[A-Za-z0-9_.-]{1,80}$/.test(id)&&id===j.id&&counts.get(j.id)===1;
     const status=j.stopRequested&&j.v2Run?"stopping":j.v2Run?"in-flight":j.paused?"paused":jobRunnable(j)?(reserved?"waiting-reservation":"runnable"):"stopped";
-    const actions=valid?(j.stopRequested&&j.v2Run?["remove"]:["stop"]):[];
+    const actions=valid?(j.stopRequested&&j.v2Run?[]:["stop"]):[];
     if(valid&&!j.v2Run&&j.enabled!==false){
       if(j.paused)actions.unshift("resume");else if(jobRunnable(j)){actions.unshift("pause");if(!reserved)actions.unshift("now");}
     }else if(valid&&j.v2Run&&!j.paused&&!j.stopRequested)actions.unshift("pause");
     const kind=clean(j.kind||"prompt",20);
-    return {id,kind:"job",title:clean(j.name||id),status,detail:clean(j.pauseReason||j.lastFailureReason||(kind==="prompt"?j.action:"")||""),meta:clean(kind+" · "+scheduleDescription(j)+" · "+scheduleState(j,now)+" · runs "+n(j.runCount)+" · failures "+n(j.failureCount)+(j.v2Run?" · persisted reservation: "+j.v2Run.status:reserved?" · session reserved":"")),current:n(j.runCount),total:n(j.maxRuns),actions};
+    return {id,kind:"job",title:clean(j.name||id),status,detail:clean(j.pauseReason||j.lastFailureReason||(kind==="prompt"?j.action:"")||""),meta:clean(kind+" · "+scheduleDescription(j)+" · "+scheduleState(j,now)+" · runs "+n(j.runCount)+" · failures "+n(j.failureCount)+(j.v2Run?" · persisted reservation: "+j.v2Run.status+(j.stopRequested?" · awaiting verified terminal event":""):reserved?" · session reserved":"")),current:n(j.runCount),total:n(j.maxRuns),actions};
   });
   // Token only represents the state relevant to selection/commands, not the ticking due countdown.
   const token=createHashForDashboard(JSON.stringify(jobs.map(j=>[j.id,j.name,j.enabled,j.paused,j.runCount,j.v2Run?.id,j.v2Run?.status,j.stopRequested,j.maxRuns,j.lastRunAt,j.action,j.kind,j.intervalMs])));

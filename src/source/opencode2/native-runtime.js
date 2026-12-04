@@ -429,6 +429,8 @@ export function createNativeLoopRuntime(options = {}) {
     let count = 0
     for (const [index, job] of (state.jobs || []).entries()) {
       if (!selectedIDs.has(job.id)) continue
+      // Resume/run-now must not report success for an unresolved admission.
+      if (["loop-now", "loop-resume"].includes(event.name) && job.v2Run) continue
       count++
       if (["loop-pause", "loop-stop", "loop-remove", "loop-clear"].includes(event.name)) {
         const stopping = event.name !== "loop-pause"
@@ -441,6 +443,7 @@ export function createNativeLoopRuntime(options = {}) {
         if (event.name === "loop-now" || event.name === "loop-resume") job.runNowRequestedAt = Math.max(1, now())
       }
     }
+    if (!count) return result({ accepted: false, error: selectedIDs.size ? "Selected jobs have unresolved admissions; review native work before resuming." : "No matching Loop jobs." })
     await save(scope, state)
     if (state.jobs.some((job) => job.id === scope.active?.jobID && job.paused)) await cancelPending(scope, state)
     if (["loop-stop", "loop-remove", "loop-clear"].includes(event.name)) {
@@ -557,12 +560,18 @@ export function createNativeLoopRuntime(options = {}) {
           ? `compaction-failed${detail ? `: ${detail}` : ""}`
           : event.reason || `${event.kind}-${event.action}`
         const paused = await pauseActive(scope, reason)
-        if (run && (run.delivered || ["compact", "cadence", "shell"].includes(run.kind))) {
+        // A session error is not proof of an independent shell/compaction terminal.
+        if (run && ((run.kind === "prompt" && run.delivered) || (["compact", "cadence"].includes(run.kind) && event.kind === "compaction" && event.action === "failed"))) {
           const state = await read(scope)
           const job = (state.jobs || []).find((entry) => entry.id === run.jobID)
-          if (job?.v2Run?.id === run.id) { delete job.v2Run; await save(scope, state) }
+          if (job?.v2Run?.id === run.id) {
+            delete job.v2Run
+            if (job.stopRequested) state.jobs = state.jobs.filter(entry => entry.id !== job.id)
+            await save(scope, state)
+          }
           if (scope.active === run) delete scope.active
         }
+        if (!scope.active) await schedule(scope)
         return paused
       }
       if (event.kind === "compaction" && event.action === "ended") {
