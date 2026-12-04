@@ -1,6 +1,5 @@
 import { promises as fs } from "node:fs"
 import { randomUUID as stateLockRandomUUID } from "node:crypto"
-import os from "node:os"
 import path from "node:path"
 import { safeID } from "./args.js"
 
@@ -322,57 +321,36 @@ async function delay(ms) {
   await new Promise((resolve) => setTimeout(resolve, ms))
 }
 
-// Windows often fails POSIX-style "write temp next to target, then rename over it":
-// existing destinations can return EPERM/EEXIST while antivirus, IDE indexers, or
-// OpenCode's own snapshotter briefly hold the state file. Temp files next to the
-// target also show up in project git snapshots as *.tmp pathspec noise.
-//
-// Write the payload outside the project first, then replace the target with
-// rename when possible and a copy/unlink fallback with short retries.
+// Retry temporary destination locks, but preserve the previous state if
+// the filesystem does not permit a same-directory atomic replacement.
 async function writeFileAtomically(target, contents, options = {}) {
-  const encoding = options.encoding || "utf8"
-  const attempts = Math.max(1, Number(options.attempts) || 5)
-  const temp = path.join(
-    os.tmpdir(),
-    `opencode-loop-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}.tmp`,
-  )
-  await fs.writeFile(temp, contents, encoding)
+  const encoding = options.encoding || "utf8";
+  const requested = Number(options.attempts);
+  const attempts = Number.isSafeInteger(requested) && requested > 0 ? Math.min(requested, 20) : 8;
+  // Keep the staging file on the same filesystem as the live shard. Never
+  // truncate a reservation file in response to EXDEV or Windows locks.
+  const temp = path.join(path.dirname(target), `.loop-write-${process.pid}-${stateLockRandomUUID()}.tmp`);
+  let handle;
+  let created = false;
   try {
-    let lastError
-    // Prefer an atomic rename and retry transient Windows destination locks
-    // before falling back to a non-atomic copy/overwrite.
+    handle = await fs.open(temp, "wx", 0o600);
+    created = true;
+    await handle.writeFile(contents, { encoding });
+    await handle.sync();
+    await handle.close();
+    handle = undefined;
     for (let attempt = 0; attempt < attempts; attempt++) {
       try {
-        await fs.rename(temp, target)
-        return
+        await fs.rename(temp, target);
+        return;
       } catch (error) {
-        lastError = error
-        if (error?.code === "EXDEV") break
-        if (!isRetriableStateWriteError(error)) throw error
-        if (attempt < attempts - 1) await delay(25 * (attempt + 1))
+        if (!isRetriableStateWriteError(error) || attempt === attempts - 1) throw error;
+        await delay(Math.min(200, 25 * (attempt + 1)));
       }
-    }
-
-    for (let attempt = 0; attempt < attempts; attempt++) {
-      try {
-        await fs.copyFile(temp, target)
-        return
-      } catch (error) {
-        lastError = error
-        if (!isRetriableStateWriteError(error)) throw error
-        if (attempt < attempts - 1) await delay(25 * (attempt + 1))
-      }
-    }
-
-    try {
-      await fs.writeFile(target, contents, encoding)
-      return
-    } catch (error) {
-      if (lastError && !error.cause) error.cause = lastError
-      throw error
     }
   } finally {
-    try { await fs.rm(temp, { force: true }) } catch {}
+    if (handle) await handle.close().catch(() => {});
+    if (created) await fs.rm(temp, { force: true }).catch(() => {});
   }
 }
 

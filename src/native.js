@@ -876,51 +876,35 @@ async function delay(ms) {
 }
 async function writeFileAtomically(target, contents, options = {}) {
   const encoding = options.encoding || "utf8";
-  const attempts = Math.max(1, Number(options.attempts) || 5);
-  const temp = path3.join(os.tmpdir(), `opencode-loop-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}.tmp`);
-  await fs.writeFile(temp, contents, encoding);
+  const requested = Number(options.attempts);
+  const attempts = Number.isSafeInteger(requested) && requested > 0 ? Math.min(requested, 20) : 8;
+  // Keep the staging file on the same filesystem as the live shard. Never
+  // truncate a reservation file in response to EXDEV or Windows locks.
+  const temp = path3.join(path3.dirname(target), `.loop-write-${process.pid}-${stateLockRandomUUID()}.tmp`);
+  let handle;
+  let created = false;
   try {
-    let lastError;
-    for (let attempt = 0;attempt < attempts; attempt++) {
+    handle = await fs.open(temp, "wx", 0o600);
+    created = true;
+    await handle.writeFile(contents, { encoding });
+    await handle.sync();
+    await handle.close();
+    handle = undefined;
+    for (let attempt = 0; attempt < attempts; attempt++) {
       try {
         await fs.rename(temp, target);
         return;
       } catch (error) {
-        lastError = error;
-        if (error?.code === "EXDEV")
-          break;
-        if (!isRetriableStateWriteError(error))
-          throw error;
-        if (attempt < attempts - 1)
-          await delay(25 * (attempt + 1));
+        if (!isRetriableStateWriteError(error) || attempt === attempts - 1) throw error;
+        await delay(Math.min(200, 25 * (attempt + 1)));
       }
-    }
-    for (let attempt = 0;attempt < attempts; attempt++) {
-      try {
-        await fs.copyFile(temp, target);
-        return;
-      } catch (error) {
-        lastError = error;
-        if (!isRetriableStateWriteError(error))
-          throw error;
-        if (attempt < attempts - 1)
-          await delay(25 * (attempt + 1));
-      }
-    }
-    try {
-      await fs.writeFile(target, contents, encoding);
-      return;
-    } catch (error) {
-      if (lastError && !error.cause)
-        error.cause = lastError;
-      throw error;
     }
   } finally {
-    try {
-      await fs.rm(temp, { force: true });
-    } catch {}
+    if (handle) await handle.close().catch(() => {});
+    if (created) await fs.rm(temp, { force: true }).catch(() => {});
   }
 }
+
 function stateValuesEqual(left, right) {
   if (Object.is(left, right))
     return true;
