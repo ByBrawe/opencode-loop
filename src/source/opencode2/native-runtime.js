@@ -185,50 +185,107 @@ export function createNativeLoopRuntime(options = {}) {
   }
 
   // Only a host-confirmed terminal shell response may release this admission.
-  async function settleFailedShell(scope, run) {
-    if (scope.active !== run) return result({ reason: "stale-shell-terminal" })
-    const paused = await pauseActive(scope, "shell-failed")
-    const state = await read(scope)
-    const job = (state.jobs || []).find((entry) => entry.id === run.jobID)
-    if (job?.v2Run?.id === run.id) {
-      delete job.v2Run
-      if (job.stopRequested) state.jobs = state.jobs.filter(entry => entry.id !== job.id)
-      await save(scope, state)
+  // Terminal ownership must be committed against the exact persisted run.
+  // Re-read after a concurrent pause/stop; never clear a replacement run.
+  async function releaseOwnedTerminal(scope, run, update, stillValid = () => current(scope) && scope.active === run) {
+    const expectedReservation = {jobID:run.jobID,runID:run.id};
+    for (let attempt=0; attempt<3; attempt++) {
+      if (!stillValid()) return false;
+      const fresh = await read(scope);
+      if (!stillValid()) return false;
+      const job = fresh.jobs.find(entry => entry.id === run.jobID);
+      if (job?.v2Run?.id !== run.id) return true;
+      update(job);
+      delete job.v2Run;
+      if (job.stopRequested) fresh.jobs = fresh.jobs.filter(entry => entry.id !== job.id);
+      if (await writeState(scope.directory, scope.sessionID, fresh, {expectedReservation})) return true;
     }
-    if (scope.active === run) delete scope.active
-    await schedule(scope)
-    return paused
+    await note(scope, "terminal-release-conflict", {jobID:run.jobID,runID:run.id});
+    return false;
+  }
+
+  // Only a host-confirmed terminal shell response may release this admission.
+  async function settleFailedShell(scope, run) {
+    if (scope.active !== run) return result({reason:"stale-shell-terminal"});
+    if (!await releaseOwnedTerminal(scope, run, job => {
+      if (!job.stopRequested) policy.pause(job, "shell-failed", true);
+    })) return result({reason:"terminal-release-conflict"});
+    clear(scope, "deadline");
+    if (scope.active === run) delete scope.active;
+    await note(scope, "shell-failed", {jobID:run.jobID});
+    await schedule(scope);
+    return result({reason:"shell-failed"});
   }
 
   async function finish(scope) {
-    const run = scope.active
-    if (!run || scope.compaction || scope.busy || scope.backgroundPending) return result({ reason: "no-terminal-boundary" })
-    if ((run.kind === "prompt" && !run.delivered) || (run.kind === "command" && !run.commandFinished) || (run.kind === "shell" && !run.shellFinished) || (["compact", "cadence"].includes(run.kind) && (!run.compactionStarted || !run.compactFinished))) {
-      return result({ reason: "awaiting-owned-completion" })
+    const run = scope.active;
+    if (!run || scope.compaction || scope.busy || scope.backgroundPending) return result({reason:"no-terminal-boundary"});
+    if ((run.kind === "prompt" && !run.delivered) || (run.kind === "command" && !run.commandFinished) ||
+        (run.kind === "shell" && !run.shellFinished) ||
+        (["compact", "cadence"].includes(run.kind) && (!run.compactionStarted || !run.compactFinished))) {
+      return result({reason:"awaiting-owned-completion"});
     }
-    const epoch = scope.epoch
-    const settled = () => !eventStreamLost && current(scope) && scope.active === run && scope.epoch === epoch && !scope.busy && !scope.compaction && !scope.backgroundPending
-    const state = await read(scope)
-    if (!settled()) return result({ reason: "terminal-boundary-changed" })
-    const job = (state.jobs || []).find((entry) => entry.id === run.jobID)
+    const epoch = scope.epoch;
+    const settled = () => !eventStreamLost && current(scope) && scope.active === run && scope.epoch === epoch &&
+      !scope.busy && !scope.compaction && !scope.backgroundPending;
+    const state = await read(scope);
+    if (!settled()) return result({reason:"terminal-boundary-changed"});
+    const job = state.jobs.find(entry=>entry.id===run.jobID);
     if (job?.v2Run?.id === run.id) {
-      if (["compact", "cadence"].includes(run.kind)) {
-        job.lastCompactAt = now()
-        job.lastCompactRunCount = job.runCount || 0
-      } else if (!job.paused && !run.foreground) {
-        await policy.finish(scope, job, () => settled() && !run.foreground)
+      const expectedReservation = {jobID:run.jobID,runID:run.id};
+      const baseline = JSON.stringify(job);
+      // Every side-effectful finalization phase must still see the exact
+      // reserved snapshot. A stop or edit in another process invalidates it.
+      const canFinalize = async () => {
+        if (!settled() || run.foreground) return false;
+        if (typeof options.scopeAllowed === "function" && !await options.scopeAllowed(scope)) return false;
+        if (!settled() || await goalReserves(scope) || !settled()) return false;
+        const fresh = await read(scope);
+        const live = fresh.jobs.find(entry=>entry.id===run.jobID);
+        return settled() && !run.foreground && JSON.stringify(live) === baseline;
+      };
+      let review = Boolean(run.finalizationStarted);
+      if (["compact","cadence"].includes(run.kind)) {
+        job.lastCompactAt = now();
+        job.lastCompactRunCount = job.runCount || 0;
+      } else if (!job.paused && !run.foreground && !review) {
+        run.finalizationStarted = true;
+        try {
+          if (await canFinalize()) {
+            await policy.finish(scope, job, canFinalize);
+            review = !await canFinalize();
+          } else review = true;
+        } catch (error) {
+          review = true;
+          await note(scope, "finalization-error", {jobID:job.id,message:String(error?.message || error)});
+        }
       }
-      if (!settled()) return result({ reason: "terminal-boundary-changed" })
-      delete job.v2Run
-      job.lastCompletedAt = now()
-      if (job.stopRequested) state.jobs = state.jobs.filter(entry => entry.id !== job.id)
-      await save(scope, state)
-      if (!job.stopRequested && (job.paused || job.enabled === false)) await policy.notify(scope, job, job.pauseReason || "completed")
+      if (!settled()) return result({reason:"terminal-boundary-changed"});
+      let committed = false;
+      if (!review) {
+        delete job.v2Run;
+        job.lastCompletedAt = now();
+        if (job.stopRequested) state.jobs = state.jobs.filter(entry=>entry.id!==job.id);
+        committed = await writeState(scope.directory, scope.sessionID, state, {expectedReservation});
+      }
+      if (!committed) {
+        // The terminal is known, but the old verification/checkpoint result
+        // may no longer describe this job. Release without replaying hooks.
+        run.finalizationStarted = true;
+        committed = await releaseOwnedTerminal(scope, run, live => {
+          live.lastCompletedAt = now();
+          delete live.lastVerifyChecklistDigest;
+          if (!live.stopRequested && !live.paused) policy.pause(live,"finalization-changed");
+        }, settled);
+        if (!committed) return result({reason:"terminal-release-conflict"});
+      } else if (settled() && !job.stopRequested && (job.paused || job.enabled === false)) {
+        await policy.notify(scope, job, job.pauseReason || "completed");
+      }
     }
-    clear(scope, "deadline")
-    if (scope.active === run) delete scope.active
-    await note(scope, "completed", { jobID: run.jobID, kind: run.kind, foreground: Boolean(run.foreground) })
-    return advance(scope)
+    clear(scope,"deadline");
+    if (scope.active===run) delete scope.active;
+    await note(scope,"completed",{jobID:run.jobID,kind:run.kind,foreground:Boolean(run.foreground)});
+    return advance(scope);
   }
 
   // No native request has been invoked on this path. Release only our exact
@@ -615,19 +672,18 @@ export function createNativeLoopRuntime(options = {}) {
         if (scope.active && event.inboxID && (scope.active.inboxID === event.inboxID || scope.active.id === event.inboxID)) {
           if (event.action === "delivered") scope.active.delivered = true
           if (event.action === "cancelled") {
-            const run = scope.active
-            if (run.delivered) return result({ reason: "stale-inbox-cancellation" })
-            const state = await read(scope)
-            const job = (state.jobs || []).find((entry) => entry.id === run.jobID)
-            if (job?.v2Run?.id === run.id && !run.delivered) {
-              Object.assign(job, run.previous)
-              policy.pause(job, "inbox-cancelled")
-              delete job.v2Run
-              if (job.stopRequested) state.jobs = state.jobs.filter(entry => entry.id !== job.id)
-              await save(scope, state)
-            }
-            if (scope.active === run) delete scope.active
-            clear(scope, "deadline")
+            const run = scope.active;
+            if (run.delivered) return result({reason:"stale-inbox-cancellation"});
+            if (!await releaseOwnedTerminal(scope, run, job => {
+              // The same durable run is still present; refund only its
+              // confirmed admission, not counters changed by another writer.
+              if (job.v2Run.status === "admitted" && job.runCount === run.previous.runCount + 1) {
+                Object.assign(job, run.previous);
+              }
+              if (!job.stopRequested) policy.pause(job,"inbox-cancelled");
+            })) return result({reason:"terminal-release-conflict"});
+            if (scope.active===run) delete scope.active;
+            clear(scope,"deadline");
             await advance(scope)
             return result({ reason: "inbox-cancelled" })
           }
@@ -670,15 +726,9 @@ export function createNativeLoopRuntime(options = {}) {
         }
         const paused = await pauseActive(scope, reason)
         // A session error is not proof of an independent shell/compaction terminal.
-        if (run && ((run.kind === "prompt" && run.delivered) || (["compact", "cadence"].includes(run.kind) && event.kind === "compaction" && event.action === "failed"))) {
-          const state = await read(scope)
-          const job = (state.jobs || []).find((entry) => entry.id === run.jobID)
-          if (job?.v2Run?.id === run.id) {
-            delete job.v2Run
-            if (job.stopRequested) state.jobs = state.jobs.filter(entry => entry.id !== job.id)
-            await save(scope, state)
-          }
-          if (scope.active === run) delete scope.active
+        if (run && ((run.kind === "prompt" && run.delivered) || (["compact","cadence"].includes(run.kind) && event.kind === "compaction" && event.action === "failed"))) {
+          if (!await releaseOwnedTerminal(scope, run, () => {})) return result({reason:"terminal-release-conflict"});
+          if (scope.active===run) delete scope.active;
         }
         if (!scope.active) await schedule(scope)
         return paused
@@ -686,7 +736,8 @@ export function createNativeLoopRuntime(options = {}) {
       if (event.kind === "compaction" && event.action === "ended") {
         scope.compaction ||= { ended: false, terminal: false }
         scope.compaction.ended = true
-        if (["compact", "cadence"].includes(scope.active?.kind) && scope.active.compactionStarted && event.reason === "manual") scope.active.compactFinished = true
+        if (["compact","cadence"].includes(scope.active?.kind) && scope.active.compactionStarted &&
+            event.reason==="manual" && (!event.inputID || event.inputID===scope.active.inboxID)) scope.active.compactFinished=true;
         if (!scope.compaction.terminal) return result({ reason: "awaiting-execution-terminal" })
       } else if (event.kind === "session" && event.action === "idle") {
         if (scope.compaction) { scope.compaction.terminal = true; if (!scope.compaction.ended) return result({ reason: "awaiting-compaction-end" }) }
