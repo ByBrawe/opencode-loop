@@ -114,10 +114,11 @@ export function createNativeLoopRuntime(options = {}) {
       if (job.untilChecklistComplete) delay = Math.min(delay, 5000)
       const due = dueAt(job)
       if (due > now()) delay = Math.min(delay, due - now())
-      // A zero-delay deferred preset still needs a first idle-safe wake after
-      // its local command returns; it must not wait for an unrelated model turn.
-      else if (job.immediate === false && !(job.lastRunAt > 0)) delay = Math.min(delay, 1)
-      if (job.maxRuntimeMs > 0) delay = Math.min(delay, Math.max(1, Date.parse(job.createdAt) + job.maxRuntimeMs - now()))
+      // A due job may have been skipped while a competing writer owned the
+      // session. Schedule a bounded wake rather than stranding overdue work.
+      else if (Number.isFinite(due)) delay = Math.min(delay, 250)
+      const expiresAt = Date.parse(job.createdAt) + Number(job.maxRuntimeMs)
+      if (job.maxRuntimeMs > 0 && Number.isFinite(expiresAt)) delay = Math.min(delay, Math.max(1, expiresAt - now()))
     }
     if (!Number.isFinite(delay)) return
     scope.timer = setTimer(() => {
@@ -133,9 +134,11 @@ export function createNativeLoopRuntime(options = {}) {
 
   async function pauseActive(scope, reason, failed = true) {
     clear(scope, "deadline")
+    const run = scope.active
+    if (!run) return result({ reason: "no-owned-run" })
     const state = await read(scope)
     for (const job of state.jobs || []) {
-      if (scope.active ? job.id !== scope.active.jobID : !eligible(job)) continue
+      if (scope.active !== run || job.id !== run.jobID || job.v2Run?.id !== run.id) continue
       policy.pause(job, reason, failed)
     }
     await save(scope, state)
@@ -307,11 +310,11 @@ export function createNativeLoopRuntime(options = {}) {
       job.v2Run = { ...job.v2Run, status: "admitted", inboxID: run.inboxID, shellID: run.shellID }
       await save(scope, state)
       await note(scope, "admitted", { jobID: job.id, kind, inboxID: run.inboxID, runCount: job.runCount })
-      if (current(scope) && job.timeoutMs > 0) {
+      if (!eventStreamLost && current(scope) && job.timeoutMs > 0) {
         scope.deadline = setTimer(() => enqueue(scope, () => scope.active === run ? pauseActive(scope, "timeout-waiting-for-host-boundary") : result()).catch(report), Math.min(job.timeoutMs, 2_147_483_647))
         scope.deadline?.unref?.()
       }
-      if (kind === "command") {
+      if (kind === "command" && !eventStreamLost && current(scope)) {
         Promise.resolve().then(() => options.wait({ sessionID: scope.sessionID })).then(
           () => enqueue(scope, async () => { if (scope.active !== run) return result(); run.commandFinished = true; return finish(scope) }),
           () => enqueue(scope, () => scope.active === run ? pauseActive(scope, "command-failed") : result({ reason: "stale-command-failure" })),
@@ -388,6 +391,7 @@ export function createNativeLoopRuntime(options = {}) {
       return result({ accepted: false, error: "Loop event stream unavailable. Reload OpenCode and review unresolved admissions before starting or resuming work." })
     }
     const state = await read(scope)
+    if (eventStreamLost && (event.name === "loop" || OPENCODE_LOOP_V2_PRESET_NAMES.includes(event.name) || ["loop-now", "loop-resume"].includes(event.name))) return result({ accepted: false, error: "Loop event stream unavailable; reload OpenCode." })
     const target = String(event.arguments || "").trim() || "all"
     if (event.name === "loop" || OPENCODE_LOOP_V2_PRESET_NAMES.includes(event.name)) {
       const defaults = event.name === "loop" ? {} : presetDefaults(event.name)
@@ -435,8 +439,8 @@ export function createNativeLoopRuntime(options = {}) {
     let count = 0
     for (const [index, job] of (state.jobs || []).entries()) {
       if (!selectedIDs.has(job.id)) continue
-      // Resume/run-now must not report success for an unresolved admission.
-      if (["loop-now", "loop-resume"].includes(event.name) && job.v2Run) continue
+      // Reject jobs which cannot run without a new user-defined budget/limit.
+      if (["loop-now", "loop-resume"].includes(event.name) && (job.v2Run || job.enabled === false || (job.maxRuns > 0 && (job.runCount || 0) >= job.maxRuns))) continue
       count++
       if (["loop-pause", "loop-stop", "loop-remove", "loop-clear"].includes(event.name)) {
         const stopping = event.name !== "loop-pause"
@@ -449,7 +453,7 @@ export function createNativeLoopRuntime(options = {}) {
         if (event.name === "loop-now" || event.name === "loop-resume") job.runNowRequestedAt = Math.max(1, now())
       }
     }
-    if (!count) return result({ accepted: false, error: selectedIDs.size ? "Selected jobs have unresolved admissions; review native work before resuming." : "No matching Loop jobs." })
+    if (!count) return result({ accepted: false, error: selectedIDs.size ? "Selected jobs are disabled, at their run limit, or have unresolved admissions; review them before resuming." : "No matching Loop jobs." })
     await save(scope, state)
     if (state.jobs.some((job) => job.id === scope.active?.jobID && job.paused)) await cancelPending(scope, state)
     if (["loop-stop", "loop-remove", "loop-clear"].includes(event.name)) {
@@ -565,6 +569,10 @@ export function createNativeLoopRuntime(options = {}) {
         const reason = event.kind === "compaction"
           ? `compaction-failed${detail ? `: ${detail}` : ""}`
           : event.reason || `${event.kind}-${event.action}`
+        if (!run) {
+          await schedule(scope)
+          return result({ reason: "unowned-session-error" })
+        }
         const paused = await pauseActive(scope, reason)
         // A session error is not proof of an independent shell/compaction terminal.
         if (run && ((run.kind === "prompt" && run.delivered) || (["compact", "cadence"].includes(run.kind) && event.kind === "compaction" && event.action === "failed"))) {
