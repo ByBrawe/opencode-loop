@@ -2558,8 +2558,11 @@ function createNativeLoopRuntime(options = {}) {
     let prepared = false;
     try {
       prepared = await policy.prepare(scope, job, canPrepare);
-      if (prepared && await canPrepare() && kind === "prompt") {
-        request.text = `${PREFIX}\n\n${await policy.buildPrompt(scope.directory, job)}`;
+      // A failed intermediate gate invalidates this preparation permanently.
+      // Do not allow a later successful probe to revive an empty prompt.
+      if (prepared && kind === "prompt") {
+        prepared = await canPrepare();
+        if (prepared) request.text = `${PREFIX}\n\n${await policy.buildPrompt(scope.directory, job)}`;
       }
       if (prepared) prepared = await canPrepare();
     } catch (error) {
