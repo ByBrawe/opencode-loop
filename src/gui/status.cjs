@@ -219,13 +219,35 @@ function StatusView(ctx,props) {
   const automationList=el("div");
   const automationNotice=el("p","sub");automationNotice.setAttribute("role","status");
   const automationRefresh=button(t("Refresh automations","Otomasyonları yenile"),()=>readAutomations());
-  automation.append(automationHelp,automationRefresh,automationStatus,automationList,automationNotice);
+  const automationForm=el("form");automationForm.hidden=true;
+  automationForm.addEventListener("submit",event=>event.preventDefault());
+  automationForm.append(el("h3","",t("Create native prompt automation","Native mesaj otomasyonu oluştur")));
+  const automationField=(label,tag)=>{
+    const wrapper=el("label","",label),input=el(tag);
+    input.setAttribute("aria-label",label);wrapper.append(input);automationForm.append(wrapper);return input;
+  };
+  const automationName=automationField(t("Name","Ad"),"input");automationName.maxLength=100;
+  const automationPrompt=automationField(t("Prompt","Mesaj"),"textarea");automationPrompt.maxLength=8000;
+  const automationMode=automationField(t("Schedule","Zamanlama"),"select");
+  const automationInterval=automationField(t("Delay / interval","Gecikme / aralık"),"select");
+  const automationExpiry=automationField(t("Repeating automation expires after","Tekrarlayan otomasyonun sona erme süresi"),"select");
+  const addOptions=(select,options)=>{for(const [value,label] of options){const opt=el("option","",label);opt.value=value;select.append(opt);}};
+  addOptions(automationMode,[["at",t("Run once","Bir kez çalıştır")],["every",t("Repeat","Tekrarla")]]);
+  const intervals=[["5 minutes","5 dakika",5],["15 minutes","15 dakika",15],["30 minutes","30 dakika",30],["1 hour","1 saat",60],["4 hours","4 saat",240]];
+  const expiries=[["8 hours","8 saat",480],["1 day","1 gün",1440],["7 days","7 gün",10080]];
+  addOptions(automationInterval,intervals.map(([en,tu])=>[en,t(en,tu)]));
+  addOptions(automationExpiry,expiries.map(([en,tu])=>[en,t(en,tu)]));
+  automationMode.addEventListener("change",automationLock);
+  const automationCreate=button(t("Create automation","Otomasyon oluştur"),()=>createAutomation(),"primary");
+  automationCreate.dataset.automationControl="1";
+  automationForm.append(el("p","sub",t("OpenCode owns these schedules. They may steer this session while Loop or GoalX is working. Use a separate session; creating an automation can incur model costs. Repeating schedules have a mandatory expiry.","Bu zamanlamaları OpenCode yönetir. Loop veya GoalX çalışırken bu oturumu yönlendirebilirler. Ayrı oturum kullan; model maliyeti oluşabilir. Tekrarlayan otomasyonlar zorunlu sona erme süresine sahiptir.")),automationCreate);
+  automation.append(automationHelp,automationRefresh,automationStatus,automationList,automationForm,automationNotice);
   automation.addEventListener("toggle",()=>{
     if(automation.open){void readAutomations();}
-    else{automationEpoch++;automationPending?.abort();automationPending=undefined;automationMutation?.abort();automationLock();}
+    else{automationEpoch++;automationReady=false;automationPending?.abort();automationPending=undefined;automationMutation?.abort();automationLock();}
   });
   root.append(header,autoLabel,connection,metrics,filters,cards,formHost,automation,raw,notice,footer);
-  let disposed=false,initialized=false,pending,timer,selected,snapshot,actionBusy=false,actionController,automationPending,automationMutation,automationBusy=false,automationEpoch=0;
+  let disposed=false,initialized=false,pending,timer,selected,snapshot,actionBusy=false,actionController,automationPending,automationMutation,automationBusy=false,automationEpoch=0,automationReady=false;
   function scope(){
     const session=props.session, location=session?.location, server=session?.server;
     if(!session?.id||session.pending||!session.key||!location?.directory||!server?.connected)return undefined;
@@ -233,7 +255,7 @@ function StatusView(ctx,props) {
   }
   const same=(a,b)=>a===b||!!a&&!!b&&a.key===b.key&&a.id===b.id&&a.client===b.client&&a.directory===b.directory&&a.workspaceID===b.workspaceID;
   const current=ref=>!disposed&&!!ref&&same(ref,selected)&&same(ref,scope());
-  function stop(){pending?.abort();pending=undefined;actionController?.abort();automationPending?.abort();automationPending=undefined;automationMutation?.abort();automationEpoch++;if(timer!==undefined)clearInterval(timer);timer=undefined;}
+  function stop(){pending?.abort();pending=undefined;actionController?.abort();automationPending?.abort();automationPending=undefined;automationMutation?.abort();automationReady=false;automationEpoch++;if(timer!==undefined)clearInterval(timer);timer=undefined;}
   function rpcOptions(ref,signal){return {signal,location:{directory:ref.directory,...(ref.workspaceID?{workspaceID:ref.workspaceID}:{})}};}
   function valid(data,ref){return data?.sessionID===ref.id&&data.directory===ref.directory&&typeof data.text==="string";}
   async function getDashboard(ref,signal){
@@ -242,8 +264,52 @@ function StatusView(ctx,props) {
     return data;
   }
   function automationLock(){
-    automationRefresh.disabled=disposed||!selected||automationBusy||Boolean(automationPending);
-    automationList.querySelectorAll("[data-automation-control]").forEach(n=>{n.disabled=disposed||!selected||automationBusy||Boolean(automationPending);});
+    const busy=disposed||!selected||automationBusy||Boolean(automationPending);
+    automationRefresh.disabled=busy;
+    automationList.querySelectorAll("[data-automation-control]").forEach(n=>{n.disabled=busy||!automationReady;});
+    automationForm.hidden=!automationReady||typeof selected?.client.experimental?.automation?.create!=="function";
+    for(const input of [automationName,automationPrompt,automationMode,automationInterval,automationExpiry,automationCreate])input.disabled=busy||!automationReady;
+    automationExpiry.disabled=busy||!automationReady||automationMode.value!=="every";
+  }
+  // Enforce cancellation even if a host ignores the request signal.
+  async function withAutomationSignal(signal,fn){
+    if(signal.aborted)throw Error("Request cancelled or timed out");
+    let rejectAbort;
+    const aborted=new Promise((_,reject)=>{rejectAbort=()=>reject(Error("Request cancelled or timed out"));});
+    signal.addEventListener("abort",rejectAbort,{once:true});
+    try{return await Promise.race([Promise.resolve().then(()=>{if(signal.aborted)throw Error("Request cancelled or timed out");return fn();}),aborted]);}
+    finally{signal.removeEventListener("abort",rejectAbort);}
+  }
+  async function createAutomation(){
+    const ref=scope(),owner=selected,epoch=automationEpoch;
+    const api=ref?.client.experimental?.automation;
+    const stillCurrent=()=>selected===owner&&current(ref)&&automation.open&&epoch===automationEpoch;
+    if(!stillCurrent()||!automationReady||automationBusy||automationPending||typeof api?.create!=="function")return;
+    const name=automationName.value.trim(),prompt=automationPrompt.value.trim();
+    const mode=automationMode.value,interval=intervals.find(row=>row[0]===automationInterval.value),expiry=expiries.find(row=>row[0]===automationExpiry.value);
+    if(!name||name.length>100||!prompt||prompt.length>8000||!interval||!["at","every"].includes(mode)||(mode==="every"&&!expiry)){
+      automationNotice.textContent=t("Enter a name, prompt and valid schedule.","Ad, mesaj ve geçerli zamanlama gir.");return;
+    }
+    const input={sessionID:ref.id,name,trigger:mode==="at"?{type:"at",at:"in "+interval[0]}:{type:"every",every:interval[0]},
+      action:{type:"prompt",prompt,to:{session:ref.id}},...(mode==="every"?{expires:"in "+expiry[0]}:{})};
+    automationBusy=true;automationLock();automationNotice.textContent="";
+    try{
+      const ok=await ctx.dialogs.confirm({title:t("Create native automation?","Native otomasyon oluşturulsun mu?"),
+        description:name+"\n"+ref.id+"\n"+t(mode==="at"?"Once after ":"Every ",mode==="at"?"Bir kez, gecikme: ":"Aralık: ")+t(interval[0],interval[1])+(mode==="every"?" · "+t("Expires after ","Sona erme: ")+t(expiry[0],expiry[1]):"")+"\n\n"+prompt+"\n\n"+t("This is independent of Loop/GoalX reservations. It can start model work and incur costs. Native automations may remain after session deletion.","Loop/GoalX sahiplik kontrollerinden bağımsızdır. Model çalışması ve maliyet oluşturabilir. Native otomasyonlar oturum silinse bile kalabilir."),
+        confirm:t("Create","Oluştur"),danger:true});
+      if(!ok||!stillCurrent())return;
+      const controller=new AbortController();automationMutation=controller;
+      const timeout=setTimeout(()=>controller.abort(),20000);
+      try{
+        const created=await withAutomationSignal(controller.signal,()=>api.create(input,{signal:controller.signal}));
+        if(!stillCurrent())return;
+        if(!created?.id?.startsWith("aut_")||created.sessionID!==ref.id||created.action?.type!=="prompt"||created.action.to?.session!==ref.id)throw Error("Native automation result not confirmed");
+        automationName.value="";automationPrompt.value="";
+        automationNotice.textContent=t("Automation created: ","Otomasyon oluşturuldu: ")+created.id;
+      }finally{clearTimeout(timeout);if(automationMutation===controller)automationMutation=undefined;}
+    }catch(error){
+      if(stillCurrent())automationNotice.textContent=t("Creation not confirmed. Inspect the refreshed list before retrying; the host may already have created it. ","Oluşturma doğrulanamadı. Yeniden denemeden önce listeyi incele; sunucu otomasyonu oluşturmuş olabilir. ")+String(error?.message??error);
+    }finally{automationReady=false;automationBusy=false;if(!disposed){automationLock();void readAutomations();}}
   }
   const automationIdentity=item=>JSON.stringify([item.id,item.sessionID,item.directory,item.name,item.status,item.trigger,item.action,item.expires]);
   const automationTarget=item=>{
@@ -257,7 +323,7 @@ function StatusView(ctx,props) {
     const api=ref?.client.experimental?.automation;
     const expected=method==="pause"?"active":method==="resume"?"paused":undefined;
     const stillCurrent=()=>selected===owner&&current(ref)&&automation.open&&epoch===automationEpoch;
-    if(!expected||item.status!==expected||!stillCurrent()||automationBusy||automationPending||item.sessionID!==ref.id||typeof api?.get!=="function"||typeof api?.[method]!=="function")return;
+    if(!expected||item.status!==expected||!stillCurrent()||!automationReady||automationBusy||automationPending||item.sessionID!==ref.id||typeof api?.get!=="function"||typeof api?.[method]!=="function")return;
     const identity=automationIdentity(item);
     const label=method==="pause"?t("Pause automation","Otomasyonu duraklat"):t("Resume automation","Otomasyonu sürdür");
     automationBusy=true;automationLock();automationNotice.textContent="";
@@ -267,10 +333,10 @@ function StatusView(ctx,props) {
       const controller=new AbortController();automationMutation=controller;
       const timeout=setTimeout(()=>controller.abort(),20000);
       try{
-        const fresh=await api.get({automationID:item.id},{signal:controller.signal});
+        const fresh=await withAutomationSignal(controller.signal,()=>api.get({automationID:item.id},{signal:controller.signal}));
         if(!stillCurrent()||controller.signal.aborted)return;
         if(!fresh||automationIdentity(fresh)!==identity)throw Error(t("Automation changed; refresh and review.","Otomasyon değişti; yenileyip incele."));
-        const result=await api[method]({automationID:item.id},{signal:controller.signal});
+        const result=await withAutomationSignal(controller.signal,()=>api[method]({automationID:item.id},{signal:controller.signal}));
         if(!stillCurrent())return;
         if(controller.signal.aborted||result?.id!==item.id||result?.sessionID!==ref.id||result?.status!==(method==="pause"?"paused":"active"))throw Error(t("Operation result not confirmed; inspect the current state.","İşlem sonucu doğrulanamadı; güncel durumu incele."));
         automationNotice.textContent=t("Native automation updated.","Native otomasyon güncellendi.");
@@ -281,7 +347,7 @@ function StatusView(ctx,props) {
   async function readAutomations(){
     const ref=scope(),owner=selected;
     if(!automation.open||!current(ref)||automationPending||automationBusy)return;
-    automationList.replaceChildren();
+    automationReady=false;automationList.replaceChildren();automationLock();
     const api=ref.client.experimental?.automation;
     if(typeof api?.list!=="function"){
       automationStatus.textContent=t("Native automation API unavailable on this host.","Bu sunucuda native otomasyon API'si yok.");
@@ -292,10 +358,12 @@ function StatusView(ctx,props) {
     const active=()=>selected===owner&&current(ref)&&automation.open&&automationPending===controller;
     automationStatus.textContent=t("Loading automations…","Otomasyonlar yükleniyor…");
     try{
-      const list=await api.list({sessionID:ref.id},{signal:controller.signal});
+      const list=await withAutomationSignal(controller.signal,()=>api.list({sessionID:ref.id},{signal:controller.signal}));
       if(!active())return;
       if(controller.signal.aborted||!Array.isArray(list))throw Error("Invalid or timed out automation list");
       const rows=list.filter(item=>item?.sessionID===ref.id&&typeof item.id==="string"&&item.id.startsWith("aut_"));
+      if(new Set(rows.map(item=>item.id)).size!==rows.length)throw Error("Ambiguous automation identities");
+      automationReady=true;
       automationStatus.textContent=rows.length?t("Showing ","Gösterilen ")+Math.min(rows.length,80)+" / "+rows.length:t("No automations created by this session.","Bu oturumun oluşturduğu otomasyon yok.");
       const states={active:t("Active","Aktif"),paused:t("Paused","Duraklatıldı"),done:t("Done","Tamamlandı")};
       const clean=value=>String(value??"").slice(0,500);
@@ -474,7 +542,7 @@ function StatusView(ctx,props) {
     const next=scope();if(initialized&&same(next,selected))return;initialized=true;
     stop();selected=next;snapshot=undefined;metrics.replaceChildren();cards.replaceChildren();formHost.replaceChildren();output.textContent="";notice.textContent="";
     filters.hidden=true;search.value="";stateFilter.value="";resultCount.textContent="";
-    automationList.replaceChildren();automationStatus.textContent="";automationNotice.textContent="";automationLock();
+    automationList.replaceChildren();automationStatus.textContent="";automationNotice.textContent="";automationName.value="";automationPrompt.value="";automationMode.value="at";automationInterval.value="5 minutes";automationExpiry.value="8 hours";automationLock();
     if(next&&automation.open)void readAutomations();
     refresh.disabled=!next||actionBusy;connection.textContent=next?t("Loading…","Yükleniyor…"):t("Waiting for a connected session…","Bağlı oturum bekleniyor…");
     if(next){void readStatus();timer=setInterval(()=>{if(auto.checked&&!document.hidden)void readStatus();},10000);}
