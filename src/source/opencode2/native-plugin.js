@@ -83,7 +83,7 @@ export const OpenCodeLoopNativePlugin = Object.freeze({
       nativeGoalReservesSession: (sessionID) => nativeOpenCodeGoalReservesSession(ctx, sessionID),
       dedicatedGoalInstalled: () => byBraweGoalPluginInstalled(ctx),
       prompt,
-      command: typeof ctx.session.command === "function" ? (request) => ctx.session.command(request) : undefined,
+      command: typeof ctx.session.command === "function" ? (request) => ctx.session.command({ sessionID: request.sessionID, name: request.command, text: request.arguments || "", delivery: request.delivery || "queue" }) : undefined,
       wait: typeof ctx.session.wait === "function" ? (request) => ctx.session.wait(request) : undefined,
       // Current V2 exposes public session.compact; older hosts may not.
       // Shell execution and inbox cancellation remain separate from SessionDomain.

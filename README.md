@@ -486,3 +486,5 @@ Open `/loop-panel` in the Desktop command palette or choose **Loop** in the sess
 ### Loop Desktop management dashboard (unreleased)
 
 Open `/loop-panel` or select Loop in the session panel menu. The dashboard shows each job, schedule, run and failure counts, pause reason, and confirmed per-job pause/resume/run-now/stop plus a bounded prompt-job creation form. Turkish and English UI labels follow the host locale. Structured status is read-only and refreshes every 10 seconds (can be disabled). An older server falls back to read-only text. Mutations call existing native commands, require confirmation, and re-read the selected session snapshot before dispatch. Command acceptance is not execution completion; commands may use models, and GoalX pause/edit/clear can interrupt a session. This is not an atomic compare-and-swap across the command boundary. Real Desktop validation is pending.
+
+Native scheduled command compatibility (unreleased): the adapter translates Loop's internal command/arguments request to the OpenCode 2 session.command name/text payload. This matches both 2.0.22 and 2.4.4 protocol definitions. No host execution validation has been performed.
