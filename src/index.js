@@ -813,12 +813,21 @@ function mergeStateJobs(baseJobs, intendedJobs, currentJobs) {
   }
   return merged;
 }
-async function writeState(directory, sessionID, state, { admission } = {}) {
+async function writeState(directory, sessionID, state, { admission, expectedReservation } = {}) {
   return withStateWriteLock(directory, sessionID, async () => {
     const target = statePath(directory, sessionID);
     await assertStatePathSafe(directory, target);
     const current = await readStateFile(directory, sessionID);
     const baseline = state?.[STATE_BASELINE];
+    // The preflight checkpoint is a compare-and-swap on this reserved job.
+    // Never persist preparation results over a concurrent pause/edit/stop.
+    if (expectedReservation) {
+      const before = baseline?.filter(job => job?.id === expectedReservation.jobID) || [];
+      const live = current.jobs.filter(job => job?.id === expectedReservation.jobID);
+      if (before.length !== 1 || live.length !== 1 ||
+          live[0].v2Run?.id !== expectedReservation.runID ||
+          !stateValuesEqual(before[0], live[0])) return false;
+    }
     if (admission) {
       // Claim the durable session reservation inside the existing process lock.
       // Ordinary merge semantics alone can silently discard a competing marker.

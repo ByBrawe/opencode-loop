@@ -212,11 +212,26 @@ export function createNativeLoopRuntime(options = {}) {
     return advance(scope)
   }
 
+  // No native request has been invoked on this path. Release only our exact
+  // durable marker, preserving a concurrent stop and never touching a peer.
+  async function withdrawPreparation(scope, run, reason, pauseForReview = false) {
+    const fresh = await read(scope)
+    const job = fresh.jobs.find(entry => entry.id === run.jobID)
+    if (job?.v2Run?.id === run.id) {
+      if (pauseForReview && !job.paused && !job.stopRequested) policy.pause(job, reason)
+      delete job.v2Run
+      if (job.stopRequested) fresh.jobs = fresh.jobs.filter(entry => entry.id !== job.id)
+      await save(scope, fresh)
+    }
+    await schedule(scope)
+    return result({ reason })
+  }
+
   async function dispatch(scope, state, job, kind) {
     const epoch = scope.epoch
     const isCurrent = () => !eventStreamLost && current(scope) && scope.epoch === epoch && !scope.busy && !scope.compaction && !scope.backgroundPending
     let request
-    if (kind === "prompt") request = { sessionID: scope.sessionID, id: id(), text: `${PREFIX}\n\n${await policy.buildPrompt(scope.directory, job)}`, delivery: "queue", metadata: { opencode_loop_v2: true, opencode_loop_job: job.id } }
+    if (kind === "prompt") request = { sessionID: scope.sessionID, id: id(), text: "", delivery: "queue", metadata: { opencode_loop_v2: true, opencode_loop_job: job.id } }
     else if (kind === "compact" || kind === "cadence") request = { sessionID: scope.sessionID, id: id(), delivery: "queue" }
     else if (kind === "shell") request = { sessionID: scope.sessionID, id: id(), command: String(job.action).replace(/^[!$]\s*/, ""), timeoutMs: job.timeoutMs }
     else {
@@ -230,7 +245,10 @@ export function createNativeLoopRuntime(options = {}) {
       deferForGoal(scope)
       return result({ reason: "goal-owns-session" })
     }
+    if (!isCurrent()) return result({reason:"foreground-or-compaction"});
     if (job.dryRun) {
+      if (kind === "prompt") request.text = `${PREFIX}\n\n${await policy.buildPrompt(scope.directory, job)}`;
+      if (!isCurrent()) return result({ reason: "foreground-or-compaction" });
       policy.pause(job, "dry-run")
       await save(scope, state)
       return result({ dryRun: true, request })
@@ -248,7 +266,7 @@ export function createNativeLoopRuntime(options = {}) {
       previous: { runCount: job.runCount || 0, lastRunAt: job.lastRunAt || 0, enabled: job.enabled },
     }
     scope.admissionPending = true
-    job.v2Run = { id: run.id, kind, status: "admitting", createdAt: run.createdAt }
+    job.v2Run = { id: run.id, kind, status: "admitting", phase: "preparing", createdAt: run.createdAt }
     let claimed
     try {
       claimed = await writeState(scope.directory, scope.sessionID, state, { admission: { jobID: run.jobID, runID: run.id } })
@@ -258,37 +276,64 @@ export function createNativeLoopRuntime(options = {}) {
       await schedule(scope)
       return result({ reason: "admission-conflict" })
     }
-    job = state.jobs.find((entry) => entry.id === run.jobID)
-    if (!isCurrent() || !job || !eligible(job)) {
-      if (job?.v2Run?.id === run.id) { delete job.v2Run; await save(scope, state) }
-      return result({ reason: "admission-withdrawn" })
-    }
-    const reserved = await goalReserves(scope)
+    job = state.jobs.find(entry => entry.id === run.jobID);
+    if (!isCurrent() || !job || !eligible(job)) return withdrawPreparation(scope, run, "admission-withdrawn");
+    const reserved = await goalReserves(scope);
     if (reserved || !isCurrent()) {
-      if (job?.v2Run?.id === run.id) {
-        delete job.v2Run
-        await save(scope, state)
-      }
-      if (reserved) deferForGoal(scope)
-      return result({ reason: reserved ? "goal-owns-session" : "admission-withdrawn" })
+      const withdrawn = await withdrawPreparation(scope, run, reserved ? "goal-owns-session" : "admission-withdrawn");
+      if (reserved) deferForGoal(scope);
+      return withdrawn;
     }
-    // Recheck the exact persisted marker after the async peer lookup. A
-    // concurrent pause, remove or edit must not authorize the stale request.
-    const latest = await read(scope)
-    const liveJob = latest.jobs.find(entry => entry.id === run.jobID)
-    if (!isCurrent() || !liveJob || !eligible(liveJob) ||
-      liveJob.v2Run?.id !== run.id ||
-      latest.jobs.some(entry => entry.id !== run.jobID && entry.v2Run) ||
-      JSON.stringify(liveJob) !== JSON.stringify(job)) {
-      if (liveJob?.v2Run?.id === run.id) {
-        delete liveJob.v2Run
-        await save(scope, latest)
-      }
-      await schedule(scope)
-      return result({ reason: "admission-withdrawn" })
+    let latest = await read(scope);
+    let liveJob = latest.jobs.find(entry => entry.id === run.jobID);
+    const owns = candidate => isCurrent() && candidate?.v2Run?.id === run.id &&
+      eligible(candidate) && !latest.jobs.some(entry => entry.id !== run.jobID && entry.v2Run);
+    if (!owns(liveJob) || JSON.stringify(liveJob) !== JSON.stringify(job)) {
+      return withdrawPreparation(scope, run, "admission-withdrawn");
     }
-    state = latest
-    job = liveJob
+    state = latest;
+    job = liveJob;
+    // Preflight and branch changes are real side effects. They must not run
+    // before the reservation is durable, even when no model prompt is sent.
+    const expectedReservation = {jobID:run.jobID,runID:run.id};
+    let prepared = false;
+    try {
+      prepared = await policy.prepare(scope, job, isCurrent);
+      if (prepared && isCurrent() && kind === "prompt") {
+        request.text = `${PREFIX}\n\n${await policy.buildPrompt(scope.directory, job)}`;
+      }
+    } catch (error) {
+      policy.pause(job, "preparation-failed", true);
+      job.lastError = String(error?.message || error);
+    }
+    if (!prepared || !isCurrent() || !eligible(job)) {
+      if (!job.paused && job.enabled !== false) policy.pause(job, "preparation-interrupted");
+      const reason = job.pauseReason || "preparation-interrupted";
+      delete job.v2Run;
+      if (!await writeState(scope.directory, scope.sessionID, state, {expectedReservation})) {
+        return withdrawPreparation(scope, run, "preparation-conflict", true);
+      }
+      await schedule(scope);
+      return result({reason});
+    }
+    job.v2Run = {...job.v2Run, phase:"admitting"};
+    const preparedSnapshot = JSON.stringify(job);
+    if (!await writeState(scope.directory, scope.sessionID, state, {expectedReservation})) {
+      return withdrawPreparation(scope, run, "preparation-conflict", true);
+    }
+    // The peer, location or foreground boundary may have changed during
+    // preparation. Do not replay preflight automatically after withdrawal.
+    const peer = await goalReserves(scope);
+    if (peer || !isCurrent() || (typeof options.scopeAllowed === "function" && !await options.scopeAllowed(scope))) {
+      return withdrawPreparation(scope, run, peer ? "goal-owns-session-after-preparation" : "preparation-interrupted", true);
+    }
+    latest = await read(scope);
+    liveJob = latest.jobs.find(entry => entry.id === run.jobID);
+    if (!owns(liveJob) || JSON.stringify(liveJob) !== preparedSnapshot) {
+      return withdrawPreparation(scope, run, "preparation-conflict", true);
+    }
+    state = latest;
+    job = liveJob;
     scope.active = run
     clear(scope, "timer")
     try {
@@ -371,10 +416,6 @@ export function createNativeLoopRuntime(options = {}) {
         return advance(scope)
       }
       if (dueAt(job) > now()) continue
-      if (!await policy.prepare(scope, job, safe)) {
-        if (job.paused || job.enabled === false) { await save(scope, state); await policy.notify(scope, job, job.pauseReason); return advance(scope) }
-        return result({ reason: job.pauseReason || "foreground-or-compaction" })
-      }
       const kind = actionKind(job.action, job)
       const cadence = kind !== "compact" && job.runCount > 0 && (
         (job.compactEveryRuns > 0 && job.runCount - (job.lastCompactRunCount || 0) >= job.compactEveryRuns) ||
