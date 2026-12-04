@@ -2390,29 +2390,35 @@ function createNativeLoopRuntime(options = {}) {
   }
   async function cancelPending(scope, state) {
     const run = scope.active;
-    if (!run || run.delivered || !["prompt", "command"].includes(run.kind) || !run.inboxID || typeof options.cancel !== "function")
-      return false;
+    if (!run || run.delivered || !["prompt","command"].includes(run.kind) ||
+        !run.inboxID || typeof options.cancel !== "function") return false;
+    const fresh = await read(scope);
+    const job = fresh.jobs.find(entry=>entry.id===run.jobID);
+    if (!current(scope) || scope.active!==run || run.delivered || job?.v2Run?.id!==run.id) return false;
     let cancelled = false;
     try {
-      cancelled = await options.cancel({ sessionID: scope.sessionID, inboxID: run.inboxID }) === true;
-    } catch (error) {
-      report(error);
-    }
-    if (!cancelled)
-      return false;
-    const job = (state.jobs || []).find((entry) => entry.id === run.jobID);
-    if (job?.v2Run?.id === run.id) {
-      Object.assign(job, run.previous);
-      delete job.v2Run;
-      await save(scope, state);
-    }
-    if (scope.active === run)
-      delete scope.active;
-    clear(scope, "deadline");
+      cancelled = (await awaitNativeLoopAdmission(() => {
+        if (!current(scope) || scope.active!==run || run.delivered) return false;
+        return options.cancel({sessionID:scope.sessionID,inboxID:run.inboxID});
+      },10000)) === true;
+    } catch (error) { report(error); }
+    if (!cancelled || scope.active!==run || run.delivered) return false;
+    const released=await releaseOwnedTerminal(scope,run,live=>{
+      // Refund only an exact, charged admission. Keep a later user pause or
+      // stop rather than overwriting the job with the pre-admission snapshot.
+      if (live.v2Run.status==="admitted" && live.runCount===run.previous.runCount+1) {
+        live.runCount=run.previous.runCount;
+        if (live.lastRunAt===run.admittedAt) live.lastRunAt=run.previous.lastRunAt;
+        if (!live.stopRequested && live.enabled===false && live.maxRuns>0 &&
+            run.previous.runCount+1>=live.maxRuns) live.enabled=run.previous.enabled;
+      }
+    });
+    if (!released) return false;
+    if (scope.active===run) delete scope.active;
+    clear(scope,"deadline");
     return true;
   }
-  // Terminal ownership must be committed against the exact persisted run.
-  // Re-read after a concurrent pause/stop; never clear a replacement run.
+
   async function releaseOwnedTerminal(scope, run, update, stillValid = () => current(scope) && scope.active === run) {
     const expectedReservation = {jobID:run.jobID,runID:run.id};
     for (let attempt=0; attempt<3; attempt++) {
@@ -2670,9 +2676,11 @@ function createNativeLoopRuntime(options = {}) {
     run.inboxID = request.id;
     if (kind === "shell") run.shellID = request.id;
     clear(scope, "timer");
+    let invoked = false;
     try {
       const invoke = () => {
         if (!isCurrent() || scope.active !== run) throw new Error("Native admission boundary changed before invocation");
+        invoked = true;
         if (kind === "prompt") return options.prompt(request);
         if (kind === "compact" || kind === "cadence") return options.compact(request);
         if (kind === "shell") return options.shell(request);
@@ -2690,6 +2698,7 @@ function createNativeLoopRuntime(options = {}) {
       if (kind !== "cadence") {
         job.runCount = (job.runCount || 0) + 1;
         job.lastRunAt = now();
+        run.admittedAt = job.lastRunAt;
         if (job.maxRuns > 0 && job.runCount >= job.maxRuns)
           job.enabled = false;
       }
@@ -2718,6 +2727,12 @@ function createNativeLoopRuntime(options = {}) {
       }
       return result({ dispatched: true, job, kind, request });
     } catch (error) {
+      if (!invoked) {
+        // No native call escaped this runtime. Do not strand a reservation
+        // solely because a foreground hook changed the dispatch gate.
+        if (scope.active===run) delete scope.active;
+        return withdrawPreparation(scope,run,"admission-withdrawn-before-invocation",true);
+      }
       policy.pause(job, "admission-uncertain", true);
       job.lastError = error instanceof Error ? error.message : String(error);
       await save(scope, state);
@@ -2888,7 +2903,7 @@ function createNativeLoopRuntime(options = {}) {
       return result({ reason: "foreground-admission" });
     }
     if (event.kind === "compaction" && event.action === "started") {
-      scope.compaction ||= { ended: false, terminal: false };
+      scope.compaction = {ended:false,terminal:false,inputID:event.inputID};
       if (["compact", "cadence"].includes(scope.active?.kind) && event.reason === "manual" && event.inputID && event.inputID === scope.active.inboxID)
         scope.active.compactionStarted = true;
       scope.busy = true;
@@ -2945,16 +2960,19 @@ function createNativeLoopRuntime(options = {}) {
       if (event.kind === "session" && ["error", "failed", "interrupted"].includes(event.action) || event.kind === "compaction" && event.action === "failed") {
         const run = scope.active;
         if (event.kind === "compaction" && event.action === "failed") {
-          const compactRun = ["compact", "cadence"].includes(run?.kind);
-          const owned = compactRun && event.reason === "manual" && (event.inputID && event.inputID === run.inboxID || !event.inputID && run.compactionStarted);
-          if (!run || compactRun && !owned) {
-            delete scope.compaction;
-            scope.busy = false;
-            return result({ reason: "unowned-compaction-failed" });
+          const owned = ["compact","cadence"].includes(run?.kind) && event.reason==="manual" &&
+            ((event.inputID && event.inputID===run.inboxID) || (!event.inputID && run.compactionStarted));
+          if (!owned) {
+            // An unrelated summary error does not prove the foreground
+            // execution has ended. Wait for its actual terminal boundary.
+            if (scope.compaction && (!event.inputID || !scope.compaction.inputID || event.inputID===scope.compaction.inputID)) {
+              scope.compaction.ended=true;
+            }
+            return result({reason:"unowned-compaction-failed"});
           }
         }
         delete scope.compaction;
-        scope.busy = false;
+        scope.busy=false;
         const detail = String(event.error || "").replace(/\s+/g, " ").trim().slice(0, 160);
         const reason = event.kind === "compaction" ? `compaction-failed${detail ? `: ${detail}` : ""}` : event.reason || `${event.kind}-${event.action}`;
         if (!run) {
@@ -2971,6 +2989,9 @@ function createNativeLoopRuntime(options = {}) {
         return paused;
       }
       if (event.kind === "compaction" && event.action === "ended") {
+        if (scope.compaction?.inputID && event.inputID && scope.compaction.inputID!==event.inputID) {
+          return result({reason:"stale-compaction-terminal"});
+        }
         scope.compaction ||= { ended: false, terminal: false };
         scope.compaction.ended = true;
         if (["compact","cadence"].includes(scope.active?.kind) && scope.active.compactionStarted &&
