@@ -100,7 +100,7 @@ export const OpenCodeLoopNativePlugin = Object.freeze({
     }, onEvent: async (event) => {
       if (event.sessionID && !(event.kind === "session" && event.action === "deleted") && !await ownsSession(event.sessionID)) {
         runtime.suspendSession(event.sessionID);
-        return;
+        return false;
       }
       return runtime.onEvent(event)
     }, onError: (error) => { void appendLoopLog(directory, "v2-native-event-error", { message: String(error?.message || error) }).catch(() => {}) } })
@@ -153,28 +153,29 @@ export const OpenCodeLoopNativePlugin = Object.freeze({
     }
     try {
       registrations.push(await ctx.session.hook("prompt", async (event) => {
-        if (closed || event.metadata?.opencode_loop_v2 === true || !await ownsSession(event.sessionID)) return
-        if (closed) return
-        return runtime.onEvent({ kind: "foreground", directory, sessionID: event.sessionID })
-      }))
-      // Experimental idle is optional on older V2 hosts. The hook is a
-      // snapshot, not a terminal event; the event stream still settles runs.
+        if (closed || event.metadata?.opencode_loop_v2 === true) return;
+        if (!await ownsSession(event.sessionID)) { runtime.suspendSession(event.sessionID); return; }
+        if (closed) return;
+        return runtime.onEvent({kind:"foreground",directory,sessionID:event.sessionID});
+      }));
+      // Invalid location observations must suspend scheduling in hooks as
+      // well as in stream events.
       try {
         registrations.push(await ctx.session.hook("experimental.idle", async (event) => {
-          if (closed || !Array.isArray(event?.background) || !await ownsSession(event.sessionID)) return
-          if (closed) return
-          await runtime.onEvent({
-            kind: "background", directory, sessionID: event.sessionID,
-            pending: event.background.some((job) => job?.sessionID === event.sessionID),
-          })
-        }))
+          if (closed || !Array.isArray(event?.background)) return;
+          if (!await ownsSession(event.sessionID)) { runtime.suspendSession(event.sessionID); return; }
+          if (closed) return;
+          return runtime.onEvent({kind:"background",directory,sessionID:event.sessionID,
+            pending:event.background.some(job=>job?.sessionID===event.sessionID)});
+        }));
       } catch {
         // Legacy V2 hooks do not expose background information.
       }
       registrations.push(await ctx.session.hook("compaction", async (event) => {
-      if (closed || !await ownsSession(event.sessionID)) return
-      if (!closed) return runtime.onEvent({ kind: "compaction", action: "started", directory, sessionID: event.sessionID })
-    }))
+        if (closed) return;
+        if (!await ownsSession(event.sessionID)) { runtime.suspendSession(event.sessionID); return; }
+        if (!closed) return runtime.onEvent({kind:"compaction",action:"started",directory,sessionID:event.sessionID});
+      }));
       registrations.push(await ctx.command.transform((draft) => {
         registerOpenCode2LoopCommands(draft, { execute })
         if (typeof draft.add !== "function") return

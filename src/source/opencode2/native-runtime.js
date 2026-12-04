@@ -483,8 +483,15 @@ export function createNativeLoopRuntime(options = {}) {
         const failure = raw?.error ?? response?.error;
         throw new Error(String(failure?.message || failure || "Native admission rejected"));
       }
-      run.inboxID = response?.id || raw?.id || request.id;
-      run.shellID = kind === "shell" ? (response?.id || response?.shell?.id || request.id) : undefined;
+      const confirmedID=response?.id ?? response?.shell?.id ?? raw?.id;
+      if (kind==="prompt" && confirmedID!==request.id) {
+        throw new Error("Native prompt response did not confirm the requested inbox ID");
+      }
+      if (request.id && confirmedID && confirmedID!==request.id) {
+        throw new Error("Native admission returned an unexpected identity");
+      }
+      run.inboxID = confirmedID || request.id;
+      run.shellID = kind === "shell" ? (confirmedID || request.id) : undefined;
       if (kind !== "cadence") {
         job.runCount = (job.runCount || 0) + 1
         job.lastRunAt = now();
@@ -501,10 +508,25 @@ export function createNativeLoopRuntime(options = {}) {
         scope.deadline?.unref?.()
       }
       if (kind === "command" && !eventStreamLost && current(scope)) {
-        Promise.resolve().then(() => options.wait({ sessionID: scope.sessionID })).then(
-          () => enqueue(scope, async () => { if (eventStreamLost || scope.active !== run) return result(); run.commandFinished = true; return finish(scope) }),
-          () => enqueue(scope, () => scope.active === run ? pauseActive(scope, "command-failed") : result({ reason: "stale-command-failure" })),
-        ).catch(report)
+        Promise.resolve().then(async () => {
+          if (eventStreamLost || !current(scope) || scope.active!==run) return false;
+          const response=await options.wait({sessionID:scope.sessionID});
+          const payload=response?.data ?? response;
+          if (response===false || response?.accepted===false || response?.error ||
+              payload===false || payload?.accepted===false || payload?.error) {
+            throw new Error("Native command wait was rejected or failed");
+          }
+          return true;
+        }).then(
+          confirmed=>enqueue(scope,async()=>{
+            if (!confirmed || eventStreamLost || scope.active!==run) return result();
+            run.commandFinished=true;
+            return finish(scope);
+          }),
+          ()=>enqueue(scope,()=>!eventStreamLost && scope.active===run
+            ? pauseActive(scope,"command-wait-uncertain")
+            : result({reason:"stale-command-failure"})),
+        ).catch(report);
       }
       if (kind === "shell" && response?.status && response.status !== "running") {
         run.shellFinished = true

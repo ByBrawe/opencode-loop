@@ -99,7 +99,6 @@ export function createOpenCode2EventBridge({
     const event = eventDirectory === current.directory
       ? current
       : Object.freeze({ ...current, directory: eventDirectory })
-    if (sessionID && event.directory) sessionDirectories.set(sessionID, event.directory)
     return event
   }
 
@@ -113,13 +112,16 @@ export function createOpenCode2EventBridge({
     const eventWorkspace=raw?.location?.workspaceID ?? raw?.data?.location?.workspaceID;
     if (eventWorkspace!=null && eventWorkspace!==(workspaceID??"")) return undefined
     if (typeof raw?.id === "string") {
-      if (seenEventIDs.has(raw.id)) return undefined
-      seenEventIDs.add(raw.id)
+      const key=JSON.stringify([raw.type,event.sessionID,eventWorkspace??null,raw.id]);
+      if (seenEventIDs.has(key)) return undefined
+      seenEventIDs.add(key)
       if (seenEventIDs.size > 2048) seenEventIDs.delete(seenEventIDs.values().next().value)
     }
 
     const runtime = event.sessionID ? runtimeManager.observeExternal(event.sessionID) : undefined
-    await onEvent(event, runtime)
+    const observed=await onEvent(event, runtime)
+    // A rejected or foreign event must not poison the location cache.
+    if (event.sessionID && event.directory && observed !== false) sessionDirectories.set(event.sessionID,event.directory)
 
     if (event.kind === "session" && event.action === "deleted") {
       sessionDirectories.delete(event.sessionID)

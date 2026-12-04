@@ -2729,8 +2729,15 @@ function createNativeLoopRuntime(options = {}) {
         const failure = raw?.error ?? response?.error;
         throw new Error(String(failure?.message || failure || "Native admission rejected"));
       }
-      run.inboxID = response?.id || raw?.id || request.id;
-      run.shellID = kind === "shell" ? (response?.id || response?.shell?.id || request.id) : undefined;
+      const confirmedID=response?.id ?? response?.shell?.id ?? raw?.id;
+      if (kind==="prompt" && confirmedID!==request.id) {
+        throw new Error("Native prompt response did not confirm the requested inbox ID");
+      }
+      if (request.id && confirmedID && confirmedID!==request.id) {
+        throw new Error("Native admission returned an unexpected identity");
+      }
+      run.inboxID = confirmedID || request.id;
+      run.shellID = kind === "shell" ? (confirmedID || request.id) : undefined;
       if (kind !== "cadence") {
         job.runCount = (job.runCount || 0) + 1;
         job.lastRunAt = now();
@@ -2748,12 +2755,25 @@ function createNativeLoopRuntime(options = {}) {
         scope.deadline?.unref?.();
       }
       if (kind === "command" && !eventStreamLost && current(scope)) {
-        Promise.resolve().then(() => options.wait({ sessionID: scope.sessionID })).then(() => enqueue(scope, async () => {
-          if (eventStreamLost || scope.active !== run)
-            return result();
-          run.commandFinished = true;
-          return finish(scope);
-        }), () => enqueue(scope, () => scope.active === run ? pauseActive(scope, "command-failed") : result({ reason: "stale-command-failure" }))).catch(report);
+        Promise.resolve().then(async () => {
+          if (eventStreamLost || !current(scope) || scope.active!==run) return false;
+          const response=await options.wait({sessionID:scope.sessionID});
+          const payload=response?.data ?? response;
+          if (response===false || response?.accepted===false || response?.error ||
+              payload===false || payload?.accepted===false || payload?.error) {
+            throw new Error("Native command wait was rejected or failed");
+          }
+          return true;
+        }).then(
+          confirmed=>enqueue(scope,async()=>{
+            if (!confirmed || eventStreamLost || scope.active!==run) return result();
+            run.commandFinished=true;
+            return finish(scope);
+          }),
+          ()=>enqueue(scope,()=>!eventStreamLost && scope.active===run
+            ? pauseActive(scope,"command-wait-uncertain")
+            : result({reason:"stale-command-failure"})),
+        ).catch(report);
       }
       if (kind === "shell" && response?.status && response.status !== "running") {
         run.shellFinished = true;
@@ -3658,7 +3678,6 @@ function createOpenCode2EventBridge({
     const event = eventDirectory === current.directory
       ? current
       : Object.freeze({ ...current, directory: eventDirectory })
-    if (sessionID && event.directory) sessionDirectories.set(sessionID, event.directory)
     return event
   }
 
@@ -3672,13 +3691,16 @@ function createOpenCode2EventBridge({
     const eventWorkspace=raw?.location?.workspaceID ?? raw?.data?.location?.workspaceID;
     if (eventWorkspace!=null && eventWorkspace!==(workspaceID??"")) return undefined
     if (typeof raw?.id === "string") {
-      if (seenEventIDs.has(raw.id)) return undefined
-      seenEventIDs.add(raw.id)
+      const key=JSON.stringify([raw.type,event.sessionID,eventWorkspace??null,raw.id]);
+      if (seenEventIDs.has(key)) return undefined
+      seenEventIDs.add(key)
       if (seenEventIDs.size > 2048) seenEventIDs.delete(seenEventIDs.values().next().value)
     }
 
     const runtime = event.sessionID ? runtimeManager.observeExternal(event.sessionID) : undefined
-    await onEvent(event, runtime)
+    const observed=await onEvent(event, runtime)
+    // A rejected or foreign event must not poison the location cache.
+    if (event.sessionID && event.directory && observed !== false) sessionDirectories.set(event.sessionID,event.directory)
 
     if (event.kind === "session" && event.action === "deleted") {
       sessionDirectories.delete(event.sessionID)
@@ -4485,7 +4507,7 @@ var OpenCodeLoopNativePlugin = Object.freeze({
     }, onEvent: async (event) => {
       if (event.sessionID && !(event.kind === "session" && event.action === "deleted") && !await ownsSession(event.sessionID)) {
         runtime.suspendSession(event.sessionID);
-        return;
+        return false;
       }
       return runtime.onEvent(event);
     }, onError: (error) => {
@@ -4558,31 +4580,28 @@ Use /loop-status for paused/admitted job state.` : HELP;
     }
     try {
       registrations.push(await ctx.session.hook("prompt", async (event) => {
-        if (closed || event.metadata?.opencode_loop_v2 === true || !await ownsSession(event.sessionID))
-          return;
-        if (closed)
-          return;
-        return runtime.onEvent({ kind: "foreground", directory, sessionID: event.sessionID });
+        if (closed || event.metadata?.opencode_loop_v2 === true) return;
+        if (!await ownsSession(event.sessionID)) { runtime.suspendSession(event.sessionID); return; }
+        if (closed) return;
+        return runtime.onEvent({kind:"foreground",directory,sessionID:event.sessionID});
       }));
-      // Experimental idle is optional on older V2 hosts. The hook is a
-      // snapshot, not a terminal event; the event stream still settles runs.
+      // Invalid location observations must suspend scheduling in hooks as
+      // well as in stream events.
       try {
         registrations.push(await ctx.session.hook("experimental.idle", async (event) => {
-          if (closed || !Array.isArray(event?.background) || !await ownsSession(event.sessionID)) return;
+          if (closed || !Array.isArray(event?.background)) return;
+          if (!await ownsSession(event.sessionID)) { runtime.suspendSession(event.sessionID); return; }
           if (closed) return;
-          await runtime.onEvent({
-            kind: "background", directory, sessionID: event.sessionID,
-            pending: event.background.some((job) => job?.sessionID === event.sessionID),
-          });
+          return runtime.onEvent({kind:"background",directory,sessionID:event.sessionID,
+            pending:event.background.some(job=>job?.sessionID===event.sessionID)});
         }));
       } catch {
         // Legacy V2 hooks do not expose background information.
       }
       registrations.push(await ctx.session.hook("compaction", async (event) => {
-        if (closed || !await ownsSession(event.sessionID))
-          return;
-        if (!closed)
-          return runtime.onEvent({ kind: "compaction", action: "started", directory, sessionID: event.sessionID });
+        if (closed) return;
+        if (!await ownsSession(event.sessionID)) { runtime.suspendSession(event.sessionID); return; }
+        if (!closed) return runtime.onEvent({kind:"compaction",action:"started",directory,sessionID:event.sessionID});
       }));
       registrations.push(await ctx.command.transform((draft) => {
         registerOpenCode2LoopCommands(draft, { execute });
