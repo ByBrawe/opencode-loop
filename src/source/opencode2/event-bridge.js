@@ -40,15 +40,36 @@ export function createOpenCode2EventBridge({
   let iteratorClosed = false
   let pump
   let attached = false
+  let attaching = false
   let stopped = false
   let disposed = false
   let managerDisposed = false
+  let disposal
   let queue = Promise.resolve()
   const sessionDirectories = new Map()
   const seenEventIDs = new Set()
 
   function report(error) {
     try { onError(error) } catch {}
+  }
+
+  async function closeWithin(label, work, timeoutMs = 5000) {
+    let timer
+    try {
+      return await Promise.race([
+        Promise.resolve().then(work),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error("Loop " + label + " did not settle during cleanup")), timeoutMs)
+        }),
+      ])
+    } finally { clearTimeout(timer) }
+  }
+
+  function loseStream(error) {
+    if (stopped) return
+    stopped = true
+    if (error) report(error)
+    try { onStreamLost() } catch (failure) { report(failure) }
   }
 
   function disposeManager(reason) {
@@ -62,7 +83,7 @@ export function createOpenCode2EventBridge({
     iteratorClosed = true
     const current = iterator
     iterator = undefined
-    if (typeof current?.return === "function") await current.return()
+    if (typeof current?.return === "function") await closeWithin("event iterator", () => current.return())
     return Boolean(current)
   }
 
@@ -116,69 +137,80 @@ export function createOpenCode2EventBridge({
 
   function callback(raw) {
     const pending = dispatch(raw)
-    pending.catch(report)
-    return pending.catch(() => undefined)
+    return pending.catch(error => { loseStream(error); return undefined })
   }
 
   async function consume(stream) {
-    const current = stream[Symbol.asyncIterator]()
-    iterator = current
-    iteratorClosed = false
+    let current
     try {
+      current = stream[Symbol.asyncIterator]()
+      iterator = current
+      iteratorClosed = false
       while (!stopped) {
         const next = await current.next()
         if (next?.done) break
         await dispatch(next?.value)
       }
     } catch (error) {
-      if (!stopped) report(error)
+      loseStream(error)
     } finally {
-      // EOF or a failed event handler invalidates the scheduler's observations.
-      // Do not treat an ended stream as an idle host.
-      if (!stopped) {
-        try { onStreamLost() } catch (error) { report(error) }
-      }
-      if (stopped && !iteratorClosed) await closeIterator().catch(() => undefined)
+      // EOF and handler failures permanently revoke the observations used by
+      // this instance. Ignore further callbacks even if unsubscription fails.
+      loseStream()
+      if (!iteratorClosed) await closeIterator().catch(report)
       if (iterator === current) iterator = undefined
     }
   }
 
   async function attach(subscribe) {
-    if (disposed) throw new Error("OpenCode 2 event bridge is disposed")
-    if (attached) throw new Error("OpenCode 2 event bridge is already attached")
+    if (disposed || stopped) throw new Error("OpenCode 2 event bridge is stopped")
+    if (attached || attaching) throw new Error("OpenCode 2 event bridge is already attached")
     if (typeof subscribe !== "function") throw new TypeError("OpenCode 2 event bridge requires an event subscribe function")
 
-    if (subscribe.length > 0) {
-      registration = await subscribe(callback)
+    attaching = true
+    try {
+      const callbackMode = subscribe.length > 0
+      const next = await (callbackMode ? subscribe(callback) : subscribe())
+      if (disposed || stopped) {
+        const cleanup = cleanupRegistration(next)
+        if (cleanup) await closeWithin("late subscription", cleanup).catch(report)
+        throw new Error("OpenCode 2 event bridge stopped during subscription")
+      }
+      registration = next
+      const stream = callbackMode ? undefined : eventStream(registration)
       attached = true
+      if (stream) pump = consume(stream)
       return registration
-    }
-
-    registration = await subscribe()
-    const stream = eventStream(registration)
-    attached = true
-    pump = consume(stream)
-    return registration
+    } finally { attaching = false }
   }
 
-  async function dispose(reason = "bridge-disposed") {
-    if (disposed) return false
+  function dispose(reason = "bridge-disposed") {
+    if (disposal) return disposal
     disposed = true
     stopped = true
-    await closeIterator().catch(() => undefined)
-    await pump?.catch(() => undefined)
-    await queue.catch(() => undefined)
-
-    const cleanup = cleanupRegistration(registration)
-    registration = undefined
-    try {
-      if (cleanup) await cleanup()
-    } finally {
-      // A host unsubscription failure must not keep our per-session scopes alive.
-      sessionDirectories.clear()
-      disposeManager(reason)
-    }
-    return true
+    disposal = Promise.resolve().then(async () => {
+      const failures = []
+      const cleanup = cleanupRegistration(registration)
+      registration = undefined
+      try {
+        // Unsubscribe first: some iterators cannot return until their source
+        // is closed. Both waits are bounded for a non-cooperative host.
+        const closed = await Promise.allSettled([
+          cleanup ? closeWithin("event subscription", cleanup) : Promise.resolve(),
+          closeIterator(),
+        ])
+        for (const item of closed) if (item.status === "rejected") failures.push(item.reason)
+        try { await closeWithin("event pump", () => Promise.allSettled([pump, queue]), 35000) }
+        catch (error) { failures.push(error) }
+      } finally {
+        sessionDirectories.clear()
+        seenEventIDs.clear()
+        disposeManager(reason)
+      }
+      if (failures.length) throw new AggregateError(failures, "Loop event bridge cleanup incomplete")
+      return true
+    })
+    return disposal
   }
 
   return Object.freeze({

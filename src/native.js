@@ -2220,6 +2220,18 @@ ${result.stderr || ""}`.trim().slice(-8000);
 var PREFIX = "AUTONOMOUS OPENCODE LOOP ITERATION. Continue the configured task now. Do not explain the /loop command. Work directly on the configured task.";
 var result = (detail = {}) => ({ handled: true, dispatched: false, ...detail });
 var id = () => `msg_loop_${randomUUID2().replaceAll("-", "")}`;
+// Admission timeout only bounds the caller's wait. A late host response
+// is never evidence that the durable reservation may be reused.
+async function awaitNativeLoopAdmission(request, timeoutMs = 30000) {
+  let timer;
+  try {
+    const deadline = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error("Native admission response timed out; inspect the retained reservation")), timeoutMs);
+    });
+    return await Promise.race([Promise.resolve().then(request), deadline]);
+  } finally { clearTimeout(timer); }
+}
+
 function createNativeLoopRuntime(options = {}) {
   if (typeof options.prompt !== "function")
     throw new TypeError("Native Loop requires prompt()");
@@ -2598,21 +2610,28 @@ function createNativeLoopRuntime(options = {}) {
     state = latest;
     job = liveJob;
     scope.active = run;
+    // Exact requested IDs also let a later terminal event identify an
+    // operation whose response was lost. Commands have no such guarantee.
+    run.inboxID = request.id;
+    if (kind === "shell") run.shellID = request.id;
     clear(scope, "timer");
     try {
-      let response;
-      if (kind === "prompt")
-        response = await options.prompt(request);
-      else if (kind === "compact" || kind === "cadence")
-        response = await options.compact(request);
-      else if (kind === "shell")
-        response = await options.shell(request);
-      else
-        response = await options.command(request);
-      if (response?.error || response?.accepted === false)
-        throw new Error(String(response.error?.message || response.error || "Native admission rejected"));
-      run.inboxID = response?.id || response?.data?.id || request.id;
-      run.shellID = kind === "shell" ? response?.id || response?.shell?.id || request.id : undefined;
+      const invoke = () => {
+        if (!isCurrent() || scope.active !== run) throw new Error("Native admission boundary changed before invocation");
+        if (kind === "prompt") return options.prompt(request);
+        if (kind === "compact" || kind === "cadence") return options.compact(request);
+        if (kind === "shell") return options.shell(request);
+        return options.command(request);
+      };
+      const raw = await awaitNativeLoopAdmission(invoke);
+      const response = raw?.data ?? raw;
+      if (raw === false || raw?.accepted === false || raw?.error ||
+          response === false || response?.accepted === false || response?.error) {
+        const failure = raw?.error ?? response?.error;
+        throw new Error(String(failure?.message || failure || "Native admission rejected"));
+      }
+      run.inboxID = response?.id || raw?.id || request.id;
+      run.shellID = kind === "shell" ? (response?.id || response?.shell?.id || request.id) : undefined;
       if (kind !== "cadence") {
         job.runCount = (job.runCount || 0) + 1;
         job.lastRunAt = now();
@@ -2630,7 +2649,7 @@ function createNativeLoopRuntime(options = {}) {
       }
       if (kind === "command" && !eventStreamLost && current(scope)) {
         Promise.resolve().then(() => options.wait({ sessionID: scope.sessionID })).then(() => enqueue(scope, async () => {
-          if (scope.active !== run)
+          if (eventStreamLost || scope.active !== run)
             return result();
           run.commandFinished = true;
           return finish(scope);
@@ -3462,179 +3481,197 @@ function createOpenCode2EventBridge({
   onEvent = async () => {},
   onError = () => {},
   onStreamLost = () => {},
-  runtimeManager = createSessionRuntimeManager()
+  runtimeManager = createSessionRuntimeManager(),
 } = {}) {
-  if (typeof onEvent !== "function")
-    throw new TypeError("OpenCode 2 event bridge requires onEvent to be a function");
-  if (typeof onError !== "function")
-    throw new TypeError("OpenCode 2 event bridge requires onError to be a function");
-  let registration;
-  let iterator;
-  let iteratorClosed = false;
-  let pump;
-  let attached = false;
-  let stopped = false;
-  let disposed = false;
-  let managerDisposed = false;
-  let queue = Promise.resolve();
-  const sessionDirectories = new Map;
-  const seenEventIDs = new Set;
+  if (typeof onEvent !== "function") throw new TypeError("OpenCode 2 event bridge requires onEvent to be a function")
+  if (typeof onError !== "function") throw new TypeError("OpenCode 2 event bridge requires onError to be a function")
+
+  let registration
+  let iterator
+  let iteratorClosed = false
+  let pump
+  let attached = false
+  let attaching = false
+  let stopped = false
+  let disposed = false
+  let managerDisposed = false
+  let disposal
+  let queue = Promise.resolve()
+  const sessionDirectories = new Map()
+  const seenEventIDs = new Set()
+
   function report(error) {
-    try {
-      onError(error);
-    } catch {}
+    try { onError(error) } catch {}
   }
+
+  async function closeWithin(label, work, timeoutMs = 5000) {
+    let timer
+    try {
+      return await Promise.race([
+        Promise.resolve().then(work),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error("Loop " + label + " did not settle during cleanup")), timeoutMs)
+        }),
+      ])
+    } finally { clearTimeout(timer) }
+  }
+
+  function loseStream(error) {
+    if (stopped) return
+    stopped = true
+    if (error) report(error)
+    try { onStreamLost() } catch (failure) { report(failure) }
+  }
+
   function disposeManager(reason) {
-    if (managerDisposed)
-      return false;
-    managerDisposed = true;
-    return runtimeManager.dispose(reason);
+    if (managerDisposed) return false
+    managerDisposed = true
+    return runtimeManager.dispose(reason)
   }
+
   async function closeIterator() {
-    if (iteratorClosed)
-      return false;
-    iteratorClosed = true;
-    const current = iterator;
-    iterator = undefined;
-    if (typeof current?.return === "function")
-      await current.return();
-    return Boolean(current);
+    if (iteratorClosed) return false
+    iteratorClosed = true
+    const current = iterator
+    iterator = undefined
+    if (typeof current?.return === "function") await closeWithin("event iterator", () => current.return())
+    return Boolean(current)
   }
+
   function normalize(raw) {
-    const current = normalizeOpenCode2NativeEvent(raw) || normalizeOpenCodeEvent(raw);
-    if (!current)
-      return;
-    const sessionID = current.sessionID;
-    const rememberedDirectory = sessionID ? sessionDirectories.get(sessionID) : undefined;
-    const eventDirectory = current.directory || rememberedDirectory || directory;
-    const event = eventDirectory === current.directory ? current : Object.freeze({ ...current, directory: eventDirectory });
-    if (sessionID && event.directory)
-      sessionDirectories.set(sessionID, event.directory);
-    return event;
+    const current = normalizeOpenCode2NativeEvent(raw) || normalizeOpenCodeEvent(raw)
+    if (!current) return undefined
+    const sessionID = current.sessionID
+    const rememberedDirectory = sessionID ? sessionDirectories.get(sessionID) : undefined
+    const eventDirectory = current.directory || rememberedDirectory || directory
+    const event = eventDirectory === current.directory
+      ? current
+      : Object.freeze({ ...current, directory: eventDirectory })
+    if (sessionID && event.directory) sessionDirectories.set(sessionID, event.directory)
+    return event
   }
-  async function process2(raw) {
-    if (stopped)
-      return;
-    if (!allowInboxCommands && raw?.type === "session.inbox.enqueued")
-      return;
-    const event = normalize(raw);
-    if (!event || !sameDirectory(directory, event.directory))
-      return;
+
+  async function process(raw) {
+    if (stopped) return undefined
+    if (!allowInboxCommands && raw?.type === "session.inbox.enqueued") return undefined
+    const event = normalize(raw)
+    if (!event || !sameDirectory(directory, event.directory)) return undefined
     if (typeof raw?.id === "string") {
-      if (seenEventIDs.has(raw.id))
-        return;
-      seenEventIDs.add(raw.id);
-      if (seenEventIDs.size > 2048)
-        seenEventIDs.delete(seenEventIDs.values().next().value);
+      if (seenEventIDs.has(raw.id)) return undefined
+      seenEventIDs.add(raw.id)
+      if (seenEventIDs.size > 2048) seenEventIDs.delete(seenEventIDs.values().next().value)
     }
-    const runtime = event.sessionID ? runtimeManager.observeExternal(event.sessionID) : undefined;
-    await onEvent(event, runtime);
+
+    const runtime = event.sessionID ? runtimeManager.observeExternal(event.sessionID) : undefined
+    await onEvent(event, runtime)
+
     if (event.kind === "session" && event.action === "deleted") {
-      sessionDirectories.delete(event.sessionID);
-      runtimeManager.remove(event.sessionID, { expectedRuntime: runtime, reason: "session-deleted" });
+      sessionDirectories.delete(event.sessionID)
+      runtimeManager.remove(event.sessionID, { expectedRuntime: runtime, reason: "session-deleted" })
     }
+
     if (event.kind === "server" && event.action === "disposed") {
-      stopped = true;
-      sessionDirectories.clear();
-      disposeManager("server-disposed");
+      stopped = true
+      sessionDirectories.clear()
+      disposeManager("server-disposed")
     }
-    return event;
+
+    return event
   }
+
   function dispatch(raw) {
-    if (stopped)
-      return Promise.resolve(undefined);
-    const result = queue.then(() => process2(raw));
-    queue = result.catch(() => {
-      return;
-    });
-    return result;
+    if (stopped) return Promise.resolve(undefined)
+    const result = queue.then(() => process(raw))
+    queue = result.catch(() => undefined)
+    return result
   }
+
   function callback(raw) {
-    const pending = dispatch(raw);
-    pending.catch(report);
-    return pending.catch(() => {
-      return;
-    });
+    const pending = dispatch(raw)
+    return pending.catch(error => { loseStream(error); return undefined })
   }
+
   async function consume(stream) {
-    const current = stream[Symbol.asyncIterator]();
-    iterator = current;
-    iteratorClosed = false;
+    let current
     try {
+      current = stream[Symbol.asyncIterator]()
+      iterator = current
+      iteratorClosed = false
       while (!stopped) {
-        const next = await current.next();
-        if (next?.done)
-          break;
-        await dispatch(next?.value);
+        const next = await current.next()
+        if (next?.done) break
+        await dispatch(next?.value)
       }
     } catch (error) {
-      if (!stopped)
-        report(error);
+      loseStream(error)
     } finally {
-      // EOF or a failed event handler invalidates the scheduler's observations.
-      // Do not treat an ended stream as an idle host.
-      if (!stopped) {
-        try { onStreamLost() } catch (error) { report(error) }
-      }
-      if (stopped && !iteratorClosed)
-        await closeIterator().catch(() => {
-          return;
-        });
-      if (iterator === current)
-        iterator = undefined;
+      // EOF and handler failures permanently revoke the observations used by
+      // this instance. Ignore further callbacks even if unsubscription fails.
+      loseStream()
+      if (!iteratorClosed) await closeIterator().catch(report)
+      if (iterator === current) iterator = undefined
     }
   }
+
   async function attach(subscribe) {
-    if (disposed)
-      throw new Error("OpenCode 2 event bridge is disposed");
-    if (attached)
-      throw new Error("OpenCode 2 event bridge is already attached");
-    if (typeof subscribe !== "function")
-      throw new TypeError("OpenCode 2 event bridge requires an event subscribe function");
-    if (subscribe.length > 0) {
-      registration = await subscribe(callback);
-      attached = true;
-      return registration;
-    }
-    registration = await subscribe();
-    const stream = eventStream(registration);
-    attached = true;
-    pump = consume(stream);
-    return registration;
-  }
-  async function dispose(reason = "bridge-disposed") {
-    if (disposed)
-      return false;
-    disposed = true;
-    stopped = true;
-    await closeIterator().catch(() => {
-      return;
-    });
-    await pump?.catch(() => {
-      return;
-    });
-    await queue.catch(() => {
-      return;
-    });
-    const cleanup = cleanupRegistration(registration);
-    registration = undefined;
+    if (disposed || stopped) throw new Error("OpenCode 2 event bridge is stopped")
+    if (attached || attaching) throw new Error("OpenCode 2 event bridge is already attached")
+    if (typeof subscribe !== "function") throw new TypeError("OpenCode 2 event bridge requires an event subscribe function")
+
+    attaching = true
     try {
-      if (cleanup)
-        await cleanup();
-    } finally {
-      sessionDirectories.clear();
-      disposeManager(reason);
-    }
-    return true;
+      const callbackMode = subscribe.length > 0
+      const next = await (callbackMode ? subscribe(callback) : subscribe())
+      if (disposed || stopped) {
+        const cleanup = cleanupRegistration(next)
+        if (cleanup) await closeWithin("late subscription", cleanup).catch(report)
+        throw new Error("OpenCode 2 event bridge stopped during subscription")
+      }
+      registration = next
+      const stream = callbackMode ? undefined : eventStream(registration)
+      attached = true
+      if (stream) pump = consume(stream)
+      return registration
+    } finally { attaching = false }
   }
+
+  function dispose(reason = "bridge-disposed") {
+    if (disposal) return disposal
+    disposed = true
+    stopped = true
+    disposal = Promise.resolve().then(async () => {
+      const failures = []
+      const cleanup = cleanupRegistration(registration)
+      registration = undefined
+      try {
+        // Unsubscribe first: some iterators cannot return until their source
+        // is closed. Both waits are bounded for a non-cooperative host.
+        const closed = await Promise.allSettled([
+          cleanup ? closeWithin("event subscription", cleanup) : Promise.resolve(),
+          closeIterator(),
+        ])
+        for (const item of closed) if (item.status === "rejected") failures.push(item.reason)
+        try { await closeWithin("event pump", () => Promise.allSettled([pump, queue]), 35000) }
+        catch (error) { failures.push(error) }
+      } finally {
+        sessionDirectories.clear()
+        seenEventIDs.clear()
+        disposeManager(reason)
+      }
+      if (failures.length) throw new AggregateError(failures, "Loop event bridge cleanup incomplete")
+      return true
+    })
+    return disposal
+  }
+
   return Object.freeze({
     attach,
     dispatch,
     dispose,
     runtimeManager,
     isAttached: () => attached,
-    isDisposed: () => disposed
-  });
+    isDisposed: () => disposed,
+  })
 }
 
 // src/source/opencode2/status-rpc.js
@@ -4323,6 +4360,7 @@ var OpenCodeLoopNativePlugin = Object.freeze({
     });
     const bridge = createOpenCode2EventBridge({ directory, allowInboxCommands: false, onStreamLost: () => {
       runtime.suspendEventStream();
+      lifecycleAbort.abort();
       void appendLoopLog(directory, "v2-native-event-stream-lost", { message: "New Loop work blocked until plugin reload; unresolved admissions retained." }).catch(() => {});
     }, onEvent: async (event) => {
       if (event.sessionID && !(event.kind === "session" && event.action === "deleted") && !await ownsSession(event.sessionID))
@@ -4343,14 +4381,10 @@ var OpenCodeLoopNativePlugin = Object.freeze({
           errors.push(error);
         });
         lifecycleAbort.abort();
-        for (const action of [() => runtime.dispose(), () => shellHost.dispose()]) {
-          try {
-            await action();
-          } catch (error) {
-            errors.push(error);
-          }
-        }
-        await stopped;
+        // Stop native scheduling and terminate owned shell children together.
+        // Waiting on the runtime first can strand a shell-dependent task.
+        const shutdown = await Promise.allSettled([runtime.dispose(), shellHost.dispose(), stopped]);
+        for (const item of shutdown) if (item.status === "rejected") errors.push(item.reason);
         for (const registration of [...registrations].reverse()) {
           try {
             await cleanup(registration);

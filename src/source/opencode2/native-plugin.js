@@ -95,6 +95,7 @@ export const OpenCodeLoopNativePlugin = Object.freeze({
     })
     const bridge = createOpenCode2EventBridge({ directory, allowInboxCommands: false, onStreamLost: () => {
       runtime.suspendEventStream();
+      lifecycleAbort.abort();
       void appendLoopLog(directory, "v2-native-event-stream-lost", { message: "New Loop work blocked until plugin reload; unresolved admissions retained." }).catch(() => {});
     }, onEvent: async (event) => {
       if (event.sessionID && !(event.kind === "session" && event.action === "deleted") && !await ownsSession(event.sessionID)) return
@@ -111,10 +112,10 @@ export const OpenCodeLoopNativePlugin = Object.freeze({
         // cannot wake an async generator blocked on a public server stream.
         const stopped = bridge.dispose("native-plugin-disposed").catch((error) => { errors.push(error) })
         lifecycleAbort.abort()
-        for (const action of [() => runtime.dispose(), () => shellHost.dispose()]) {
-          try { await action() } catch (error) { errors.push(error) }
-        }
-        await stopped
+        // Stop native scheduling and terminate owned shell children together.
+        // Waiting on the runtime first can strand a shell-dependent task.
+        const shutdown = await Promise.allSettled([runtime.dispose(), shellHost.dispose(), stopped]);
+        for (const item of shutdown) if (item.status === "rejected") errors.push(item.reason);
         for (const registration of [...registrations].reverse()) {
           try { await cleanup(registration) } catch (error) { errors.push(error) }
         }

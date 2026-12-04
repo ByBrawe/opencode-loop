@@ -14,6 +14,18 @@ const result = (detail = {}) => ({ handled: true, dispatched: false, ...detail }
 const id = () => `msg_loop_${randomUUID().replaceAll("-", "")}`
 
 // This runtime uses native durable inbox admission. It never calls session.abort.
+// Admission timeout only bounds the caller's wait. A late host response
+// is never evidence that the durable reservation may be reused.
+async function awaitNativeLoopAdmission(request, timeoutMs = 30000) {
+  let timer;
+  try {
+    const deadline = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error("Native admission response timed out; inspect the retained reservation")), timeoutMs);
+    });
+    return await Promise.race([Promise.resolve().then(request), deadline]);
+  } finally { clearTimeout(timer); }
+}
+
 export function createNativeLoopRuntime(options = {}) {
   if (typeof options.prompt !== "function") throw new TypeError("Native Loop requires prompt()")
   const now = options.now || Date.now
@@ -363,17 +375,29 @@ export function createNativeLoopRuntime(options = {}) {
     }
     state = latest;
     job = liveJob;
-    scope.active = run
-    clear(scope, "timer")
+    scope.active = run;
+    // Exact requested IDs also let a later terminal event identify an
+    // operation whose response was lost. Commands have no such guarantee.
+    run.inboxID = request.id;
+    if (kind === "shell") run.shellID = request.id;
+    clear(scope, "timer");
     try {
-      let response
-      if (kind === "prompt") response = await options.prompt(request)
-      else if (kind === "compact" || kind === "cadence") response = await options.compact(request)
-      else if (kind === "shell") response = await options.shell(request)
-      else response = await options.command(request)
-      if (response?.error || response?.accepted === false) throw new Error(String(response.error?.message || response.error || "Native admission rejected"))
-      run.inboxID = response?.id || response?.data?.id || request.id
-      run.shellID = kind === "shell" ? (response?.id || response?.shell?.id || request.id) : undefined
+      const invoke = () => {
+        if (!isCurrent() || scope.active !== run) throw new Error("Native admission boundary changed before invocation");
+        if (kind === "prompt") return options.prompt(request);
+        if (kind === "compact" || kind === "cadence") return options.compact(request);
+        if (kind === "shell") return options.shell(request);
+        return options.command(request);
+      };
+      const raw = await awaitNativeLoopAdmission(invoke);
+      const response = raw?.data ?? raw;
+      if (raw === false || raw?.accepted === false || raw?.error ||
+          response === false || response?.accepted === false || response?.error) {
+        const failure = raw?.error ?? response?.error;
+        throw new Error(String(failure?.message || failure || "Native admission rejected"));
+      }
+      run.inboxID = response?.id || raw?.id || request.id;
+      run.shellID = kind === "shell" ? (response?.id || response?.shell?.id || request.id) : undefined;
       if (kind !== "cadence") {
         job.runCount = (job.runCount || 0) + 1
         job.lastRunAt = now()
@@ -390,7 +414,7 @@ export function createNativeLoopRuntime(options = {}) {
       }
       if (kind === "command" && !eventStreamLost && current(scope)) {
         Promise.resolve().then(() => options.wait({ sessionID: scope.sessionID })).then(
-          () => enqueue(scope, async () => { if (scope.active !== run) return result(); run.commandFinished = true; return finish(scope) }),
+          () => enqueue(scope, async () => { if (eventStreamLost || scope.active !== run) return result(); run.commandFinished = true; return finish(scope) }),
           () => enqueue(scope, () => scope.active === run ? pauseActive(scope, "command-failed") : result({ reason: "stale-command-failure" })),
         ).catch(report)
       }
