@@ -476,3 +476,5 @@ See [docs/SCHEDULING.md](./docs/SCHEDULING.md) for the scheduling contract and [
 ## License
 
 MIT
+
+Native verification hardening (unreleased): Loop checks the checklist digest both before and after its verification command. Changed/unavailable checklists cannot inherit a passing result; an interrupted terminal boundary cannot finalize the run. Goal reservations are rechecked after persisting an admission marker, before calling the host. This is a conservative recheck, not an atomic cross-plugin lease. Real-host validation remains pending.

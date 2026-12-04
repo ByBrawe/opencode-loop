@@ -81,7 +81,18 @@ export function createNativeJobPolicy(options = {}) {
   async function finish(scope, job, isCurrent = () => true) {
     if (!isCurrent() || job.dryRun) return
     if (job.verifyCommand) {
+      // A passing command may only attest to the checklist it started with.
+      // Invalidate older proof before entering an asynchronous verification.
+      delete job.lastVerifyChecklistDigest
+      const before = job.untilChecklistComplete ? await inspectTaskChecklist(scope.directory, job.progressFile) : undefined
+      if (!isCurrent()) return
+      if (before?.status === "unavailable") {
+        job.lastChecklistError = before.reason
+        pause(job, "checklist-unavailable")
+        return
+      }
       const result = await shell(scope, job, job.verifyCommand, "verify")
+      if (!isCurrent()) return
       job.lastVerifyCode = result.code
       job.lastVerifyAt = now()
       job.lastVerifyOutput = `${result.stdout || ""}\n${result.stderr || ""}`.trim().slice(-8000)
@@ -94,13 +105,19 @@ export function createNativeJobPolicy(options = {}) {
       job.failureCount = 0
       if (job.untilChecklistComplete) {
         const verified = await inspectTaskChecklist(scope.directory, job.progressFile)
-        if (verified.status !== "unavailable") job.lastVerifyChecklistDigest = verified.digest
-        else delete job.lastVerifyChecklistDigest
+        if (!isCurrent()) return
+        if (!before || verified.status === "unavailable" || before.digest !== verified.digest) {
+          delete job.lastVerifyChecklistDigest
+          pause(job, "checklist-changed-during-verification")
+          return
+        }
+        job.lastVerifyChecklistDigest = verified.digest
       }
     }
     if (!isCurrent()) return
     if (job.postrunCommand) {
       const result = await shell(scope, job, job.postrunCommand, "postrun")
+      if (!isCurrent()) return
       job.lastPostrunCode = result.code
       if (result.code !== 0) {
         pause(job, "postrun-failed", true)

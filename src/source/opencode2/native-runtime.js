@@ -162,21 +162,25 @@ export function createNativeLoopRuntime(options = {}) {
     if ((run.kind === "prompt" && !run.delivered) || (run.kind === "command" && !run.commandFinished) || (run.kind === "shell" && !run.shellFinished) || (["compact", "cadence"].includes(run.kind) && (!run.compactionStarted || !run.compactFinished))) {
       return result({ reason: "awaiting-owned-completion" })
     }
-    clear(scope, "deadline")
+    const epoch = scope.epoch
+    const settled = () => current(scope) && scope.active === run && scope.epoch === epoch && !scope.busy && !scope.compaction && !scope.backgroundPending
     const state = await read(scope)
+    if (!settled()) return result({ reason: "terminal-boundary-changed" })
     const job = (state.jobs || []).find((entry) => entry.id === run.jobID)
     if (job?.v2Run?.id === run.id) {
       if (["compact", "cadence"].includes(run.kind)) {
         job.lastCompactAt = now()
         job.lastCompactRunCount = job.runCount || 0
       } else if (!job.paused && !run.foreground) {
-        await policy.finish(scope, job, () => current(scope) && scope.active === run && !run.foreground && !scope.backgroundPending)
+        await policy.finish(scope, job, () => settled() && !run.foreground)
       }
+      if (!settled()) return result({ reason: "terminal-boundary-changed" })
       delete job.v2Run
       job.lastCompletedAt = now()
       await save(scope, state)
       if (job.paused || job.enabled === false) await policy.notify(scope, job, job.pauseReason || "completed")
     }
+    clear(scope, "deadline")
     if (scope.active === run) delete scope.active
     await note(scope, "completed", { jobID: run.jobID, kind: run.kind, foreground: Boolean(run.foreground) })
     return advance(scope)
@@ -223,6 +227,15 @@ export function createNativeLoopRuntime(options = {}) {
     if (!isCurrent() || !job || !eligible(job)) {
       if (job?.v2Run?.id === run.id) { delete job.v2Run; await save(scope, state) }
       return result({ reason: "admission-withdrawn" })
+    }
+    const reserved = await goalReserves(scope)
+    if (reserved || !isCurrent()) {
+      if (job?.v2Run?.id === run.id) {
+        delete job.v2Run
+        await save(scope, state)
+      }
+      if (reserved) deferForGoal(scope)
+      return result({ reason: reserved ? "goal-owns-session" : "admission-withdrawn" })
     }
     scope.active = run
     clear(scope, "timer")

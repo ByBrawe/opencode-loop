@@ -2108,7 +2108,18 @@ function createNativeJobPolicy(options = {}) {
     if (!isCurrent() || job.dryRun)
       return;
     if (job.verifyCommand) {
+      // A passing command may only attest to the checklist it started with.
+      // Invalidate older proof before entering an asynchronous verification.
+      delete job.lastVerifyChecklistDigest;
+      const before = job.untilChecklistComplete ? await inspectTaskChecklist(scope.directory, job.progressFile) : undefined;
+      if (!isCurrent()) return;
+      if (before?.status === "unavailable") {
+        job.lastChecklistError = before.reason;
+        pause(job, "checklist-unavailable");
+        return;
+      }
       const result = await shell(scope, job, job.verifyCommand, "verify");
+      if (!isCurrent()) return;
       job.lastVerifyCode = result.code;
       job.lastVerifyAt = now();
       job.lastVerifyOutput = `${result.stdout || ""}
@@ -2123,16 +2134,20 @@ ${result.stderr || ""}`.trim().slice(-8000);
       job.failureCount = 0;
       if (job.untilChecklistComplete) {
         const verified = await inspectTaskChecklist(scope.directory, job.progressFile);
-        if (verified.status !== "unavailable")
-          job.lastVerifyChecklistDigest = verified.digest;
-        else
+        if (!isCurrent()) return;
+        if (!before || verified.status === "unavailable" || before.digest !== verified.digest) {
           delete job.lastVerifyChecklistDigest;
+          pause(job, "checklist-changed-during-verification");
+          return;
+        }
+        job.lastVerifyChecklistDigest = verified.digest;
       }
     }
     if (!isCurrent())
       return;
     if (job.postrunCommand) {
       const result = await shell(scope, job, job.postrunCommand, "postrun");
+      if (!isCurrent()) return;
       job.lastPostrunCode = result.code;
       if (result.code !== 0) {
         pause(job, "postrun-failed", true);
@@ -2339,24 +2354,27 @@ function createNativeLoopRuntime(options = {}) {
     if (run.kind === "prompt" && !run.delivered || run.kind === "command" && !run.commandFinished || run.kind === "shell" && !run.shellFinished || ["compact", "cadence"].includes(run.kind) && (!run.compactionStarted || !run.compactFinished)) {
       return result({ reason: "awaiting-owned-completion" });
     }
-    clear(scope, "deadline");
+    const epoch = scope.epoch;
+    const settled = () => current(scope) && scope.active === run && scope.epoch === epoch && !scope.busy && !scope.compaction && !scope.backgroundPending;
     const state = await read(scope);
+    if (!settled()) return result({ reason: "terminal-boundary-changed" });
     const job = (state.jobs || []).find((entry) => entry.id === run.jobID);
     if (job?.v2Run?.id === run.id) {
       if (["compact", "cadence"].includes(run.kind)) {
         job.lastCompactAt = now();
         job.lastCompactRunCount = job.runCount || 0;
       } else if (!job.paused && !run.foreground) {
-        await policy.finish(scope, job, () => current(scope) && scope.active === run && !run.foreground && !scope.backgroundPending);
+        await policy.finish(scope, job, () => settled() && !run.foreground);
       }
+      if (!settled()) return result({ reason: "terminal-boundary-changed" });
       delete job.v2Run;
       job.lastCompletedAt = now();
       await save(scope, state);
       if (job.paused || job.enabled === false)
         await policy.notify(scope, job, job.pauseReason || "completed");
     }
-    if (scope.active === run)
-      delete scope.active;
+    clear(scope, "deadline");
+    if (scope.active === run) delete scope.active;
     await note(scope, "completed", { jobID: run.jobID, kind: run.kind, foreground: Boolean(run.foreground) });
     return advance(scope);
   }
@@ -2412,6 +2430,15 @@ ${await policy.buildPrompt(scope.directory, job)}`, delivery: "queue", metadata:
         await save(scope, state);
       }
       return result({ reason: "admission-withdrawn" });
+    }
+    const reserved = await goalReserves(scope);
+    if (reserved || !isCurrent()) {
+      if (job?.v2Run?.id === run.id) {
+        delete job.v2Run;
+        await save(scope, state);
+      }
+      if (reserved) deferForGoal(scope);
+      return result({ reason: reserved ? "goal-owns-session" : "admission-withdrawn" });
     }
     scope.active = run;
     clear(scope, "timer");
