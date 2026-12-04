@@ -102,10 +102,12 @@ export function createNativeLoopRuntime(options = {}) {
     if (!current(scope) || scope.busy || scope.active || scope.compaction || scope.backgroundPending) return
     const state = await read(scope)
     if (!current(scope) || scope.busy || scope.active || scope.compaction || scope.backgroundPending) return
-    // An unresolved admission reserves the entire session, even if its job is paused.
-    if ((state.jobs || []).some(job => job.v2Run)) return
-    let delay = Infinity
-    for (const job of state.jobs || []) {
+    // Do not interpret a persisted reservation as proof of a crashed owner.
+    // Another Loop process may still be admitting or executing it.
+    const jobs = state.jobs || []
+    const reserved = jobs.some(job => job.v2Run)
+    let delay = reserved && jobs.some(job => !job.v2Run && eligible(job) && !blocked(job).length) ? 30_000 : Infinity
+    for (const job of reserved ? [] : jobs) {
       if (!eligible(job) || job.v2Run || blocked(job).length) continue
       if (job.watchPaths?.length || job.stopFile || job.until) delay = Math.min(delay, 1000)
       if (job.untilChecklistComplete) delay = Math.min(delay, 5000)
@@ -339,11 +341,10 @@ export function createNativeLoopRuntime(options = {}) {
     if (!current(scope) || scope.epoch !== epoch || scope.busy || scope.compaction || scope.active || scope.backgroundPending) return result({ reason: "host-not-idle" })
     const unresolved = (state.jobs || []).filter(job => job.v2Run)
     if (unresolved.length) {
-      const needingReview = unresolved.filter(job => !job.paused)
-      for (const job of needingReview) policy.pause(job, "restart-requires-review")
-      if (needingReview.length) await save(scope, state)
-      clear(scope, "timer")
-      return result({ reason: "restart-requires-review", unresolved: unresolved.length })
+      // A competing live writer and an orphaned restart look identical here.
+      // Leave its state untouched; only explicit review may remove a receipt.
+      await schedule(scope)
+      return result({ reason: "persisted-admission-reserved", unresolved: unresolved.length })
     }
     if (!(state.jobs || []).some(eligible)) return result()
     if (await goalReserves(scope)) {
@@ -503,26 +504,29 @@ export function createNativeLoopRuntime(options = {}) {
     return enqueue(scope, async () => {
       if (event.kind === "command" && event.action === "executed") return command(scope, event)
       if (event.kind === "inbox") {
-        if (scope.active?.inboxID === event.inboxID || scope.active?.id === event.inboxID) {
+        if (scope.active && event.inboxID && (scope.active.inboxID === event.inboxID || scope.active.id === event.inboxID)) {
           if (event.action === "delivered") scope.active.delivered = true
           if (event.action === "cancelled") {
             const run = scope.active
+            if (run.delivered) return result({ reason: "stale-inbox-cancellation" })
             const state = await read(scope)
             const job = (state.jobs || []).find((entry) => entry.id === run.jobID)
             if (job?.v2Run?.id === run.id && !run.delivered) {
               Object.assign(job, run.previous)
               policy.pause(job, "inbox-cancelled")
               delete job.v2Run
+              if (job.stopRequested) state.jobs = state.jobs.filter(entry => entry.id !== job.id)
               await save(scope, state)
             }
             if (scope.active === run) delete scope.active
             clear(scope, "deadline")
+            await advance(scope)
             return result({ reason: "inbox-cancelled" })
           }
         }
         return result()
       }
-      if (event.kind === "shell" && event.action === "ended" && scope.active?.shellID === event.shellID) {
+      if (event.kind === "shell" && event.action === "ended" && scope.active && event.shellID && scope.active.shellID === event.shellID) {
         scope.active.shellFinished = true
         // A local shell terminal is not the terminal of a foreground model turn.
         if (event.status !== "exited" || event.code !== 0) {

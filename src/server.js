@@ -1902,7 +1902,7 @@ function formatOpenCode2LoopStatus(state, current = Date.now()) {
     const dueIn = Math.max(0, dueAt(job, current) - current);
     const flags = [
       isGoalJob(job) ? `goal:${goalStatusText(job)}` : undefined,
-      job.paused ? "paused" : "active",
+      job.v2Run ? "admission-reserved" : job.paused ? "paused" : job.enabled === false ? "stopped" : "active",
       Number(job.runNowRequestedAt || 0) > 0 ? "run-now" : undefined,
       job.safe ? "safe" : undefined,
       job.askNever ? "ask-never" : undefined,
@@ -2313,10 +2313,10 @@ function createNativeLoopRuntime(options = {}) {
     const state = await read(scope);
     if (!current(scope) || scope.busy || scope.active || scope.compaction || scope.backgroundPending)
       return;
-    if ((state.jobs || []).some((job) => job.v2Run))
-      return;
-    let delay = Infinity;
-    for (const job of state.jobs || []) {
+    const jobs = state.jobs || [];
+    const reserved = jobs.some((job) => job.v2Run);
+    let delay = reserved && jobs.some((job) => !job.v2Run && eligible(job) && !blocked(job).length) ? 30000 : Infinity;
+    for (const job of reserved ? [] : jobs) {
       if (!eligible(job) || job.v2Run || blocked(job).length)
         continue;
       if (job.watchPaths?.length || job.stopFile || job.until)
@@ -2578,13 +2578,8 @@ ${await policy.buildPrompt(scope.directory, job)}`, delivery: "queue", metadata:
       return result({ reason: "host-not-idle" });
     const unresolved = (state.jobs || []).filter((job) => job.v2Run);
     if (unresolved.length) {
-      const needingReview = unresolved.filter((job) => !job.paused);
-      for (const job of needingReview)
-        policy.pause(job, "restart-requires-review");
-      if (needingReview.length)
-        await save(scope, state);
-      clear(scope, "timer");
-      return result({ reason: "restart-requires-review", unresolved: unresolved.length });
+      await schedule(scope);
+      return result({ reason: "persisted-admission-reserved", unresolved: unresolved.length });
     }
     if (!(state.jobs || []).some(eligible))
       return result();
@@ -2759,28 +2754,33 @@ ${await policy.buildPrompt(scope.directory, job)}`, delivery: "queue", metadata:
       if (event.kind === "command" && event.action === "executed")
         return command(scope, event);
       if (event.kind === "inbox") {
-        if (scope.active?.inboxID === event.inboxID || scope.active?.id === event.inboxID) {
+        if (scope.active && event.inboxID && (scope.active.inboxID === event.inboxID || scope.active.id === event.inboxID)) {
           if (event.action === "delivered")
             scope.active.delivered = true;
           if (event.action === "cancelled") {
             const run = scope.active;
+            if (run.delivered)
+              return result({ reason: "stale-inbox-cancellation" });
             const state = await read(scope);
             const job = (state.jobs || []).find((entry) => entry.id === run.jobID);
             if (job?.v2Run?.id === run.id && !run.delivered) {
               Object.assign(job, run.previous);
               policy.pause(job, "inbox-cancelled");
               delete job.v2Run;
+              if (job.stopRequested)
+                state.jobs = state.jobs.filter((entry) => entry.id !== job.id);
               await save(scope, state);
             }
             if (scope.active === run)
               delete scope.active;
             clear(scope, "deadline");
+            await advance(scope);
             return result({ reason: "inbox-cancelled" });
           }
         }
         return result();
       }
-      if (event.kind === "shell" && event.action === "ended" && scope.active?.shellID === event.shellID) {
+      if (event.kind === "shell" && event.action === "ended" && scope.active && event.shellID && scope.active.shellID === event.shellID) {
         scope.active.shellFinished = true;
         if (event.status !== "exited" || event.code !== 0) {
           return settleFailedShell(scope, scope.active);
@@ -3950,17 +3950,18 @@ function loopSnapshot(state,now) {
   const jobs=state.jobs.filter(j=>j&&typeof j==="object");
   const counts=new Map();
   for(const j of jobs)counts.set(j.id,(counts.get(j.id)||0)+1);
-  const metrics=[{label:"Jobs",value:String(jobs.length)},{label:"Runnable",value:String(jobs.filter(jobRunnable).length)},{label:"Paused",value:String(jobs.filter(j=>j.paused).length)},{label:"In flight",value:String(jobs.filter(j=>j.v2Run).length)},{label:"Runs",value:String(jobs.reduce((a,j)=>a+n(j.runCount),0))},{label:"Failures",value:String(jobs.reduce((a,j)=>a+n(j.failureCount),0))}];
+  const reserved=jobs.some(j=>j.v2Run);
+  const metrics=[{label:"Jobs",value:String(jobs.length)},{label:"Runnable",value:String(reserved?0:jobs.filter(jobRunnable).length)},{label:"Paused",value:String(jobs.filter(j=>j.paused).length)},{label:"Reservations",value:String(jobs.filter(j=>j.v2Run).length)},{label:"Runs",value:String(jobs.reduce((a,j)=>a+n(j.runCount),0))},{label:"Failures",value:String(jobs.reduce((a,j)=>a+n(j.failureCount),0))}];
   if(jobs.length>80)metrics.push({label:"More jobs",value:String(jobs.length-80)});
   const items=jobs.slice(0,80).map(j=>{
     const id=clean(j.id,256), valid=/^[A-Za-z0-9_.-]{1,80}$/.test(id)&&id===j.id&&counts.get(j.id)===1;
-    const status=j.stopRequested&&j.v2Run?"stopping":j.paused?"paused":j.v2Run?"in-flight":jobRunnable(j)?"runnable":"stopped";
+    const status=j.stopRequested&&j.v2Run?"stopping":j.v2Run?"in-flight":j.paused?"paused":jobRunnable(j)?(reserved?"waiting-reservation":"runnable"):"stopped";
     const actions=valid?(j.stopRequested&&j.v2Run?["remove"]:["stop"]):[];
     if(valid&&!j.v2Run&&j.enabled!==false){
-      if(j.paused)actions.unshift("resume");else if(jobRunnable(j))actions.unshift("pause","now");
+      if(j.paused)actions.unshift("resume");else if(jobRunnable(j)){actions.unshift("pause");if(!reserved)actions.unshift("now");}
     }else if(valid&&j.v2Run&&!j.paused&&!j.stopRequested)actions.unshift("pause");
     const kind=clean(j.kind||"prompt",20);
-    return {id,kind:"job",title:clean(j.name||id),status,detail:clean(j.pauseReason||j.lastFailureReason||(kind==="prompt"?j.action:"")||""),meta:clean(kind+" · "+scheduleDescription(j)+" · "+scheduleState(j,now)+" · runs "+n(j.runCount)+" · failures "+n(j.failureCount)+(j.v2Run?" · "+j.v2Run.status:"")),current:n(j.runCount),total:n(j.maxRuns),actions};
+    return {id,kind:"job",title:clean(j.name||id),status,detail:clean(j.pauseReason||j.lastFailureReason||(kind==="prompt"?j.action:"")||""),meta:clean(kind+" · "+scheduleDescription(j)+" · "+scheduleState(j,now)+" · runs "+n(j.runCount)+" · failures "+n(j.failureCount)+(j.v2Run?" · persisted reservation: "+j.v2Run.status:reserved?" · session reserved":"")),current:n(j.runCount),total:n(j.maxRuns),actions};
   });
   // Token only represents the state relevant to selection/commands, not the ticking due countdown.
   const token=createHashForDashboard(JSON.stringify(jobs.map(j=>[j.id,j.name,j.enabled,j.paused,j.runCount,j.v2Run?.id,j.v2Run?.status,j.stopRequested,j.maxRuns,j.lastRunAt,j.action,j.kind,j.intervalMs])));

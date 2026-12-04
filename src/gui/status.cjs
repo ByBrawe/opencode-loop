@@ -202,7 +202,7 @@ function StatusView(ctx,props) {
   const filters=el("div","actions");filters.hidden=true;
   const search=el("input");search.type="search";search.placeholder=t("Search jobs…","İş ara…");search.setAttribute("aria-label",search.placeholder);search.style.flex="1 1 140px";search.style.minWidth="0";
   const stateFilter=el("select");stateFilter.setAttribute("aria-label",t("Job status","İş durumu"));
-  const states={"":t("All statuses","Tüm durumlar"),runnable:t("Runnable","Çalışabilir"),paused:t("Paused","Duraklatıldı"),"in-flight":t("In flight","Çalışıyor"),stopping:t("Stopping","Durduruluyor"),stopped:t("Stopped","Durduruldu")};
+  const states={"":t("All statuses","Tüm durumlar"),runnable:t("Runnable","Çalışabilir"),paused:t("Paused","Duraklatıldı"),"in-flight":t("Reserved admission","Kayıtlı iş kabulü"),"waiting-reservation":t("Waiting for reservation","Sahiplik bekliyor"),stopping:t("Stopping","Durduruluyor"),stopped:t("Stopped","Durduruldu")};
   for(const [value,label] of Object.entries(states)){const option=el("option","",label);option.value=value;stateFilter.append(option);}
   const resultCount=el("span","sub");resultCount.setAttribute("role","status");
   filters.append(search,stateFilter,resultCount);
@@ -401,7 +401,7 @@ function StatusView(ctx,props) {
     refresh.disabled=disposed||!selected||actionBusy;
     root.querySelectorAll("[data-control]").forEach(n=>{n.disabled=actionBusy||!snapshot?.ready;});
   }
-  const translations={State:"Durum",Requirements:"Gereksinimler",Turns:"Tur",Tokens:"Token",Cost:"Maliyet",Runtime:"Süre",Queued:"Kuyruk",Jobs:"İşler",Runnable:"Çalışabilir",Paused:"Duraklatıldı",Runs:"Çalışma",Failures:"Hata","In flight":"Çalışıyor","More requirements":"Diğer gereksinimler","More jobs":"Diğer işler"};
+  const translations={State:"Durum",Requirements:"Gereksinimler",Turns:"Tur",Tokens:"Token",Cost:"Maliyet",Runtime:"Süre",Queued:"Kuyruk",Jobs:"İşler",Runnable:"Çalışabilir",Paused:"Duraklatıldı",Runs:"Çalışma",Failures:"Hata","In flight":"Kayıtlı iş kabulü","Reservations":"Sahiplik kayıtları","More requirements":"Diğer gereksinimler","More jobs":"Diğer işler"};
   const actionLabels={pause:["Pause","Duraklat"],resume:["Resume","Devam et"],clear:["Clear goal","Hedefi sil"],next:["Next goal","Sıradaki hedef"],now:["Run now","Şimdi çalıştır"],stop:["Stop","Durdur"],remove:["Remove reviewed record","İncelenen kaydı kaldır"]};
   function control(label,name,args,danger,expected){
     const owner=selected;

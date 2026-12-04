@@ -21,7 +21,7 @@ export function formatOpenCode2LoopStatus(state, current = Date.now()) {
         const dueIn = Math.max(0, dueAt(job, current) - current)
         const flags = [
           isGoalJob(job) ? `goal:${goalStatusText(job)}` : undefined,
-          job.paused ? "paused" : "active",
+          job.v2Run ? "admission-reserved" : job.paused ? "paused" : job.enabled === false ? "stopped" : "active",
           Number(job.runNowRequestedAt || 0) > 0 ? "run-now" : undefined,
           job.safe ? "safe" : undefined,
           job.askNever ? "ask-never" : undefined,
