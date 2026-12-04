@@ -198,13 +198,22 @@ function StatusView(ctx,props) {
   const header=el("header");const refresh=button(t("Refresh","Yenile"),()=>readStatus());
   header.append(el("h2","",TITLE),refresh);
   const connection=el("p","sub"), metrics=el("div","metrics"), cards=el("div"), formHost=el("div");
+  connection.setAttribute("role","status");
+  const filters=el("div","actions");filters.hidden=true;
+  const search=el("input");search.type="search";search.placeholder=t("Search jobs…","İş ara…");search.setAttribute("aria-label",search.placeholder);search.style.flex="1 1 140px";search.style.minWidth="0";
+  const stateFilter=el("select");stateFilter.setAttribute("aria-label",t("Job status","İş durumu"));
+  const states={"":t("All statuses","Tüm durumlar"),runnable:t("Runnable","Çalışabilir"),paused:t("Paused","Duraklatıldı"),"in-flight":t("In flight","Çalışıyor"),stopping:t("Stopping","Durduruluyor"),stopped:t("Stopped","Durduruldu")};
+  for(const [value,label] of Object.entries(states)){const option=el("option","",label);option.value=value;stateFilter.append(option);}
+  const resultCount=el("span","sub");resultCount.setAttribute("role","status");
+  filters.append(search,stateFilter,resultCount);
+  search.addEventListener("input",()=>renderJobs());stateFilter.addEventListener("change",()=>renderJobs());
   const raw=el("details");raw.append(el("summary","",t("Raw server status","Ham sunucu durumu")));const output=el("pre");raw.append(output);
   const notice=el("p","sub");notice.setAttribute("role","status");
   const footer=el("small","sub",t("Status reads use no model. Confirmed native commands can start work.","Durum sorguları model kullanmaz. Onaylanan native komutlar çalışma başlatabilir."));
   const auto=el("input");auto.type="checkbox";auto.checked=true;
   const autoLabel=el("label","sub");autoLabel.append(auto,document.createTextNode(t(" Auto refresh"," Otomatik yenile")));
-  root.append(header,autoLabel,connection,metrics,cards,formHost,raw,notice,footer);
-  let disposed=false,pending,timer,selected,snapshot,actionBusy=false,actionController;
+  root.append(header,autoLabel,connection,metrics,filters,cards,formHost,raw,notice,footer);
+  let disposed=false,initialized=false,pending,timer,selected,snapshot,actionBusy=false,actionController;
   function scope(){
     const session=props.session, location=session?.location, server=session?.server;
     if(!session?.id||session.pending||!session.key||!location?.directory||!server?.connected)return undefined;
@@ -230,7 +239,7 @@ function StatusView(ctx,props) {
     const b=button(label,()=>execute(label,name,args,danger,expected),danger?"danger":"");b.dataset.control="1";return b;
   }
   function cardFor(item,data){
-    const card=el("article","item"),pill=el("span","pill",item.status);pill.dataset.state=item.status;
+    const card=el("article","item"),pill=el("span","pill",states[item.status]??item.status);pill.dataset.state=item.status;
     card.append(pill,el("strong","",item.title));
     if(item.meta)card.append(el("p","sub",item.meta));if(item.detail)card.append(el("p","",item.detail));
     if(item.total>0){const bar=el("progress");bar.max=item.total;bar.value=Math.min(item.total,item.current);bar.setAttribute("aria-label",t("Recorded progress","Kayıtlı ilerleme"));card.append(bar,el("p","sub",item.current+" / "+item.total));}
@@ -245,27 +254,26 @@ function StatusView(ctx,props) {
     }
     if(actions.childNodes.length)card.append(actions);return card;
   }
+  function renderJobs(){
+    cards.replaceChildren();
+    if(!snapshot?.ready)return;
+    const jobs=snapshot.items.filter(i=>i.kind==="job");
+    const query=search.value.trim().toLocaleLowerCase();
+    const visible=jobs.filter(item=>(!stateFilter.value||item.status===stateFilter.value)&&(!query||[item.title,item.id,item.detail,item.meta].some(value=>String(value??"").toLocaleLowerCase().includes(query))));
+    const total=Number(snapshot.metrics.find(m=>m.label==="Jobs")?.value);
+    resultCount.textContent=visible.length+" / "+jobs.length+(Number.isSafeInteger(total)&&total>jobs.length?" ("+t("total","toplam")+" "+total+")":"");
+    for(const item of visible)cards.append(cardFor(item,snapshot));
+    if(!visible.length)cards.append(el("p","sub",jobs.length?t("No matching jobs.","Eşleşen iş yok."):t("No Loop jobs.","Loop işi yok.")));
+    lock();
+  }
   function render(data){
-    const requirementsOpen=cards.querySelector("details")?.open ?? false;
-    snapshot=data;metrics.replaceChildren();cards.replaceChildren();output.textContent=data?.text??"";
+    snapshot=data;metrics.replaceChildren();cards.replaceChildren();filters.hidden=!data?.ready;output.textContent=data?.text??"";
     if(!data?.ready){connection.textContent=t("Detailed status unavailable; controls disabled.","Ayrıntılı durum alınamadı; kontroller kapalı.");lock();return;}
     connection.textContent=t("Connected · ","Bağlı · ")+new Date().toLocaleTimeString();
     for(const metric of data.metrics.slice(0,10)){
       const box=el("div","metric");box.append(el("span","sub",tr()?translations[metric.label]??metric.label:metric.label),el("strong","",metric.value));metrics.append(box);
     }
-    const primary=data.items.filter(i=>i.kind===(KIND==="goal"?"goal":"job"));
-    for(const item of primary)cards.append(cardFor(item,data));
-    if(!primary.length)cards.append(el("p","sub",t(KIND==="goal"?"No live Goal.":"No Loop jobs.",KIND==="goal"?"Aktif hedef yok.":"Loop işi yok.")));
-    const requirements=data.items.filter(i=>i.kind==="requirement");
-    if(requirements.length){
-      const section=el("details");section.open=requirementsOpen;section.append(el("summary","",t("Requirements","Gereksinimler")+" ("+requirements.length+")"));
-      for(const item of requirements)section.append(cardFor(item,data));cards.append(section);
-    }
-    const queue=data.items.filter(i=>i.kind==="queue");
-    if(queue.length){
-      cards.append(el("h3","",t("Goal queue","Hedef kuyruğu")));for(const item of queue)cards.append(cardFor(item,data));
-      if(!primary.length||primary[0].status==="completed")cards.append(control(t(...actionLabels.next),"goalx","next",false,data));
-    }
+    renderJobs();
     if(!formHost.firstChild)buildForm();
     lock();
   }
@@ -355,17 +363,23 @@ function StatusView(ctx,props) {
         if(!valid(old,ref)||old.schemaVersion!==1)throw error;
         data={ready:false,text:old.text,metrics:[],items:[],token:""};
       }
-      if(isCurrent()&&!controller.signal.aborted)render(data);
+      if(isCurrent()){
+        if(controller.signal.aborted)throw Error("Status request timed out");
+        render(data);
+      }
     }catch{if(isCurrent()){render(null);connection.textContent=t("Server status unavailable. Check the matching plugin.","Sunucu durumu alınamadı. Eklentiyi kontrol et.");}}
     finally{clearTimeout(timeout);if(pending===controller)pending=undefined;}
   }
   createEffect(()=>{
-    const next=scope();if(same(next,selected))return;
+    const next=scope();if(initialized&&same(next,selected))return;initialized=true;
     stop();selected=next;snapshot=undefined;metrics.replaceChildren();cards.replaceChildren();formHost.replaceChildren();output.textContent="";notice.textContent="";
+    filters.hidden=true;search.value="";stateFilter.value="";resultCount.textContent="";
     refresh.disabled=!next||actionBusy;connection.textContent=next?t("Loading…","Yükleniyor…"):t("Waiting for a connected session…","Bağlı oturum bekleniyor…");
-    if(next){void readStatus();timer=setInterval(()=>{if(auto.checked)void readStatus();},10000);}
+    if(next){void readStatus();timer=setInterval(()=>{if(auto.checked&&!document.hidden)void readStatus();},10000);}
   });
-  onCleanup(()=>{disposed=true;stop();});
+  const onVisibility=()=>{if(!document.hidden&&auto.checked)void readStatus();};
+  document.addEventListener("visibilitychange",onVisibility);
+  onCleanup(()=>{disposed=true;stop();document.removeEventListener("visibilitychange",onVisibility);});
   return root;
 }
 const definition = Plugin.define({ setup(ctx) {
