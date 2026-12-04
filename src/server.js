@@ -3811,6 +3811,16 @@ var record3 = (value) => value !== null && typeof value === "object" && !Array.i
 var CONTROL_CHARS = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g;
 import { createHash as dashboardHash } from "node:crypto";
 function createHashForDashboard(value) { return dashboardHash("sha256").update(value).digest("hex"); }
+function scheduleState(job, current = Date.now()) {
+  if (!job?.enabled) return "stopped"
+  if (job?.paused) return "paused"
+  if (Number(job?.runNowRequestedAt || 0) > 0) return "due now; waiting for idle"
+  const mode = inferredScheduleMode(job)
+  const dueAt = jobDueAt(job, current)
+  if (!Number.isFinite(dueAt)) return mode === "watch" ? "waiting for watched change" : "not scheduled"
+  if (dueAt <= current) return mode === "idle" ? "waiting for idle" : "due; waiting for idle"
+  return `due in ${durationToText(dueAt - current)}`
+}
 function loopSnapshot(state,now) {
   const clean=(v,n=500)=>String(v??"").replace(/[\u0000-\u001f\u007f-\u009f]/g," ").trim().slice(0,n);
   const n=v=>Math.max(0,Math.min(Number.MAX_SAFE_INTEGER,Math.floor(Number(v)||0)));
