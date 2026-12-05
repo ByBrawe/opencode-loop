@@ -204,7 +204,13 @@ export async function checkGoalPulse(project, options = {}) {
           `stale=${formatAge(ageMs)}`,
           `goalUpdated=${iso(goalUpdatedAt)}`,
           sessionUpdatedAt === undefined ? undefined : `sessionUpdated=${iso(sessionUpdatedAt)}`,
-          'action="/goal resume"',
+          // A dedicated Goal shard is not OpenCode's built-in /goal. In V2,
+          // inspect the owning extension before attempting any recovery.
+          options.hostMajor === 1 ? 'action="/goal resume"'
+            : options.hostMajor === 2 ? 'action="/goalx status"'
+            : 'action="inspect dedicated Goal in owning session"',
+          options.hostMajor === 2 ? 'note="GoalX 1.3.50+; verify installed extension and owning session before recovery"'
+            : options.hostMajor !== 1 ? 'note="host unavailable; verify the command namespace before recovery"' : undefined,
         ].filter(Boolean).join(" ")
         alerts.push({
           goalID: id,

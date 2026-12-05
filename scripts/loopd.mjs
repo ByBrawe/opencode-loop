@@ -351,6 +351,7 @@ async function pulseCheck(options = {}) {
       staleAfterMs,
       ...(target ? { target } : {}),
       sessionActivity,
+      hostMajor: host?.major,
     })
 
     for (const alert of result.alerts) console.log(alert.message)

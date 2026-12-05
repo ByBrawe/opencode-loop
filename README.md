@@ -416,7 +416,7 @@ opencode-loopd --project . --session ses_xxx --every 5m --max-runs 20 --timeout 
 
 ### Dedicated Goal pulse-check
 
-Use the daemon as a read-only stall detector for dedicated `/goal` state:
+Use the daemon as a read-only stall detector for dedicated Goal extension state (GoalX on native V2, legacy Goal on V1; not OpenCode's built-in Goal):
 
 ```bash
 # one-shot (good for systemd timers / cron-style runners)
@@ -429,9 +429,9 @@ opencode-loopd pulse-check --project . --stale-after 30m --every 1m
 opencode-loopd pulse-check --project . --goal <goal-or-session-id> --stale-after 30m --every 1m
 ```
 
-The pulse-check reads `.opencode/goals/*.json` and alerts only while the dedicated Goal is `active`. `paused`, `waiting_user`, `blocked`, budget/usage-limited, and completed Goals do not alert. A stall episode is based on durable Goal activity (`updatedAt`, progress/revision changes); OpenCode session `updated` time is included only as corroborating telemetry because it is not reliable enough to be the stall authority on every host version.
+The pulse-check reads `.opencode/goals/*.json` and alerts for an `active` or unverified `unknown` dedicated Goal. `paused`, `waiting_user`, `blocked`, budget/usage-limited, and completed Goals do not alert. A stall episode is based on durable Goal activity (`updatedAt`, progress/revision changes); OpenCode session `updated` time is included only as corroborating telemetry because it is not reliable enough to be the stall authority on every host version.
 
-Episode state is stored separately in `.opencode/opencode-loop/pulse-check.json`. The checker never writes Goal state, never dispatches a prompt, never runs `/goal resume`, and therefore does not participate in the prompt-producing Goal-overlap guard. It emits at most one alert per stall episode and re-arms after observed Goal activity or a status change. The alert explicitly names the human recovery action: run `/goal resume` in the Goal's session.
+Episode state is stored separately in `.opencode/opencode-loop/pulse-check.json`. The checker never writes Goal state, never dispatches a prompt, never runs `/goal resume`, and therefore does not participate in the prompt-producing Goal-overlap guard. It emits at most one alert per stall episode and re-arms after observed Goal activity or a status change. On a detected V2 host the alert recommends inspecting `/goalx status` (GoalX 1.3.50+); verify the installed extension and owning session before recovery. It must not direct you to the built-in `/goal`. The explicit detected V1 path retains its legacy `/goal resume` advisory. If host detection fails, the alert is namespace-neutral. These are human-facing instructions only; pulse-check never invokes any of them.
 
 Windows Task Scheduler:
 
