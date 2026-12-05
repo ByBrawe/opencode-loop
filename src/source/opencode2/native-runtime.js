@@ -6,7 +6,7 @@ import { parseLoopArgs, splitFirst } from "../core/args.js"
 import { actionKind, matchJob, presetDefaults, applyTestfixPreset } from "../core/jobs.js"
 import { normalizeLoopScheduleArgs } from "../core/schedule-syntax.js"
 import { OPENCODE_LOOP_V2_PRESET_NAMES } from "./commands.js"
-import { readState, writeState, removeState, withGoalAdmissionLease } from "../core/state.js"
+import { readState, writeState, peekState, withGoalAdmissionLease } from "../core/state.js"
 import { appendLoopLog } from "../core/process.js"
 import { formatOpenCode2LoopStatus } from "./status.js"
 import { createNativeJobPolicy } from "./native-policy.js"
@@ -787,7 +787,8 @@ export function createNativeLoopRuntime(options = {}) {
     if (eventStreamLost && (event.name === "loop" || OPENCODE_LOOP_V2_PRESET_NAMES.includes(event.name) || ["loop-now", "loop-resume"].includes(event.name))) {
       return result({ accepted: false, error: "Loop event stream unavailable. Reload OpenCode and review unresolved admissions before starting or resuming work." })
     }
-    const state = await read(scope)
+    const readOnly=["loop-status","loop-export"].includes(event.name);
+    const state = readOnly ? await peekState(scope.directory,scope.sessionID) : await read(scope)
     if (eventStreamLost && (event.name === "loop" || OPENCODE_LOOP_V2_PRESET_NAMES.includes(event.name) || ["loop-now", "loop-resume"].includes(event.name))) return result({ accepted: false, error: "Loop event stream unavailable; reload OpenCode." })
     const target = String(event.arguments || "").trim() || "all"
     if (event.name === "loop" || OPENCODE_LOOP_V2_PRESET_NAMES.includes(event.name)) {
@@ -815,7 +816,11 @@ export function createNativeLoopRuntime(options = {}) {
       if (!job.multi && jobs.some((other) => (other.name || "default") === job.name && other.v2Run)) return result({ accepted: false, error: "Pause/stop the existing in-flight job before replacing it." })
       state.jobs = job.multi ? jobs : jobs.filter((other) => (other.name || "default") !== job.name)
       state.jobs.push(job)
-      await save(scope, state)
+      if (eventStreamLost || !current(scope)) return result({accepted:false,error:"Scheduler changed while creating the job."});
+      const replacedIDs=job.multi?[]:jobs.filter(other=>(other.name||"default")===job.name).map(other=>other.id);
+      if (!await writeState(scope.directory,scope.sessionID,state,{expectedJobs:replacedIDs,replaceName:job.multi?undefined:job.name,newJobID:job.id})) {
+        return result({accepted:false,reason:"state-conflict",error:"Loop jobs changed during creation. Reopen status and retry."});
+      }
       await schedule(scope)
       return result({ accepted: true, job })
     }
@@ -833,12 +838,15 @@ export function createNativeLoopRuntime(options = {}) {
     // Freeze the selected identities before awaiting a merged state write.
     const selectedIDs = new Set((state.jobs || []).filter(matches).map(job=>job.id))
     const hadUnresolved = (state.jobs || []).some(job => job.v2Run)
+    const touchedIDs=new Set();
+    const stopping=["loop-stop","loop-remove","loop-clear"].includes(event.name);
     let count = 0
     for (const [index, job] of (state.jobs || []).entries()) {
       if (!selectedIDs.has(job.id)) continue
       // Reject jobs which cannot run without a new user-defined budget/limit.
       if (["loop-now", "loop-resume"].includes(event.name) && (job.v2Run || job.enabled === false || (job.maxRuns > 0 && (job.runCount || 0) >= job.maxRuns))) continue
-      count++
+      count++;
+      touchedIDs.add(job.id)
       if (["loop-pause", "loop-stop", "loop-remove", "loop-clear"].includes(event.name)) {
         const stopping = event.name !== "loop-pause"
         policy.pause(job, stopping && (job.v2Run || scope.active?.jobID === job.id) ? "stop-awaiting-terminal" : "user-paused")
@@ -851,16 +859,22 @@ export function createNativeLoopRuntime(options = {}) {
       }
     }
     if (!count) return result({ accepted: false, error: selectedIDs.size ? "Selected jobs are disabled, at their run limit, or have unresolved admissions; review them before resuming." : "No matching Loop jobs." })
-    await save(scope, state)
-    if (state.jobs.some((job) => job.id === scope.active?.jobID && job.paused)) await cancelPending(scope, state)
-    if (["loop-stop", "loop-remove", "loop-clear"].includes(event.name)) {
-      state.jobs = state.jobs.filter(job => !selectedIDs.has(job.id) || scope.active?.jobID === job.id || job.v2Run)
-      // Save through the merge-aware writer, including an empty selection.
-      // Unlinking the shard could erase a concurrently created unrelated job.
-      await save(scope, state)
+    if (stopping) {
+      state.jobs=state.jobs.filter(job=>!touchedIDs.has(job.id)||scope.active?.jobID===job.id||job.v2Run);
     }
-    await schedule(scope)
-    return result({ accepted: true, count, target, releasedReservation: hadUnresolved && !scope.active && !(state.jobs || []).some(job => job.v2Run) })
+    if (!current(scope) || (eventStreamLost && ["loop-now","loop-resume"].includes(event.name))) {
+      return result({accepted:false,reason:"scheduler-changed",error:"Loop scheduler changed during the command; inspect status."});
+    }
+    if (!await writeState(scope.directory,scope.sessionID,state,{expectedJobs:[...touchedIDs]})) {
+      return result({accepted:false,reason:"state-conflict",error:"Selected Loop jobs changed during the command. Reopen status and retry."});
+    }
+    // Do not merge a second deletion from a stale pre-cancellation snapshot.
+    // The exact cancellation settlement removes stop-requested jobs itself.
+    if (state.jobs.some(job=>job.id===scope.active?.jobID&&job.paused)) await cancelPending(scope,state);
+    const latest=await read(scope);
+    await schedule(scope);
+    return result({accepted:true,count,target,releasedReservation:hadUnresolved&&!scope.active&&!latest.jobs.some(job=>job.v2Run)});
+
   }
 
   async function onEvent(event) {

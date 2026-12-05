@@ -69,7 +69,7 @@ function stateProcessLockOwnerValid(owner, goalPeer = false) {
   return owner?.schemaVersion === 1
     && Number.isSafeInteger(owner.pid) && owner.pid > 0 && owner.pid <= 2147483647
     && typeof owner.token === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(owner.token)
-    && Number.isFinite(owner.acquiredAt) && owner.acquiredAt > 0
+    && Number.isFinite(owner.acquiredAt) && owner.acquiredAt > 0 && owner.acquiredAt <= 8.64e15
     && prefixes.some(prefix=>owner.candidateName===`.${prefix}-${owner.pid}-${owner.token}.json`)
     && path.basename(owner.candidateName) === owner.candidateName
 }
@@ -96,7 +96,12 @@ async function readStateProcessOwner(file, goalPeer = false) {
   if (raw.length === 0) {
     for (let attempt = 0; attempt < 8 && raw.length === 0; attempt++) {
       await delay(10 * (attempt + 1))
-      try { raw = await fs.readFile(file, "utf8") }
+      try {
+        const info=await fs.lstat(file);
+        if (!info.isFile() || info.isSymbolicLink() || info.size>4096) throw stateLockError("invalid_owner",`invalid lock file at ${file}`);
+        raw=await fs.readFile(file,"utf8");
+        if (Buffer.byteLength(raw,"utf8")>4096) throw stateLockError("invalid_owner",`oversized lock metadata at ${file}`);
+      }
       catch (error) {
         if (error?.code === "ENOENT") return null
         throw error
@@ -449,12 +454,29 @@ function mergeStateJobs(baseJobs, intendedJobs, currentJobs) {
   return merged
 }
 
-export async function writeState(directory, sessionID, state, { admission, expectedReservation } = {}) {
+export async function writeState(directory, sessionID, state, { admission, expectedReservation, expectedJobs, replaceName, newJobID } = {}) {
   return withStateWriteLock(directory, sessionID, async () => {
     const target = statePath(directory, sessionID)
     await assertStatePathSafe(directory, target)
     const current = await readStateFile(directory, sessionID)
     const baseline = state?.[STATE_BASELINE]
+    // User commands use a precise compare-and-swap, rather than reporting
+    // success when a merge silently ignores a conflicting field change.
+    if (expectedJobs !== undefined || replaceName !== undefined || newJobID !== undefined) {
+      if (!Array.isArray(baseline)) return false;
+      for (const id of expectedJobs || []) {
+        const before=baseline.find(job=>job.id===id);
+        const live=current.jobs.find(job=>job.id===id);
+        if (!before || !live || !stateValuesEqual(before,live)) return false;
+      }
+      if (replaceName !== undefined) {
+        const named=rows=>rows.filter(job=>(job.name||"default")===replaceName);
+        if (!stateValuesEqual(named(baseline),named(current.jobs)) ||
+            named(current.jobs).some(job=>job.v2Run)) return false;
+      }
+      if (newJobID!==undefined && (baseline.some(job=>job.id===newJobID) ||
+          current.jobs.some(job=>job.id===newJobID))) return false;
+    }
     // The preflight checkpoint is a compare-and-swap on this reserved job.
     // Never persist preparation results over a concurrent pause/edit/stop.
     if (expectedReservation) {
