@@ -82,9 +82,8 @@ function describeScheduleState(job, current, availability) {
   if (state === "reserved") return "persisted reservation" + (job.v2Run.delivered === true ? "; delivery recorded" : "")
   if (state === "waiting-stream") return "scheduler unavailable"
   if (state === "waiting-reservation") return "waiting for session reservation"
-
-  if (job?.enabled === false) return "stopped"
-  if (job?.paused) return "paused"
+  if (state === "stopped") return "stopped"
+  if (state === "paused") return "paused"
   if (Number(job?.runNowRequestedAt || 0) > 0) return "due now; waiting for idle"
 
   const mode = inferredScheduleMode(job)
