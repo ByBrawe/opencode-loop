@@ -357,6 +357,53 @@ await test("a failed delivered execution is paused and can be explicitly resumed
   assert.equal(f.prompts.length, 2)
 })
 
+await test("--resume-on-failure strips the flag and retries delivered failures within run limits", async (f) => {
+  const added = await f.add("10m task --resume-on-failure --max-runs 2")
+  assert.equal(added.accepted, true)
+  assert.equal(added.job.resumeOnFailure, true)
+  assert.equal(added.job.action, "task")
+  await f.wake()
+  assert.equal(f.prompts.length, 1)
+  assert.doesNotMatch(f.prompts[0].text, /--resume-on-failure/)
+
+  await f.event("inbox", "delivered", { inboxID: f.prompts[0].id })
+  await f.event("session", "error", { reason: "session.execution.failed" })
+  assert.equal(f.prompts.length, 2, "a provider failure retries immediately even on an interval loop")
+  let job = (await f.state()).jobs[0]
+  assert.equal(job.paused, false)
+  assert.equal(job.runCount, 2)
+  assert.equal(job.failureCount, 1)
+
+  await f.event("inbox", "delivered", { inboxID: f.prompts[1].id })
+  await f.event("session", "error", { reason: "session.execution.failed" })
+  assert.equal(f.prompts.length, 2, "failure recovery must not exceed --max-runs")
+  job = (await f.state()).jobs[0]
+  assert.equal(job.enabled, false)
+  assert.equal(job.paused, false)
+  assert.equal(job.v2Run, undefined)
+})
+
+await test("--resume-on-failure still pauses at --max-failures", async (f) => {
+  await f.add("0s task --resume-on-failure --max-runs 3 --max-failures 1")
+  await f.wake()
+  await f.event("inbox", "delivered", { inboxID: f.prompts[0].id })
+  await f.event("session", "error", { reason: "session.execution.failed" })
+  const job = (await f.state()).jobs[0]
+  assert.equal(f.prompts.length, 1)
+  assert.equal(job.paused, true)
+  assert.equal(job.failureCount, 1)
+  assert.equal(job.v2Run, undefined)
+})
+
+await test("--resume-on-failure does not retry an interrupted execution", async (f) => {
+  await f.add("0s task --resume-on-failure --max-runs 3")
+  await f.wake()
+  await f.event("inbox", "delivered", { inboxID: f.prompts[0].id })
+  await f.event("session", "error", { reason: "session.execution.interrupted" })
+  assert.equal(f.prompts.length, 1)
+  assert.equal((await f.state()).jobs[0].paused, true)
+})
+
 await test("branch failure cannot run on the wrong branch", async (f) => {
   await f.add("0s task --branch native-loop-test --max-runs 1")
   await f.wake()

@@ -1,18 +1,19 @@
-import { constants as stateFsConstants } from "node:fs";
-import { hostname as loopOwnerHostname } from "node:os";
-import { createHash as goalLeaseHash } from "node:crypto";
 // @bun
-var __esm = (fn, res, err) => () => {
-  if (fn)
-    try {
-      res = fn(fn = 0);
-    } catch (e) {
-      err = [e];
-    }
-  if (err)
-    throw err[0];
-  return res;
+var __defProp = Object.defineProperty;
+var __returnValue = (v) => v;
+function __exportSetter(name, newValue) {
+  this[name] = __returnValue.bind(null, newValue);
+}
+var __export = (target, all) => {
+  for (var name in all)
+    __defProp(target, name, {
+      get: all[name],
+      enumerable: true,
+      configurable: true,
+      set: __exportSetter.bind(all, name)
+    });
 };
+var __esm = (fn, res) => () => (fn && (res = fn(fn = 0)), res);
 
 // src/source/core/args.js
 function now() {
@@ -199,7 +200,8 @@ function parseLoopArgs(raw, defaults = {}) {
     watchTriggered: false,
     createdAt: new Date().toISOString(),
     enabled: true,
-    paused: false
+    paused: false,
+    resumeOnFailure: defaults.resumeOnFailure ?? false
   };
   let found;
   let value;
@@ -233,6 +235,9 @@ function parseLoopArgs(raw, defaults = {}) {
   [found, rest] = takeFlag(rest, "--pause-on-verify-fail");
   if (found)
     job.pauseOnVerifyFail = true;
+  [found, rest] = takeFlag(rest, "--resume-on-failure");
+  if (found)
+    job.resumeOnFailure = true;
   [found, rest] = takeFlag(rest, "--until-checklist-complete");
   if (found)
     job.untilChecklistComplete = true;
@@ -391,6 +396,587 @@ function parseLoopArgs(raw, defaults = {}) {
   return { ok: true, job };
 }
 var DEFAULT_GOAL_MAX_NO_PROGRESS = 3;
+
+// src/source/core/state.js
+import { constants as stateFsConstants } from "fs";
+import { promises as fs } from "fs";
+import { randomUUID as stateLockRandomUUID, createHash as goalLeaseHash } from "crypto";
+import path2 from "path";
+function stateDir(directory) {
+  return path2.join(directory, STATE_DIR);
+}
+function statePath(directory, sessionID) {
+  return path2.join(stateDir(directory), `${safeID(sessionID)}.json`);
+}
+async function ensureDir(directory) {
+  await fs.mkdir(directory, { recursive: true });
+}
+async function ensureStateDir(directory) {
+  const target = stateDir(directory);
+  await assertStatePathSafe(directory, target);
+  await ensureDir(target);
+  await assertStatePathSafe(directory, target);
+  try {
+    await fs.writeFile(path2.join(target, STATE_IGNORE_FILE), STATE_IGNORE_CONTENT, { flag: "wx" });
+  } catch (error) {
+    if (error?.code !== "EEXIST")
+      throw error;
+  }
+  return target;
+}
+function stateLockError(kind, detail) {
+  const error = new Error(`OpenCode Loop state lock ${kind}: ${detail}`);
+  error.code = "OPENCODE_LOOP_STATE_LOCK";
+  return error;
+}
+async function assertStatePathSafe(directory, target) {
+  const root = path2.resolve(directory);
+  const relative = path2.relative(root, path2.resolve(target));
+  if (relative === ".." || relative.startsWith(`..${path2.sep}`) || path2.isAbsolute(relative)) {
+    throw stateLockError("unsafe_path", `path escapes project: ${target}`);
+  }
+  let current = root;
+  for (const part of relative.split(path2.sep).filter(Boolean)) {
+    current = path2.join(current, part);
+    let info;
+    try {
+      info = await fs.lstat(current);
+    } catch (error) {
+      if (error?.code === "ENOENT")
+        return;
+      throw error;
+    }
+    if (info.isSymbolicLink())
+      throw stateLockError("unsafe_path", `symbolic link or junction: ${current}`);
+  }
+}
+function stateProcessLockOwner(prefix = "loop-lock") {
+  const token = stateLockRandomUUID();
+  return {
+    schemaVersion: 1,
+    pid: process.pid,
+    token,
+    acquiredAt: Date.now(),
+    candidateName: `.${prefix}-${process.pid}-${token}.json`
+  };
+}
+function stateProcessLockOwnerValid(owner, goalPeer = false) {
+  const prefixes = goalPeer ? ["lock-owner", "cleanup-owner"] : ["loop-lock"];
+  return owner?.schemaVersion === 1 && Number.isSafeInteger(owner.pid) && owner.pid > 0 && owner.pid <= 2147483647 && typeof owner.token === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(owner.token) && Number.isFinite(owner.acquiredAt) && owner.acquiredAt > 0 && owner.acquiredAt <= 8640000000000000 && prefixes.some((prefix) => owner.candidateName === `.${prefix}-${owner.pid}-${owner.token}.json`) && path2.basename(owner.candidateName) === owner.candidateName;
+}
+async function readStateProcessOwner(file, goalPeer = false) {
+  let raw;
+  for (let attempt = 0;; attempt++) {
+    try {
+      const info = await fs.lstat(file);
+      if (!info.isFile() || info.isSymbolicLink() || info.size > 4096)
+        throw stateLockError("invalid_owner", `invalid lock file at ${file}`);
+      raw = await fs.readFile(file, "utf8");
+      if (Buffer.byteLength(raw, "utf8") > 4096)
+        throw stateLockError("invalid_owner", `oversized lock metadata at ${file}`);
+      break;
+    } catch (error) {
+      if (error?.code === "ENOENT")
+        return null;
+      if (process.platform !== "win32" || !["EPERM", "EACCES", "EBUSY"].includes(error?.code) || attempt >= 5)
+        throw error;
+      await delay(10 * (attempt + 1));
+    }
+  }
+  if (raw.length === 0) {
+    for (let attempt = 0;attempt < 8 && raw.length === 0; attempt++) {
+      await delay(10 * (attempt + 1));
+      try {
+        const info = await fs.lstat(file);
+        if (!info.isFile() || info.isSymbolicLink() || info.size > 4096)
+          throw stateLockError("invalid_owner", `invalid lock file at ${file}`);
+        raw = await fs.readFile(file, "utf8");
+        if (Buffer.byteLength(raw, "utf8") > 4096)
+          throw stateLockError("invalid_owner", `oversized lock metadata at ${file}`);
+      } catch (error) {
+        if (error?.code === "ENOENT")
+          return null;
+        throw error;
+      }
+    }
+  }
+  let owner;
+  try {
+    owner = JSON.parse(raw);
+  } catch {
+    throw stateLockError("invalid_owner", `corrupt lock metadata at ${file}`);
+  }
+  if (!stateProcessLockOwnerValid(owner, goalPeer))
+    throw stateLockError("invalid_owner", `invalid lock metadata at ${file}`);
+  return owner;
+}
+function stateProcessAlive(pid) {
+  if (pid === process.pid)
+    return true;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error?.code !== "ESRCH";
+  }
+}
+async function removeStateProcessFile(file) {
+  for (let attempt = 0;; attempt++) {
+    try {
+      await fs.rm(file, { force: true });
+      return;
+    } catch (error) {
+      if (process.platform !== "win32" || !["EPERM", "EACCES", "EBUSY"].includes(error?.code) || attempt >= 5)
+        throw error;
+      await delay(10 * (attempt + 1));
+    }
+  }
+}
+async function claimStateProcessLock(candidate, canonical) {
+  for (let attempt = 0;; attempt++) {
+    try {
+      await fs.link(candidate, canonical);
+      return true;
+    } catch (error) {
+      if (error?.code === "EEXIST")
+        return false;
+      if (["EISDIR", "ENOTSUP", "EOPNOTSUPP", "ENOSYS", "EPERM", "EACCES"].includes(error?.code)) {
+        const contents = await fs.readFile(candidate);
+        let handle;
+        try {
+          handle = await fs.open(canonical, "wx", 384);
+        } catch (failure) {
+          if (failure?.code === "EEXIST")
+            return false;
+          throw failure;
+        }
+        try {
+          await handle.writeFile(contents);
+        } catch (failure) {
+          await handle.close().catch(() => {});
+          await removeStateProcessFile(canonical).catch(() => {});
+          throw failure;
+        }
+        await handle.close();
+        return true;
+      }
+      if (process.platform !== "win32" || !["EPERM", "EACCES", "EBUSY"].includes(error?.code) || attempt >= 5)
+        throw error;
+      await delay(10 * (attempt + 1));
+    }
+  }
+}
+async function createStateLockCandidate(directory, owner, lockRoot = stateDir(directory)) {
+  const candidate = path2.join(lockRoot, owner.candidateName);
+  await assertStatePathSafe(directory, candidate);
+  await fs.writeFile(candidate, `${JSON.stringify(owner)}
+`, { flag: "wx", mode: 384 });
+  return candidate;
+}
+async function recoverDeadStateProcessLock(directory, canonical, stale, depth = 0, goalPeer = false, lockRoot = stateDir(directory)) {
+  const cleanupFile = `${canonical}.cleanup`;
+  const cleanupOwner = stateProcessLockOwner(goalPeer ? "cleanup-owner" : "loop-lock");
+  const cleanupCandidate = await createStateLockCandidate(directory, cleanupOwner, lockRoot);
+  let elected = false;
+  try {
+    await assertStatePathSafe(directory, cleanupFile);
+    elected = await claimStateProcessLock(cleanupCandidate, cleanupFile);
+    if (!elected) {
+      const existing = await readStateProcessOwner(cleanupFile, goalPeer);
+      if (existing && !stateProcessAlive(existing.pid)) {
+        if (depth >= 6)
+          throw stateLockError("recovery_depth", `too many orphaned cleanup elections for ${canonical}`);
+        await recoverDeadStateProcessLock(directory, cleanupFile, existing, depth + 1, goalPeer, lockRoot);
+      }
+      return false;
+    }
+    const current = await readStateProcessOwner(canonical, goalPeer);
+    if (!current || current.token !== stale.token || current.pid !== stale.pid || stateProcessAlive(current.pid))
+      return false;
+    await assertStatePathSafe(directory, canonical);
+    await removeStateProcessFile(canonical);
+    const staleCandidate = path2.join(lockRoot, current.candidateName);
+    await assertStatePathSafe(directory, staleCandidate);
+    await removeStateProcessFile(staleCandidate).catch(() => {});
+    return true;
+  } finally {
+    if (elected) {
+      const current = await readStateProcessOwner(cleanupFile, goalPeer).catch(() => null);
+      if (current?.token === cleanupOwner.token)
+        await removeStateProcessFile(cleanupFile);
+    }
+    await removeStateProcessFile(cleanupCandidate).catch(() => {});
+  }
+}
+async function acquireStateProcessLock(directory, sessionID, goalPeer = false) {
+  const targetDirectory = goalPeer ? path2.join(directory, ".opencode", "goal-locks") : stateDir(directory);
+  await assertStatePathSafe(directory, targetDirectory);
+  if (goalPeer)
+    await fs.mkdir(targetDirectory, { recursive: true });
+  else
+    await ensureStateDir(directory);
+  await assertStatePathSafe(directory, targetDirectory);
+  const target = goalPeer ? path2.join(targetDirectory, goalLeaseHash("sha256").update(sessionID).digest("hex").slice(0, 32)) : statePath(directory, sessionID);
+  const canonical = `${target}.lock`;
+  await assertStatePathSafe(directory, targetDirectory);
+  await assertStatePathSafe(directory, canonical);
+  const owner = stateProcessLockOwner(goalPeer ? "lock-owner" : "loop-lock");
+  const candidate = await createStateLockCandidate(directory, owner, targetDirectory);
+  const started = performance.now();
+  let acquired = false;
+  try {
+    while (true) {
+      await assertStatePathSafe(directory, canonical);
+      if (await claimStateProcessLock(candidate, canonical)) {
+        acquired = true;
+        break;
+      }
+      const current = await readStateProcessOwner(canonical, goalPeer);
+      if (current && !stateProcessAlive(current.pid))
+        await recoverDeadStateProcessLock(directory, canonical, current, 0, goalPeer, targetDirectory);
+      if (performance.now() - started >= STATE_PROCESS_LOCK_TIMEOUT_MS) {
+        throw stateLockError("timeout", `session ${sessionID} remained locked for ${STATE_PROCESS_LOCK_TIMEOUT_MS}ms`);
+      }
+      await delay(STATE_PROCESS_LOCK_POLL_MS);
+    }
+    return async () => {
+      const current = await readStateProcessOwner(canonical, goalPeer);
+      if (current?.token !== owner.token || current.pid !== owner.pid) {
+        throw stateLockError("lost", `session ${sessionID} lock ownership changed`);
+      }
+      await assertStatePathSafe(directory, canonical);
+      await removeStateProcessFile(canonical);
+      await removeStateProcessFile(candidate);
+    };
+  } catch (error) {
+    if (acquired && (await readStateProcessOwner(canonical, goalPeer).catch(() => null))?.token === owner.token) {
+      await removeStateProcessFile(canonical).catch(() => {});
+    }
+    await removeStateProcessFile(candidate).catch(() => {});
+    throw error;
+  }
+}
+async function withGoalAdmissionLease(directory, sessionID, fn) {
+  const release = await acquireStateProcessLock(directory, sessionID, true);
+  try {
+    return await fn();
+  } finally {
+    await release();
+  }
+}
+function stateLockKey(directory, sessionID) {
+  return `${path2.resolve(directory)}:${safeID(sessionID)}`;
+}
+async function withStateWriteLock(directory, sessionID, fn) {
+  const key = stateLockKey(directory, sessionID);
+  const previous = stateWriteLocks.get(key) || Promise.resolve();
+  let release;
+  const current = new Promise((resolve) => {
+    release = resolve;
+  });
+  const next = previous.catch(() => {}).then(() => current);
+  stateWriteLocks.set(key, next);
+  await previous.catch(() => {});
+  let unlock;
+  try {
+    unlock = await acquireStateProcessLock(directory, sessionID);
+    return await fn();
+  } finally {
+    try {
+      if (unlock)
+        await unlock();
+    } finally {
+      release();
+      if (stateWriteLocks.get(key) === next)
+        stateWriteLocks.delete(key);
+    }
+  }
+}
+function assertStoredLoopJobs(jobs) {
+  if (!Array.isArray(jobs))
+    throw new SyntaxError("invalid Loop state schema: jobs must be an array");
+  const ids = new Set;
+  for (const job of jobs) {
+    if (!job || typeof job !== "object" || Array.isArray(job) || typeof job.id !== "string" || !job.id.trim() || ids.has(job.id)) {
+      throw new SyntaxError("invalid or duplicate Loop job identity");
+    }
+    ids.add(job.id);
+    if (job.v2Run != null && (typeof job.v2Run !== "object" || Array.isArray(job.v2Run) || typeof job.v2Run.id !== "string" || !job.v2Run.id.trim())) {
+      throw new SyntaxError("invalid Loop admission identity");
+    }
+  }
+  return jobs;
+}
+async function readLoopShardBytes(file, maximum = MAX_LOOP_SHARD_BYTES) {
+  const before = await fs.lstat(file);
+  if (!before.isFile() || before.isSymbolicLink() || before.size > maximum) {
+    throw stateLockError("invalid_shard", "not a bounded regular state file: " + file);
+  }
+  let handle;
+  const same = (info) => info.isFile() && !info.isSymbolicLink() && before.dev === info.dev && before.ino === info.ino && before.size === info.size && before.mtimeMs === info.mtimeMs && before.ctimeMs === info.ctimeMs;
+  try {
+    const flags = stateFsConstants.O_RDONLY | (process.platform === "win32" ? 0 : (stateFsConstants.O_NONBLOCK || 0) | (stateFsConstants.O_NOFOLLOW || 0));
+    handle = await fs.open(file, flags);
+    if (!same(await handle.stat()))
+      throw stateLockError("invalid_shard", "state file changed during open: " + file);
+    const chunks = [];
+    let offset = 0;
+    while (offset <= before.size) {
+      const chunk = Buffer.allocUnsafe(Math.min(65536, before.size + 1 - offset));
+      const { bytesRead } = await handle.read(chunk, 0, chunk.length, offset);
+      if (!bytesRead)
+        break;
+      chunks.push(chunk.subarray(0, bytesRead));
+      offset += bytesRead;
+    }
+    if (offset !== before.size || !same(await handle.stat()) || !same(await fs.lstat(file))) {
+      throw stateLockError("invalid_shard", "state file changed during read: " + file);
+    }
+    return Buffer.concat(chunks, offset);
+  } catch (error) {
+    if (error?.code === "ENOENT")
+      throw stateLockError("invalid_shard", "state file disappeared during read: " + file);
+    throw error;
+  } finally {
+    if (handle)
+      await handle.close();
+  }
+}
+async function readStateFile(directory, sessionID, { backupCorrupt = true } = {}) {
+  const target = statePath(directory, sessionID);
+  await assertStatePathSafe(directory, target);
+  let invalidBytes;
+  const attempts = 5;
+  for (let attempt = 0;attempt < attempts; attempt++) {
+    let bytes;
+    try {
+      bytes = await readLoopShardBytes(target);
+      let decoded;
+      try {
+        decoded = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+      } catch {
+        throw new SyntaxError("invalid Loop state UTF-8");
+      }
+      const parsed = JSON.parse(decoded);
+      if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.jobs)) {
+        throw new SyntaxError("invalid Loop state schema: jobs must be an array");
+      }
+      return { version: 4, jobs: assertStoredLoopJobs(parsed.jobs) };
+    } catch (error) {
+      if (error?.code === "ENOENT")
+        return { version: 4, jobs: [] };
+      invalidBytes = error instanceof SyntaxError ? bytes : undefined;
+      const transient = error instanceof SyntaxError || isRetriableStateWriteError(error);
+      if (!transient || attempt === attempts - 1)
+        break;
+      await delay(25 * (attempt + 1));
+    }
+  }
+  if (backupCorrupt && invalidBytes) {
+    try {
+      await ensureStateDir(directory);
+      const digest = goalLeaseHash("sha256").update(invalidBytes).digest("hex");
+      const backup = target + ".corrupt-" + digest;
+      await assertStatePathSafe(directory, backup);
+      await fs.writeFile(backup, invalidBytes, { flag: "wx", mode: 384 });
+    } catch {}
+  }
+  throw new Error(`OpenCode Loop state at ${target} could not be read; refusing to replace persisted jobs.`);
+}
+async function peekState(directory, sessionID) {
+  return readStateFile(directory, sessionID, { backupCorrupt: false });
+}
+async function readState(directory, sessionID) {
+  const state = await readStateFile(directory, sessionID);
+  Object.defineProperty(state, STATE_BASELINE, {
+    value: structuredClone(state.jobs || []),
+    enumerable: false,
+    configurable: false,
+    writable: true
+  });
+  return state;
+}
+function isRetriableStateWriteError(error) {
+  const code = error?.code;
+  return code === "EPERM" || code === "EACCES" || code === "EBUSY" || code === "EEXIST" || code === "EAGAIN";
+}
+async function delay(ms) {
+  await new Promise((resolve) => setTimeout(resolve, ms));
+}
+async function writeFileAtomically(target, contents, options = {}) {
+  const encoding = options.encoding || "utf8";
+  const requested = Number(options.attempts);
+  const attempts = Number.isSafeInteger(requested) && requested > 0 ? Math.min(requested, 20) : 8;
+  const temp = path2.join(path2.dirname(target), `.loop-write-${process.pid}-${stateLockRandomUUID()}.tmp`);
+  let handle;
+  let created = false;
+  try {
+    handle = await fs.open(temp, "wx", 384);
+    created = true;
+    await handle.writeFile(contents, { encoding });
+    await handle.sync();
+    await handle.close();
+    handle = undefined;
+    for (let attempt = 0;attempt < attempts; attempt++) {
+      try {
+        await fs.rename(temp, target);
+        if (process.platform !== "win32") {
+          try {
+            const dir = await fs.open(path2.dirname(target), "r");
+            try {
+              await dir.sync();
+            } finally {
+              await dir.close();
+            }
+          } catch {}
+        }
+        return;
+      } catch (error) {
+        if (!isRetriableStateWriteError(error) || attempt === attempts - 1)
+          throw error;
+        await delay(Math.min(200, 25 * (attempt + 1)));
+      }
+    }
+  } finally {
+    if (handle)
+      await handle.close().catch(() => {});
+    if (created)
+      await fs.rm(temp, { force: true }).catch(() => {});
+  }
+}
+function stateValuesEqual(left, right) {
+  if (Object.is(left, right))
+    return true;
+  try {
+    return JSON.stringify(left) === JSON.stringify(right);
+  } catch {
+    return false;
+  }
+}
+function mergeStateJob(baseJob, intendedJob, currentJob) {
+  const merged = structuredClone(currentJob || {});
+  const keys = new Set([
+    ...Object.keys(baseJob || {}),
+    ...Object.keys(intendedJob || {})
+  ]);
+  for (const key of keys) {
+    const baseHas = Object.prototype.hasOwnProperty.call(baseJob || {}, key);
+    const intendedHas = Object.prototype.hasOwnProperty.call(intendedJob || {}, key);
+    const currentHas = Object.prototype.hasOwnProperty.call(currentJob || {}, key);
+    const intendedChanged = baseHas !== intendedHas || !stateValuesEqual(baseJob?.[key], intendedJob?.[key]);
+    if (!intendedChanged)
+      continue;
+    const currentChanged = baseHas !== currentHas || !stateValuesEqual(baseJob?.[key], currentJob?.[key]);
+    const sameResult = intendedHas === currentHas && stateValuesEqual(intendedJob?.[key], currentJob?.[key]);
+    if (currentChanged && !sameResult)
+      continue;
+    if (intendedHas)
+      merged[key] = structuredClone(intendedJob[key]);
+    else
+      delete merged[key];
+  }
+  return merged;
+}
+function mergeStateJobs(baseJobs, intendedJobs, currentJobs) {
+  const byID = (jobs) => new Map((jobs || []).filter((job) => job?.id).map((job) => [job.id, job]));
+  const base = byID(baseJobs);
+  const intended = byID(intendedJobs);
+  const current = byID(currentJobs);
+  const merged = [];
+  for (const currentJob of currentJobs || []) {
+    const id = currentJob?.id;
+    if (!id || !base.has(id)) {
+      merged.push(structuredClone(currentJob));
+      continue;
+    }
+    const baseJob = base.get(id);
+    const intendedJob = intended.get(id);
+    if (!intendedJob) {
+      if (!stateValuesEqual(baseJob, currentJob))
+        merged.push(structuredClone(currentJob));
+      continue;
+    }
+    merged.push(mergeStateJob(baseJob, intendedJob, currentJob));
+  }
+  for (const intendedJob of intendedJobs || []) {
+    const id = intendedJob?.id;
+    if (!id || base.has(id) || current.has(id))
+      continue;
+    merged.push(structuredClone(intendedJob));
+  }
+  return merged;
+}
+async function writeState(directory, sessionID, state, { admission, expectedReservation, expectedJobs, replaceName, newJobID } = {}) {
+  return withStateWriteLock(directory, sessionID, async () => {
+    const target = statePath(directory, sessionID);
+    await assertStatePathSafe(directory, target);
+    const current = await readStateFile(directory, sessionID);
+    const baseline = state?.[STATE_BASELINE];
+    if (expectedJobs !== undefined || replaceName !== undefined || newJobID !== undefined) {
+      if (!Array.isArray(baseline))
+        return false;
+      for (const id of expectedJobs || []) {
+        const before = baseline.find((job) => job.id === id);
+        const live = current.jobs.find((job) => job.id === id);
+        if (!before || !live || !stateValuesEqual(before, live))
+          return false;
+      }
+      if (replaceName !== undefined) {
+        const named = (rows) => rows.filter((job) => (job.name || "default") === replaceName);
+        if (!stateValuesEqual(named(baseline), named(current.jobs)) || named(current.jobs).some((job) => job.v2Run))
+          return false;
+      }
+      if (newJobID !== undefined && (baseline.some((job) => job.id === newJobID) || current.jobs.some((job) => job.id === newJobID)))
+        return false;
+    }
+    if (expectedReservation) {
+      const before = baseline?.filter((job) => job?.id === expectedReservation.jobID) || [];
+      const live = current.jobs.filter((job) => job?.id === expectedReservation.jobID);
+      if (before.length !== 1 || live.length !== 1 || live[0].v2Run?.id !== expectedReservation.runID || !stateValuesEqual(before[0], live[0]))
+        return false;
+    }
+    if (admission) {
+      const matches = (rows) => (rows || []).filter((job) => job?.id === admission.jobID);
+      const before = matches(baseline), live = matches(current.jobs), intended = matches(state.jobs);
+      if (!Array.isArray(baseline) || before.length !== 1 || live.length !== 1 || intended.length !== 1 || (current.jobs || []).some((job) => job?.v2Run) || !stateValuesEqual(before[0], live[0]) || intended[0].v2Run?.id !== admission.runID)
+        return false;
+    }
+    let jobs = structuredClone(state.jobs || []);
+    if (Array.isArray(baseline)) {
+      jobs = mergeStateJobs(baseline, jobs, current.jobs || []);
+    }
+    if (admission && (jobs.filter((job) => job?.v2Run).length !== 1 || !jobs.some((job) => job?.id === admission.jobID && job.v2Run?.id === admission.runID)))
+      return false;
+    assertStoredLoopJobs(jobs);
+    const payload = JSON.stringify({ version: 4, jobs }, null, 2);
+    if (Buffer.byteLength(payload, "utf8") > MAX_LOOP_SHARD_BYTES)
+      throw new Error("Loop state exceeds 8 MB; existing state was not replaced.");
+    await writeFileAtomically(target, payload);
+    state.jobs = structuredClone(jobs);
+    if (Array.isArray(baseline))
+      state[STATE_BASELINE] = structuredClone(jobs);
+    return true;
+  });
+}
+async function removeState(directory, sessionID) {
+  await withStateWriteLock(directory, sessionID, async () => {
+    const target = statePath(directory, sessionID);
+    await assertStatePathSafe(directory, target);
+    try {
+      await fs.unlink(target);
+    } catch (error) {
+      if (error?.code !== "ENOENT")
+        throw error;
+    }
+  });
+}
+var STATE_DIR = ".opencode/opencode-loop", STATE_IGNORE_FILE = ".gitignore", STATE_IGNORE_CONTENT = `# OpenCode Loop runtime state and logs; do not commit this directory.
+*
+`, STATE_BASELINE, stateWriteLocks, STATE_PROCESS_LOCK_TIMEOUT_MS = 5000, STATE_PROCESS_LOCK_POLL_MS = 20, MAX_LOOP_SHARD_BYTES = 8000000;
+var init_state = __esm(() => {
+  STATE_BASELINE = Symbol("opencode-loop-state-baseline");
+  stateWriteLocks = new Map;
+});
 
 // src/source/core/continuation.js
 function isContinuationShorthand(value) {
@@ -556,581 +1142,6 @@ var init_jobs = __esm(() => {
   init_continuation();
 });
 
-// src/source/core/state.js
-import { promises as fs } from "fs";
-import { randomUUID as stateLockRandomUUID } from "crypto";
-import os from "os";
-import path3 from "path";
-function stateDir(directory) {
-  return path3.join(directory, STATE_DIR);
-}
-function statePath(directory, sessionID) {
-  return path3.join(stateDir(directory), `${safeID(sessionID)}.json`);
-}
-async function ensureDir(directory) {
-  await fs.mkdir(directory, { recursive: true });
-}
-async function ensureStateDir(directory) {
-  const target = stateDir(directory);
-  await assertStatePathSafe(directory, target);
-  await ensureDir(target);
-  await assertStatePathSafe(directory, target);
-  try {
-    await fs.writeFile(path3.join(target, STATE_IGNORE_FILE), STATE_IGNORE_CONTENT, { flag: "wx" });
-  } catch (error) {
-    if (error?.code !== "EEXIST")
-      throw error;
-  }
-  return target;
-}
-function stateLockError(kind, detail) {
-  const error = new Error(`OpenCode Loop state lock ${kind}: ${detail}`);
-  error.code = "OPENCODE_LOOP_STATE_LOCK";
-  return error;
-}
-async function assertStatePathSafe(directory, target) {
-  const root = path3.resolve(directory);
-  const relative = path3.relative(root, path3.resolve(target));
-  if (relative === ".." || relative.startsWith(`..${path3.sep}`) || path3.isAbsolute(relative)) {
-    throw stateLockError("unsafe_path", `path escapes project: ${target}`);
-  }
-  let current = root;
-  for (const part of relative.split(path3.sep).filter(Boolean)) {
-    current = path3.join(current, part);
-    let info;
-    try {
-      info = await fs.lstat(current);
-    } catch (error) {
-      if (error?.code === "ENOENT")
-        return;
-      throw error;
-    }
-    if (info.isSymbolicLink())
-      throw stateLockError("unsafe_path", `symbolic link or junction: ${current}`);
-  }
-}
-function stateProcessLockOwner(prefix = "loop-lock") {
-  const token = stateLockRandomUUID()
-  return {
-    schemaVersion: 1, pid: process.pid, token, acquiredAt: Date.now(),
-    candidateName: `.${prefix}-${process.pid}-${token}.json`,
-  }
-}
-
-function stateProcessLockOwnerValid(owner, goalPeer = false) {
-  const prefixes=goalPeer?["lock-owner","cleanup-owner"]:["loop-lock"];
-  return owner?.schemaVersion === 1
-    && Number.isSafeInteger(owner.pid) && owner.pid > 0 && owner.pid <= 2147483647
-    && typeof owner.token === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(owner.token)
-    && Number.isFinite(owner.acquiredAt) && owner.acquiredAt > 0 && owner.acquiredAt <= 8.64e15
-    && prefixes.some(prefix=>owner.candidateName===`.${prefix}-${owner.pid}-${owner.token}.json`)
-    && path3.basename(owner.candidateName) === owner.candidateName
-}
-
-async function readStateProcessOwner(file, goalPeer = false) {
-  let raw
-  for (let attempt = 0; ; attempt++) {
-    try {
-      const info=await fs.lstat(file);
-      if (!info.isFile() || info.isSymbolicLink() || info.size>4096) throw stateLockError("invalid_owner",`invalid lock file at ${file}`);
-      raw = await fs.readFile(file, "utf8");
-      if (Buffer.byteLength(raw,"utf8")>4096) throw stateLockError("invalid_owner",`oversized lock metadata at ${file}`);
-      break;
-    }
-    catch (error) {
-      if (error?.code === "ENOENT") return null
-      if (process.platform !== "win32" || !["EPERM", "EACCES", "EBUSY"].includes(error?.code) || attempt >= 5) throw error
-      await delay(10 * (attempt + 1))
-    }
-  }
-  // An exclusive-file fallback publishes an empty lock briefly before
-  // writing its owner. Allow a bounded read retry; stale empty locks still
-  // fail closed rather than being taken over.
-  if (raw.length === 0) {
-    for (let attempt = 0; attempt < 8 && raw.length === 0; attempt++) {
-      await delay(10 * (attempt + 1))
-      try {
-        const info=await fs.lstat(file);
-        if (!info.isFile() || info.isSymbolicLink() || info.size>4096) throw stateLockError("invalid_owner",`invalid lock file at ${file}`);
-        raw=await fs.readFile(file,"utf8");
-        if (Buffer.byteLength(raw,"utf8")>4096) throw stateLockError("invalid_owner",`oversized lock metadata at ${file}`);
-      }
-      catch (error) {
-        if (error?.code === "ENOENT") return null
-        throw error
-      }
-    }
-  }
-  let owner
-  try { owner = JSON.parse(raw) }
-  catch { throw stateLockError("invalid_owner", `corrupt lock metadata at ${file}`) }
-  if (!stateProcessLockOwnerValid(owner, goalPeer)) throw stateLockError("invalid_owner", `invalid lock metadata at ${file}`)
-  return owner
-}
-
-function stateProcessAlive(pid) {
-  if (pid === process.pid) return true
-  try { process.kill(pid, 0); return true }
-  catch (error) { return error?.code !== "ESRCH" }
-}
-
-async function removeStateProcessFile(file) {
-  for (let attempt = 0; ; attempt++) {
-    try { await fs.rm(file, { force: true }); return }
-    catch (error) {
-      if (process.platform !== "win32" || !["EPERM", "EACCES", "EBUSY"].includes(error?.code) || attempt >= 5) throw error
-      await delay(10 * (attempt + 1))
-    }
-  }
-}
-
-// Keep atomic hard links on capable volumes. FAT/exFAT and some remote volumes
-// reject them, so fall back to exclusive creation (O_EXCL) without overwriting
-// any existing live lock or stale-owner cleanup election.
-async function claimStateProcessLock(candidate, canonical) {
-  for (let attempt = 0; ; attempt++) {
-    try { await fs.link(candidate, canonical); return true }
-    catch (error) {
-      if (error?.code === "EEXIST") return false
-      if (["EISDIR", "ENOTSUP", "EOPNOTSUPP", "ENOSYS", "EPERM", "EACCES"].includes(error?.code)) {
-        const contents = await fs.readFile(candidate)
-        let handle
-        try { handle = await fs.open(canonical, "wx", 0o600) }
-        catch (failure) {
-          if (failure?.code === "EEXIST") return false
-          throw failure
-        }
-        try { await handle.writeFile(contents) }
-        catch (failure) {
-          await handle.close().catch(() => {})
-          await removeStateProcessFile(canonical).catch(() => {})
-          throw failure
-        }
-        await handle.close()
-        return true
-      }
-      if (process.platform !== "win32" || !["EPERM", "EACCES", "EBUSY"].includes(error?.code) || attempt >= 5) throw error
-      await delay(10 * (attempt + 1))
-    }
-  }
-}
-
-async function createStateLockCandidate(directory, owner, lockRoot = stateDir(directory)) {
-  const candidate = path3.join(lockRoot, owner.candidateName)
-  await assertStatePathSafe(directory, candidate)
-  await fs.writeFile(candidate, `${JSON.stringify(owner)}\n`, { flag: "wx", mode: 0o600 })
-  return candidate
-}
-
-// A cleanup-election hard link prevents two processes from deleting a newer
-// lock while reclaiming a dead owner. Never reclaim a live or corrupt owner.
-async function recoverDeadStateProcessLock(directory, canonical, stale, depth = 0, goalPeer = false, lockRoot = stateDir(directory)) {
-  const cleanupFile = `${canonical}.cleanup`
-  const cleanupOwner = stateProcessLockOwner(goalPeer ? "cleanup-owner" : "loop-lock")
-  const cleanupCandidate = await createStateLockCandidate(directory, cleanupOwner, lockRoot)
-  let elected = false
-  try {
-    await assertStatePathSafe(directory, cleanupFile)
-    elected = await claimStateProcessLock(cleanupCandidate, cleanupFile)
-    if (!elected) {
-      // The previous cleanup winner may itself have crashed. Reclaim that
-      // dead election through another hard-linked, owner-verified election.
-      // Never blindly unlink the election path: a live winner may replace it.
-      const existing = await readStateProcessOwner(cleanupFile,goalPeer)
-      if (existing && !stateProcessAlive(existing.pid)) {
-        if (depth >= 6) throw stateLockError("recovery_depth", `too many orphaned cleanup elections for ${canonical}`)
-        await recoverDeadStateProcessLock(directory, cleanupFile, existing, depth + 1, goalPeer, lockRoot)
-      }
-      return false
-    }
-    const current = await readStateProcessOwner(canonical,goalPeer)
-    if (!current || current.token !== stale.token || current.pid !== stale.pid || stateProcessAlive(current.pid)) return false
-    await assertStatePathSafe(directory, canonical)
-    await removeStateProcessFile(canonical)
-    const staleCandidate = path3.join(lockRoot, current.candidateName)
-    await assertStatePathSafe(directory, staleCandidate)
-    await removeStateProcessFile(staleCandidate).catch(() => {})
-    return true
-  } finally {
-    if (elected) {
-      const current = await readStateProcessOwner(cleanupFile,goalPeer).catch(() => null)
-      if (current?.token === cleanupOwner.token) await removeStateProcessFile(cleanupFile)
-    }
-    await removeStateProcessFile(cleanupCandidate).catch(() => {})
-  }
-}
-
-async function acquireStateProcessLock(directory, sessionID, goalPeer = false) {
-  // Use the exact existing Goal process lease protocol for V2 peer admission.
-  // The ordinary Loop shard lock stays independent. Always acquire Goal first
-  // and Loop second; Goal never waits for the Loop lock while reading its shard.
-  const targetDirectory = goalPeer ? path3.join(directory,".opencode","goal-locks") : stateDir(directory)
-  await assertStatePathSafe(directory, targetDirectory)
-  if (goalPeer) await fs.mkdir(targetDirectory,{recursive:true})
-  else await ensureStateDir(directory)
-  await assertStatePathSafe(directory, targetDirectory)
-  const target = goalPeer ? path3.join(targetDirectory,goalLeaseHash("sha256").update(sessionID).digest("hex").slice(0,32)) : statePath(directory, sessionID)
-  const canonical = `${target}.lock`
-  await assertStatePathSafe(directory, targetDirectory)
-  await assertStatePathSafe(directory, canonical)
-  const owner = stateProcessLockOwner(goalPeer ? "lock-owner" : "loop-lock")
-  const candidate = await createStateLockCandidate(directory, owner, targetDirectory)
-  const started = performance.now()
-  let acquired = false
-  try {
-    while (true) {
-      await assertStatePathSafe(directory, canonical)
-      if (await claimStateProcessLock(candidate, canonical)) {
-        acquired = true
-        break
-      }
-      const current = await readStateProcessOwner(canonical,goalPeer)
-      if (current && !stateProcessAlive(current.pid)) await recoverDeadStateProcessLock(directory, canonical, current, 0, goalPeer, targetDirectory)
-      if (performance.now() - started >= STATE_PROCESS_LOCK_TIMEOUT_MS) {
-        throw stateLockError("timeout", `session ${sessionID} remained locked for ${STATE_PROCESS_LOCK_TIMEOUT_MS}ms`)
-      }
-      await delay(STATE_PROCESS_LOCK_POLL_MS)
-    }
-    return async () => {
-      const current = await readStateProcessOwner(canonical,goalPeer)
-      if (current?.token !== owner.token || current.pid !== owner.pid) {
-        throw stateLockError("lost", `session ${sessionID} lock ownership changed`)
-      }
-      await assertStatePathSafe(directory, canonical)
-      await removeStateProcessFile(canonical)
-      await removeStateProcessFile(candidate)
-    }
-  } catch (error) {
-    if (acquired && (await readStateProcessOwner(canonical,goalPeer).catch(() => null))?.token === owner.token) {
-      await removeStateProcessFile(canonical).catch(() => {})
-    }
-    await removeStateProcessFile(candidate).catch(() => {})
-    throw error
-  }
-}
-
-// Keep the cross-plugin lease only around the durable reservation commit,
-// never around host execution, RPC or user-configured pre/postrun commands.
-async function withGoalAdmissionLease(directory,sessionID,fn) {
-  const release=await acquireStateProcessLock(directory,sessionID,true)
-  try { return await fn() } finally { await release() }
-}
-
-function stateLockKey(directory, sessionID) {
-  return `${path3.resolve(directory)}:${safeID(sessionID)}`;
-}
-async function withStateWriteLock(directory, sessionID, fn) {
-  const key = stateLockKey(directory, sessionID);
-  const previous = stateWriteLocks.get(key) || Promise.resolve();
-  let release;
-  const current = new Promise((resolve) => {
-    release = resolve;
-  });
-  const next = previous.catch(() => {}).then(() => current);
-  stateWriteLocks.set(key, next);
-  await previous.catch(() => {});
-  let unlock;
-  try {
-    unlock = await acquireStateProcessLock(directory, sessionID);
-    return await fn();
-  } finally {
-    try {
-      if (unlock)
-        await unlock();
-    } finally {
-      release();
-      if (stateWriteLocks.get(key) === next)
-        stateWriteLocks.delete(key);
-    }
-  }
-}
-function assertStoredLoopJobs(jobs) {
-  if (!Array.isArray(jobs)) throw new SyntaxError("invalid Loop state schema: jobs must be an array");
-  const ids = new Set();
-  for (const job of jobs) {
-    if (!job || typeof job !== "object" || Array.isArray(job) ||
-        typeof job.id !== "string" || !job.id.trim() || ids.has(job.id)) {
-      throw new SyntaxError("invalid or duplicate Loop job identity");
-    }
-    ids.add(job.id);
-    if (job.v2Run != null && (typeof job.v2Run !== "object" || Array.isArray(job.v2Run) ||
-        typeof job.v2Run.id !== "string" || !job.v2Run.id.trim())) {
-      throw new SyntaxError("invalid Loop admission identity");
-    }
-  }
-  return jobs;
-}
-
-// Match the companion Goal reservation reader's existing 8 MB boundary.
-// Do not read unbounded data, follow an unexpected file identity, or repair
-// invalid UTF-8 by silently replacing bytes.
-const MAX_LOOP_SHARD_BYTES = 8_000_000;
-async function readLoopShardBytes(file, maximum=MAX_LOOP_SHARD_BYTES) {
-  const before=await fs.lstat(file);
-  if (!before.isFile() || before.isSymbolicLink() || before.size>maximum) {
-    throw stateLockError("invalid_shard","not a bounded regular state file: "+file);
-  }
-  let handle;
-  const same=info=>info.isFile()&&!info.isSymbolicLink()&&before.dev===info.dev&&before.ino===info.ino&&
-    before.size===info.size&&before.mtimeMs===info.mtimeMs&&before.ctimeMs===info.ctimeMs;
-  try {
-    const flags=stateFsConstants.O_RDONLY | (process.platform==="win32" ? 0 : (stateFsConstants.O_NONBLOCK||0)|(stateFsConstants.O_NOFOLLOW||0));
-    handle=await fs.open(file,flags);
-    if(!same(await handle.stat()))throw stateLockError("invalid_shard","state file changed during open: "+file);
-    const chunks=[];
-    let offset=0;
-    while (offset<=before.size) {
-      const chunk=Buffer.allocUnsafe(Math.min(65536,before.size+1-offset));
-      const {bytesRead}=await handle.read(chunk,0,chunk.length,offset);
-      if (!bytesRead) break;
-      chunks.push(chunk.subarray(0,bytesRead));
-      offset+=bytesRead;
-    }
-    if(offset!==before.size||!same(await handle.stat())||!same(await fs.lstat(file))) {
-      throw stateLockError("invalid_shard","state file changed during read: "+file);
-    }
-    return Buffer.concat(chunks,offset);
-  } catch(error) {
-    // Disappearance after observation is not an initially absent shard.
-    if(error?.code==="ENOENT")throw stateLockError("invalid_shard","state file disappeared during read: "+file);
-    throw error;
-  } finally { if(handle)await handle.close(); }
-}
-
-async function readStateFile(directory, sessionID, { backupCorrupt = true } = {}) {
-  const target = statePath(directory, sessionID);
-  await assertStatePathSafe(directory, target);
-  let invalidBytes;
-  const attempts = 5;
-  for (let attempt=0;attempt<attempts;attempt++) {
-    let bytes;
-    try {
-      bytes=await readLoopShardBytes(target);
-      let decoded;
-      try { decoded=new TextDecoder("utf-8",{fatal:true}).decode(bytes); }
-      catch { throw new SyntaxError("invalid Loop state UTF-8"); }
-      const parsed=JSON.parse(decoded);
-      if (!parsed || typeof parsed!=="object" || !Array.isArray(parsed.jobs)) {
-        throw new SyntaxError("invalid Loop state schema: jobs must be an array");
-      }
-      return {version:4,jobs:assertStoredLoopJobs(parsed.jobs)};
-    } catch (error) {
-      if (error?.code==="ENOENT") return {version:4,jobs:[]};
-      invalidBytes=error instanceof SyntaxError?bytes:undefined;
-      const transient=error instanceof SyntaxError || isRetriableStateWriteError(error);
-      if (!transient || attempt===attempts-1) break;
-      await delay(25*(attempt+1));
-    }
-  }
-  // Preserve exactly the invalid bytes once per distinct content. A scheduler
-  // repeatedly observing the same corrupt shard cannot fill the disk with copies.
-  // Unreadable, oversized or non-regular files are left untouched.
-  if (backupCorrupt && invalidBytes) {
-    try {
-      await ensureStateDir(directory);
-      const digest=goalLeaseHash("sha256").update(invalidBytes).digest("hex");
-      const backup=target+".corrupt-"+digest;
-      await assertStatePathSafe(directory,backup);
-      await fs.writeFile(backup,invalidBytes,{flag:"wx",mode:0o600});
-    } catch {}
-  }
-  throw new Error(`OpenCode Loop state at ${target} could not be read; refusing to replace persisted jobs.`);
-}
-async function peekState(directory, sessionID) {
-  return readStateFile(directory, sessionID, { backupCorrupt: false });
-}
-async function readState(directory, sessionID) {
-  const state = await readStateFile(directory, sessionID);
-  Object.defineProperty(state, STATE_BASELINE, {
-    value: structuredClone(state.jobs || []),
-    enumerable: false,
-    configurable: false,
-    writable: true
-  });
-  return state;
-}
-function isRetriableStateWriteError(error) {
-  const code = error?.code;
-  return code === "EPERM" || code === "EACCES" || code === "EBUSY" || code === "EEXIST" || code === "EAGAIN";
-}
-async function delay(ms) {
-  await new Promise((resolve) => setTimeout(resolve, ms));
-}
-async function writeFileAtomically(target, contents, options = {}) {
-  const encoding = options.encoding || "utf8";
-  const requested = Number(options.attempts);
-  const attempts = Number.isSafeInteger(requested) && requested > 0 ? Math.min(requested, 20) : 8;
-  // Keep the staging file on the same filesystem as the live shard. Never
-  // truncate a reservation file in response to EXDEV or Windows locks.
-  const temp = path3.join(path3.dirname(target), `.loop-write-${process.pid}-${stateLockRandomUUID()}.tmp`);
-  let handle;
-  let created = false;
-  try {
-    handle = await fs.open(temp, "wx", 0o600);
-    created = true;
-    await handle.writeFile(contents, { encoding });
-    await handle.sync();
-    await handle.close();
-    handle = undefined;
-    for (let attempt = 0; attempt < attempts; attempt++) {
-      try {
-        await fs.rename(temp, target);
-        // Rename already committed; directory fsync is best-effort only.
-        if (process.platform!=="win32") {
-          try { const dir=await fs.open(path3.dirname(target),"r"); try { await dir.sync(); } finally { await dir.close(); } } catch {}
-        }
-        return;
-      } catch (error) {
-        if (!isRetriableStateWriteError(error) || attempt === attempts - 1) throw error;
-        await delay(Math.min(200, 25 * (attempt + 1)));
-      }
-    }
-  } finally {
-    if (handle) await handle.close().catch(() => {});
-    if (created) await fs.rm(temp, { force: true }).catch(() => {});
-  }
-}
-
-function stateValuesEqual(left, right) {
-  if (Object.is(left, right))
-    return true;
-  try {
-    return JSON.stringify(left) === JSON.stringify(right);
-  } catch {
-    return false;
-  }
-}
-function mergeStateJob(baseJob, intendedJob, currentJob) {
-  const merged = structuredClone(currentJob || {});
-  const keys = new Set([
-    ...Object.keys(baseJob || {}),
-    ...Object.keys(intendedJob || {})
-  ]);
-  for (const key of keys) {
-    const baseHas = Object.prototype.hasOwnProperty.call(baseJob || {}, key);
-    const intendedHas = Object.prototype.hasOwnProperty.call(intendedJob || {}, key);
-    const currentHas = Object.prototype.hasOwnProperty.call(currentJob || {}, key);
-    const intendedChanged = baseHas !== intendedHas || !stateValuesEqual(baseJob?.[key], intendedJob?.[key]);
-    if (!intendedChanged)
-      continue;
-    const currentChanged = baseHas !== currentHas || !stateValuesEqual(baseJob?.[key], currentJob?.[key]);
-    const sameResult = intendedHas === currentHas && stateValuesEqual(intendedJob?.[key], currentJob?.[key]);
-    if (currentChanged && !sameResult)
-      continue;
-    if (intendedHas)
-      merged[key] = structuredClone(intendedJob[key]);
-    else
-      delete merged[key];
-  }
-  return merged;
-}
-function mergeStateJobs(baseJobs, intendedJobs, currentJobs) {
-  const byID = (jobs) => new Map((jobs || []).filter((job) => job?.id).map((job) => [job.id, job]));
-  const base = byID(baseJobs);
-  const intended = byID(intendedJobs);
-  const current = byID(currentJobs);
-  const merged = [];
-  for (const currentJob of currentJobs || []) {
-    const id = currentJob?.id;
-    if (!id || !base.has(id)) {
-      merged.push(structuredClone(currentJob));
-      continue;
-    }
-    const baseJob = base.get(id);
-    const intendedJob = intended.get(id);
-    if (!intendedJob) {
-      if (!stateValuesEqual(baseJob, currentJob))
-        merged.push(structuredClone(currentJob));
-      continue;
-    }
-    merged.push(mergeStateJob(baseJob, intendedJob, currentJob));
-  }
-  for (const intendedJob of intendedJobs || []) {
-    const id = intendedJob?.id;
-    if (!id || base.has(id) || current.has(id))
-      continue;
-    merged.push(structuredClone(intendedJob));
-  }
-  return merged;
-}
-async function writeState(directory, sessionID, state, { admission, expectedReservation, expectedJobs, replaceName, newJobID } = {}) {
-  return withStateWriteLock(directory, sessionID, async () => {
-    const target = statePath(directory, sessionID);
-    await assertStatePathSafe(directory, target);
-    const current = await readStateFile(directory, sessionID);
-    const baseline = state?.[STATE_BASELINE];
-    // User commands use a precise compare-and-swap, rather than reporting
-    // success when a merge silently ignores a conflicting field change.
-    if (expectedJobs !== undefined || replaceName !== undefined || newJobID !== undefined) {
-      if (!Array.isArray(baseline)) return false;
-      for (const id of expectedJobs || []) {
-        const before=baseline.find(job=>job.id===id);
-        const live=current.jobs.find(job=>job.id===id);
-        if (!before || !live || !stateValuesEqual(before,live)) return false;
-      }
-      if (replaceName !== undefined) {
-        const named=rows=>rows.filter(job=>(job.name||"default")===replaceName);
-        if (!stateValuesEqual(named(baseline),named(current.jobs)) ||
-            named(current.jobs).some(job=>job.v2Run)) return false;
-      }
-      if (newJobID!==undefined && (baseline.some(job=>job.id===newJobID) ||
-          current.jobs.some(job=>job.id===newJobID))) return false;
-    }
-    // The preflight checkpoint is a compare-and-swap on this reserved job.
-    // Never persist preparation results over a concurrent pause/edit/stop.
-    if (expectedReservation) {
-      const before = baseline?.filter(job => job?.id === expectedReservation.jobID) || [];
-      const live = current.jobs.filter(job => job?.id === expectedReservation.jobID);
-      if (before.length !== 1 || live.length !== 1 ||
-          live[0].v2Run?.id !== expectedReservation.runID ||
-          !stateValuesEqual(before[0], live[0])) return false;
-    }
-    if (admission) {
-      // Claim the durable session reservation inside the existing process lock.
-      // Ordinary merge semantics alone can silently discard a competing marker.
-      const matches = (rows) => (rows || []).filter(job => job?.id === admission.jobID);
-      const before = matches(baseline), live = matches(current.jobs), intended = matches(state.jobs);
-      if (!Array.isArray(baseline) || before.length !== 1 || live.length !== 1 || intended.length !== 1
-        || (current.jobs || []).some(job => job?.v2Run)
-        || !stateValuesEqual(before[0], live[0])
-        || intended[0].v2Run?.id !== admission.runID) return false;
-    }
-    let jobs = structuredClone(state.jobs || []);
-    if (Array.isArray(baseline)) {
-      jobs = mergeStateJobs(baseline, jobs, current.jobs || []);
-    }
-    if (admission && (jobs.filter(job => job?.v2Run).length !== 1 ||
-      !jobs.some(job => job?.id === admission.jobID && job.v2Run?.id === admission.runID))) return false;
-    assertStoredLoopJobs(jobs);
-    const payload = JSON.stringify({ version: 4, jobs }, null, 2);
-    if (Buffer.byteLength(payload,"utf8")>MAX_LOOP_SHARD_BYTES) throw new Error("Loop state exceeds 8 MB; existing state was not replaced.");
-    await writeFileAtomically(target, payload);
-    state.jobs = structuredClone(jobs);
-    if (Array.isArray(baseline))
-      state[STATE_BASELINE] = structuredClone(jobs);
-    return true;
-  });
-}
-async function removeState(directory, sessionID) {
-  await withStateWriteLock(directory, sessionID, async () => {
-    const target = statePath(directory, sessionID);
-    await assertStatePathSafe(directory, target);
-    try {
-      await fs.unlink(target);
-    } catch (error) {
-      if (error?.code !== "ENOENT")
-        throw error;
-    }
-  });
-}
-var STATE_DIR = ".opencode/opencode-loop", STATE_IGNORE_FILE = ".gitignore", STATE_IGNORE_CONTENT = `# OpenCode Loop runtime state and logs; do not commit this directory.
-*
-`, STATE_BASELINE, stateWriteLocks, STATE_PROCESS_LOCK_TIMEOUT_MS = 5000, STATE_PROCESS_LOCK_POLL_MS = 20;
-var init_state = __esm(() => {
-  STATE_BASELINE = Symbol("opencode-loop-state-baseline");
-  stateWriteLocks = new Map;
-});
-
 // src/source/core/process.js
 import { promises as fs2 } from "fs";
 import path4 from "path";
@@ -1142,161 +1153,149 @@ async function appendLoopLog(directory, line, extra = {}) {
 `);
   } catch {}
 }
-async function readSmallTextFile(filePath, maxBytes = 120_000) {
-  if(!Number.isSafeInteger(maxBytes)||maxBytes<0) return "";
+async function readSmallTextFile(filePath, maxBytes = 120000) {
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 0)
+    return "";
   let handle;
   try {
-    const info=await fs2.stat(filePath);
-    if(!info.isFile()||info.size>maxBytes)return "";
-    handle=await fs2.open(filePath,"r");
-    const opened=await handle.stat();
-    if(!opened.isFile()||opened.size>maxBytes||opened.dev!==info.dev||opened.ino!==info.ino)return "";
-    const bytes=Buffer.alloc(Math.min(maxBytes+1,opened.size+1));
-    let offset=0;
-    while(offset<bytes.length) {
-      const {bytesRead}=await handle.read(bytes,offset,bytes.length-offset,offset);
-      if(!bytesRead)break;
-      offset+=bytesRead;
+    const info = await fs2.stat(filePath);
+    if (!info.isFile() || info.size > maxBytes)
+      return "";
+    handle = await fs2.open(filePath, "r");
+    const opened = await handle.stat();
+    if (!opened.isFile() || opened.size > maxBytes || opened.dev !== info.dev || opened.ino !== info.ino)
+      return "";
+    const bytes = Buffer.alloc(Math.min(maxBytes + 1, opened.size + 1));
+    let offset = 0;
+    while (offset < bytes.length) {
+      const { bytesRead } = await handle.read(bytes, offset, bytes.length - offset, offset);
+      if (!bytesRead)
+        break;
+      offset += bytesRead;
     }
-    if(offset!==opened.size || (await handle.stat()).size!==opened.size) return "";
-    return bytes.subarray(0,offset).toString("utf8");
-  } catch {return "";}
-  finally {if(handle)await handle.close().catch(()=>{});}
-}
-
-// A long-running Loop log is not an empty log once it exceeds the read limit.
-// Read a fixed tail window, discard incomplete JSONL records and cap the
-// display separately so a diagnostic cannot inject megabytes into a session.
-async function readLoopLogTail(filePath, lineLimit=60, filter=()=>true) {
-  let handle;
-  try {
-    const before=await fs2.lstat(filePath);
-    if (!before.isFile() || before.isSymbolicLink()) return "Loop log unavailable: not a regular file.";
-    handle=await fs2.open(filePath,"r");
-    const info=await handle.stat();
-    if (!info.isFile() || info.dev!==before.dev || info.ino!==before.ino) return "Loop log changed during open; retry.";
-    const start=Math.max(0,info.size-2_000_000);
-    const bytes=Buffer.alloc(info.size-start);
-    let offset=0;
-    while(offset<bytes.length) {
-      const {bytesRead}=await handle.read(bytes,offset,bytes.length-offset,start+offset);
-      if(!bytesRead)break;
-      offset+=bytesRead;
-    }
-    if(offset!==bytes.length) return "Loop log changed during reading; retry.";
-    const raw=bytes.toString("utf8");
-    let lines=raw.split(/\r?\n/);
-    if(start>0) lines.shift();
-    if(!raw.endsWith("\n")) lines.pop();
-    lines=lines.filter(line=>line.trim()&&filter(line)).slice(-lineLimit);
-    const kept=[];
-    let length=0;
-    for(let i=lines.length-1;i>=0;i--) {
-      const line=lines[i];
-      if(length+line.length+1>64_000) break;
-      kept.unshift(line);
-      length+=line.length+1;
-    }
-    if(!kept.length) return lines.length?"Latest Loop log record exceeds display limit.":start>0?"No complete matching records in the last 2 MB of Loop log.":"No Loop log entries.";
-    return (kept.length<lines.length?"[Older log records omitted]\n":"")+kept.join("\n");
-  } catch(error) {
-    return error?.code==="ENOENT"?"No Loop log found.":"Loop log unavailable; inspect the log file.";
-  } finally {if(handle)await handle.close().catch(()=>{});}
-}
-
-// A noisy command must not allocate an unbounded buffer in the host.
-// Preserve complete output up to 16 MiB per stream; a truncated result
-// cannot be used as successful verification or a complete Git patch.
-// Own a separate process group on POSIX. Shell close alone does not prove
-// that the configured command's descendants have stopped.
-function stopLoopChildTree(child) {
-  const pid = child.pid;
-  if (!Number.isSafeInteger(pid) || pid <= 0) return Promise.resolve();
-  const fallback = () => { try { child.kill("SIGKILL"); } catch {} };
-  if (process.platform !== "win32") {
-    let uncertain;
-    try { process.kill(-pid, "SIGTERM"); }
-    catch (error) {
-      if (error?.code === "ESRCH") return Promise.resolve();
-      uncertain = true;
-      try { child.kill("SIGTERM"); } catch {}
-    }
-    return new Promise(resolve => {
-      // Do not cancel escalation when the parent exits first.
-      setTimeout(() => {
-        try { process.kill(-pid, "SIGKILL"); }
-        catch (error) {
-          if (error?.code !== "ESRCH") { uncertain = true; fallback(); }
-        }
-        resolve(uncertain ? "Loop process-group cleanup could not be confirmed." : undefined);
-      }, 1000);
-    });
+    if (offset !== opened.size || (await handle.stat()).size !== opened.size)
+      return "";
+    return bytes.subarray(0, offset).toString("utf8");
+  } catch {
+    return "";
+  } finally {
+    if (handle)
+      await handle.close().catch(() => {});
   }
-  // Match the native shell host's bounded Windows tree cleanup. A failed
-  // taskkill is not proof that all descendants exited.
-  return new Promise(resolve => {
-    let killer, watchdog, finished = false;
-    const finish = confirmed => {
-      if (finished) return;
-      finished = true;
-      clearTimeout(watchdog);
-      if (!confirmed) fallback();
-      setTimeout(() => resolve(confirmed ? undefined : "Loop process-tree cleanup could not be confirmed."), 300);
-    };
-    try {
-      killer = spawn2("taskkill", ["/PID", String(pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" });
-      watchdog = setTimeout(() => {
-        try { killer.kill(); } catch {}
-        finish(false);
-      }, 5000);
-      killer.once("error", () => finish(false));
-      killer.once("close", code => finish(code === 0));
-    } catch { finish(false); }
-  });
 }
-
-async function collectLoopChild(command,args,cwd,timeoutMs,shell) {
+async function readLoopLogTail(filePath, lineLimit = 60, filter = () => true) {
+  let handle;
+  try {
+    const before = await fs2.lstat(filePath);
+    if (!before.isFile() || before.isSymbolicLink())
+      return "Loop log unavailable: not a regular file.";
+    handle = await fs2.open(filePath, "r");
+    const info = await handle.stat();
+    if (!info.isFile() || info.dev !== before.dev || info.ino !== before.ino)
+      return "Loop log changed during open; retry.";
+    const start = Math.max(0, info.size - 2000000);
+    const bytes = Buffer.alloc(info.size - start);
+    let offset = 0;
+    while (offset < bytes.length) {
+      const { bytesRead } = await handle.read(bytes, offset, bytes.length - offset, start + offset);
+      if (!bytesRead)
+        break;
+      offset += bytesRead;
+    }
+    if (offset !== bytes.length)
+      return "Loop log changed during reading; retry.";
+    const raw = bytes.toString("utf8");
+    let lines = raw.split(/\r?\n/);
+    if (start > 0)
+      lines.shift();
+    if (!raw.endsWith(`
+`))
+      lines.pop();
+    lines = lines.filter((line) => line.trim() && filter(line)).slice(-lineLimit);
+    const kept = [];
+    let length = 0;
+    for (let i = lines.length - 1;i >= 0; i--) {
+      const line = lines[i];
+      if (length + line.length + 1 > 64000)
+        break;
+      kept.unshift(line);
+      length += line.length + 1;
+    }
+    if (!kept.length)
+      return lines.length ? "Latest Loop log record exceeds display limit." : start > 0 ? "No complete matching records in the last 2 MB of Loop log." : "No Loop log entries.";
+    return (kept.length < lines.length ? `[Older log records omitted]
+` : "") + kept.join(`
+`);
+  } catch (error) {
+    return error?.code === "ENOENT" ? "No Loop log found." : "Loop log unavailable; inspect the log file.";
+  } finally {
+    if (handle)
+      await handle.close().catch(() => {});
+  }
+}
+async function collectLoopChild(command, args, cwd, timeoutMs, shell) {
   return await new Promise((resolve) => {
-    const child = spawn2(command,args,{cwd,shell,windowsHide:true,detached:process.platform!=="win32",stdio:["ignore","pipe","pipe"]});
-    const limit=16*1024*1024;
-    const stdout=[],stderr=[];
-    let outBytes=0,errBytes=0,timedOut=false,outputTruncated=false,spawnError;
-    let termination;
-    const capture=(chunks,data,used)=>{
-      const bytes=Buffer.isBuffer(data)?data:Buffer.from(data);
-      const remaining=Math.max(0,limit-used);
-      if(bytes.length>remaining)outputTruncated=true;
-      if(remaining)chunks.push(bytes.length>remaining?Buffer.from(bytes.subarray(0,remaining)):bytes);
-      return used+Math.min(remaining,bytes.length);
+    const child = spawn2(command, args, { cwd, shell, windowsHide: true });
+    const limit = 16 * 1024 * 1024;
+    const stdout = [], stderr = [];
+    let outBytes = 0, errBytes = 0, timedOut = false, outputTruncated = false, spawnError;
+    let escalation;
+    const capture = (chunks, data, used) => {
+      const bytes = Buffer.isBuffer(data) ? data : Buffer.from(data);
+      const remaining = Math.max(0, limit - used);
+      if (bytes.length > remaining)
+        outputTruncated = true;
+      if (remaining)
+        chunks.push(bytes.length > remaining ? Buffer.from(bytes.subarray(0, remaining)) : bytes);
+      return used + Math.min(remaining, bytes.length);
     };
-    const timeout=Number.isFinite(timeoutMs)&&timeoutMs>0?Math.min(timeoutMs,2147483647):120000;
-    const timer=setTimeout(()=>{
-      timedOut=true;
-      termination=stopLoopChildTree(child);
-    },timeout);
-    child.stdout?.on("data",data=>{outBytes=capture(stdout,data,outBytes);});
-    child.stderr?.on("data",data=>{errBytes=capture(stderr,data,errBytes);});
-    child.on("error",error=>{spawnError=String(error);});
-    child.once("close",async code=>{
+    const timeout = Number.isFinite(timeoutMs) && timeoutMs > 0 ? Math.min(timeoutMs, 2147483647) : 120000;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try {
+        child.kill("SIGTERM");
+      } catch {}
+      escalation = setTimeout(() => {
+        try {
+          child.kill("SIGKILL");
+        } catch {}
+      }, 2000);
+    }, timeout);
+    child.stdout?.on("data", (data) => {
+      outBytes = capture(stdout, data, outBytes);
+    });
+    child.stderr?.on("data", (data) => {
+      errBytes = capture(stderr, data, errBytes);
+    });
+    child.on("error", (error) => {
+      spawnError = String(error);
+    });
+    child.once("close", (code) => {
       clearTimeout(timer);
-      // The timeout remains failed evidence even if the shell exits 0.
-      const cleanupDiagnostic=await termination;
-      const diagnostics=[Buffer.concat(stderr).toString("utf8"),spawnError,cleanupDiagnostic,
-        outputTruncated?"Loop output exceeded the 16 MiB per-stream capture limit.":undefined,
-        timedOut?"Loop child process exceeded its timeout.":undefined].filter(Boolean).join("\n");
-      resolve({code:timedOut?124:outputTruncated?125:spawnError?-1:(code??-1),
-        stdout:Buffer.concat(stdout).toString("utf8"),stderr:diagnostics,timedOut,outputTruncated});
+      clearTimeout(escalation);
+      const diagnostics = [
+        Buffer.concat(stderr).toString("utf8"),
+        spawnError,
+        outputTruncated ? "Loop output exceeded the 16 MiB per-stream capture limit." : undefined,
+        timedOut ? "Loop child process exceeded its timeout." : undefined
+      ].filter(Boolean).join(`
+`);
+      resolve({
+        code: timedOut ? 124 : outputTruncated ? 125 : spawnError ? -1 : code ?? -1,
+        stdout: Buffer.concat(stdout).toString("utf8"),
+        stderr: diagnostics,
+        timedOut,
+        outputTruncated
+      });
     });
   });
 }
-
-async function runProcess(command,args,cwd,timeoutMs=60000) {
-  return collectLoopChild(command,args,cwd,timeoutMs,false);
+async function runProcess(command, args, cwd, timeoutMs = 60000) {
+  return collectLoopChild(command, args, cwd, timeoutMs, false);
 }
-async function runShellCommand(command,cwd,timeoutMs=120000) {
-  return collectLoopChild(command,[],cwd,timeoutMs,true);
+async function runShellCommand(command, cwd, timeoutMs = 120000) {
+  return collectLoopChild(command, [], cwd, timeoutMs, true);
 }
-
 var init_process = __esm(() => {
   init_state();
 });
@@ -1404,6 +1403,11 @@ var init_goal_runtime = __esm(() => {
 });
 
 // src/source/runtime/job-workspace.js
+var exports_job_workspace = {};
+__export(exports_job_workspace, {
+  dangerousShell: () => dangerousShell,
+  createJobWorkspaceRuntime: () => createJobWorkspaceRuntime
+});
 import { promises as fs3 } from "fs";
 import path6 from "path";
 function requireFunction(value, name) {
@@ -1556,56 +1560,76 @@ ${text.trim().slice(0, 20000)}`);
     return await walk(directory);
   }
   async function createCheckpoint(directory, sessionID, job, client, isCurrent = () => true) {
-    if (!job.checkpointOnly && !job.gitCheckpoint) return "not-requested";
-    // Keep the existing opt-in checkpoint scope, but never report success
-    // for a failed git operation or start another phase after ownership changes.
+    if (!job.checkpointOnly && !job.gitCheckpoint)
+      return "not-requested";
     const fail = async (phase, code) => {
       job.lastCheckpointError = phase + " (exit " + code + ")";
-      await appendLoopLog(directory,"checkpoint-failed",{sessionID,jobID:job.id,phase,code}).catch(()=>{});
-      await toast(client,"Loop checkpoint failed: "+phase,"warning");
+      await appendLoopLog2(directory, "checkpoint-failed", { sessionID, jobID: job.id, phase, code }).catch(() => {});
+      await toast(client, "Loop checkpoint failed: " + phase, "warning");
       return "failed";
     };
     const valid = async () => Boolean(await isCurrent());
-    if (!await valid()) return "review";
-    const inRepo = await runProcess2("git",["rev-parse","--is-inside-work-tree"],directory,10000);
-    if (!await valid()) return "review";
-    if (inRepo.code!==0) return fail("repository",inRepo.code);
-    const status = await runProcess2("git",["status","--short"],directory,30000);
-    if (!await valid()) return "review";
-    if (status.code!==0) return fail("status",status.code);
-    if (!status.stdout.trim()) { delete job.lastCheckpointError; return "clean"; }
-    const diff = await runProcess2("git",["diff","--binary"],directory,120000);
-    if (!await valid()) return "review";
-    if (diff.code!==0) return fail("diff",diff.code);
-    const staged = await runProcess2("git",["diff","--cached","--binary"],directory,120000);
-    if (!await valid()) return "review";
-    if (staged.code!==0) return fail("staged-diff",staged.code);
-    const timestamp = new Date().toISOString().replace(/[:.]/g,"-");
-    const checkpointDir = path6.join(stateDir(directory),"checkpoints",safeID(sessionID));
+    if (!await valid())
+      return "review";
+    const inRepo = await runProcess2("git", ["rev-parse", "--is-inside-work-tree"], directory, 1e4);
+    if (!await valid())
+      return "review";
+    if (inRepo.code !== 0)
+      return fail("repository", inRepo.code);
+    const status = await runProcess2("git", ["status", "--short"], directory, 30000);
+    if (!await valid())
+      return "review";
+    if (status.code !== 0)
+      return fail("status", status.code);
+    if (!status.stdout.trim()) {
+      delete job.lastCheckpointError;
+      return "clean";
+    }
+    const diff = await runProcess2("git", ["diff", "--binary"], directory, 120000);
+    if (!await valid())
+      return "review";
+    if (diff.code !== 0)
+      return fail("diff", diff.code);
+    const staged = await runProcess2("git", ["diff", "--cached", "--binary"], directory, 120000);
+    if (!await valid())
+      return "review";
+    if (staged.code !== 0)
+      return fail("staged-diff", staged.code);
+    const timestamp = new Date().toISOString().replace(/[:.]/g, "-");
+    const checkpointDir = path6.join(stateDir(directory), "checkpoints", safeID(sessionID));
     await ensureStateDir(directory);
     await ensureDir(checkpointDir);
-    if (!await valid()) return "review";
-    const prefix = timestamp+"-"+safeID(job.name||job.id)+"-"+Math.random().toString(36).slice(2,10);
+    if (!await valid())
+      return "review";
+    const prefix = timestamp + "-" + safeID(job.name || job.id) + "-" + Math.random().toString(36).slice(2, 10);
     try {
-      await fs3.writeFile(path6.join(checkpointDir,prefix+".status.txt"),status.stdout+status.stderr,{flag:"wx",mode:0o600});
-      if (!await valid()) return "review";
-      await fs3.writeFile(path6.join(checkpointDir,prefix+".patch"),diff.stdout+"\n"+staged.stdout,{flag:"wx",mode:0o600});
-    } catch(error) { return fail("write",String(error?.code||"unknown")); }
-    if (!await valid()) return "review";
+      await fs3.writeFile(path6.join(checkpointDir, prefix + ".status.txt"), status.stdout + status.stderr, { flag: "wx", mode: 384 });
+      if (!await valid())
+        return "review";
+      await fs3.writeFile(path6.join(checkpointDir, prefix + ".patch"), diff.stdout + `
+` + staged.stdout, { flag: "wx", mode: 384 });
+    } catch (error) {
+      return fail("write", String(error?.code || "unknown"));
+    }
+    if (!await valid())
+      return "review";
     if (job.gitCheckpoint) {
-      const added=await runProcess2("git",["add","-A"],directory,120000);
-      if (!await valid()) return "review";
-      if (added.code!==0) return fail("add",added.code);
-      const committed=await runProcess2("git",["commit","-m","chore: opencode loop checkpoint "+timestamp],directory,120000);
-      if (!await valid()) return "review";
-      if (committed.code!==0) return fail("commit",committed.code);
+      const added = await runProcess2("git", ["add", "-A"], directory, 120000);
+      if (!await valid())
+        return "review";
+      if (added.code !== 0)
+        return fail("add", added.code);
+      const committed = await runProcess2("git", ["commit", "-m", "chore: opencode loop checkpoint " + timestamp], directory, 120000);
+      if (!await valid())
+        return "review";
+      if (committed.code !== 0)
+        return fail("commit", committed.code);
     }
     delete job.lastCheckpointError;
-    job.lastCheckpointAt=Date.now();
-    await toast(client,"Loop checkpoint saved: "+prefix,"success");
+    job.lastCheckpointAt = Date.now();
+    await toast(client, "Loop checkpoint saved: " + prefix, "success");
     return "saved";
   }
-
   return {
     buildPrompt,
     ensureBranch,
@@ -1624,35 +1648,37 @@ var init_job_workspace = __esm(() => {
 });
 
 // src/source/opencode2/native-plugin.js
-import path11 from "path";
+import path13 from "path";
 
 // src/source/opencode2/session-location.js
 import path from "path";
-// Bound the wait, not the host operation: a non-cooperative server may
-// still answer later, but that response cannot authorize this attempt.
 async function readNativeSessionWithin(getSession, sessionID, signals = []) {
-  if (signals.some(signal=>signal?.aborted)) throw new Error("Session lookup cancelled");
+  if (signals.some((signal) => signal?.aborted))
+    throw new Error("Session lookup cancelled");
   let timer;
   let rejectWait;
-  const cancelled = new Promise((_,reject)=>{
-    rejectWait=reject;
-    timer=setTimeout(()=>reject(new Error("Session lookup timed out")),5000);
+  const cancelled = new Promise((_, reject) => {
+    rejectWait = reject;
+    timer = setTimeout(() => reject(new Error("Session lookup timed out")), 5000);
   });
-  const abort=()=>rejectWait(new Error("Session lookup cancelled"));
-  for (const signal of signals) signal?.addEventListener("abort",abort,{once:true});
+  const abort = () => rejectWait(new Error("Session lookup cancelled"));
+  for (const signal of signals)
+    signal?.addEventListener("abort", abort, { once: true });
   try {
-    const session=await Promise.race([cancelled,Promise.resolve().then(()=>{
-      if (signals.some(signal=>signal?.aborted)) throw new Error("Session lookup cancelled");
-      return getSession({sessionID});
+    const session = await Promise.race([cancelled, Promise.resolve().then(() => {
+      if (signals.some((signal) => signal?.aborted))
+        throw new Error("Session lookup cancelled");
+      return getSession({ sessionID });
     })]);
-    if (signals.some(signal=>signal?.aborted)) throw new Error("Session lookup cancelled");
+    if (signals.some((signal) => signal?.aborted))
+      throw new Error("Session lookup cancelled");
     return session;
   } finally {
     clearTimeout(timer);
-    for (const signal of signals) signal?.removeEventListener("abort",abort);
+    for (const signal of signals)
+      signal?.removeEventListener("abort", abort);
   }
 }
-
 function createNativeSessionLocationGuard({ directory, workspaceID, getSession, signals = [] }) {
   const expected = path.resolve(directory);
   return async (sessionID) => {
@@ -1677,7 +1703,7 @@ import { randomUUID } from "crypto";
 function createNativeShellHost({ directory, onTerminal, onError = () => {} } = {}) {
   if (!directory || typeof onTerminal !== "function")
     throw new TypeError("Native shell requires directory and onTerminal");
-  const tasks = new Set();
+  const tasks = new Set;
   let uncertainTermination = false;
   let disposed = false;
   let disposal;
@@ -1695,30 +1721,37 @@ function createNativeShellHost({ directory, onTerminal, onError = () => {} } = {
     const pid = task.child.pid;
     task.termination = new Promise((resolve) => {
       if (process.platform === "win32") {
-        // A failed or stalled taskkill does not establish process-tree exit.
-        // Bound the helper and retain the reservation on uncertain termination.
         let killer, timer, finished = false;
         const finish = (confirmed, error) => {
-          if (finished) return;
+          if (finished)
+            return;
           finished = true;
           clearTimeout(timer);
           if (!confirmed) {
             task.terminationUncertain = true;
             uncertainTermination = true;
-            if (error) report(error);
-            try { if (!task.settled) task.child.kill(); } catch {}
+            if (error)
+              report(error);
+            try {
+              if (!task.settled)
+                task.child.kill();
+            } catch {}
           }
           resolve();
         };
         try {
           killer = spawn("taskkill", ["/pid", String(pid), "/t", "/f"], { windowsHide: true, stdio: "ignore" });
           timer = setTimeout(() => {
-            try { killer.kill(); } catch {}
+            try {
+              killer.kill();
+            } catch {}
             finish(false, new Error("Native shell taskkill timed out; reservation retained"));
           }, 5000);
-          killer.once("error", error => finish(false, error));
-          killer.once("close", code => finish(code === 0, code === 0 ? undefined : new Error("Native shell taskkill did not confirm tree exit")));
-        } catch (error) { finish(false, error); }
+          killer.once("error", (error) => finish(false, error));
+          killer.once("close", (code) => finish(code === 0, code === 0 ? undefined : new Error("Native shell taskkill did not confirm tree exit")));
+        } catch (error) {
+          finish(false, error);
+        }
       } else {
         try {
           process.kill(-pid, "SIGTERM");
@@ -1728,7 +1761,9 @@ function createNativeShellHost({ directory, onTerminal, onError = () => {} } = {
           } catch {}
         }
         setTimeout(() => {
-          try { process.kill(-pid, "SIGKILL") } catch (error) {
+          try {
+            process.kill(-pid, "SIGKILL");
+          } catch (error) {
             if (error?.code !== "ESRCH") {
               task.terminationUncertain = true;
               uncertainTermination = true;
@@ -1782,10 +1817,9 @@ function createNativeShellHost({ directory, onTerminal, onError = () => {} } = {
         stderr: task.stderr
       };
       task.resolve(event);
-      if (task.terminationUncertain || (task.spawnError && child.pid)) {
+      if (task.terminationUncertain || task.spawnError && child.pid) {
         uncertainTermination = true;
-        // An observed close is not confirmed process-tree exit.
-        Promise.resolve().then(() => onTerminal({...event, action:"uncertain"})).catch(report);
+        Promise.resolve().then(() => onTerminal({ ...event, action: "uncertain" })).catch(report);
       } else {
         Promise.resolve().then(() => onTerminal(event)).catch(report);
       }
@@ -1810,9 +1844,12 @@ function createNativeShellHost({ directory, onTerminal, onError = () => {} } = {
     let timer;
     disposal = Promise.race([
       Promise.allSettled(active.map((task) => task.closed)).then(() => {
-        if (uncertainTermination || active.some(task=>task.terminationUncertain)) throw new Error("Native shell cleanup could not confirm process-tree exit; reservations retained");
+        if (uncertainTermination || active.some((task) => task.terminationUncertain))
+          throw new Error("Native shell cleanup could not confirm process-tree exit; reservations retained");
       }),
-      new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("Native shell cleanup incomplete; unresolved reservations retained")), 10000); }),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error("Native shell cleanup incomplete; unresolved reservations retained")), 1e4);
+      })
     ]).finally(() => clearTimeout(timer));
     return disposal;
   }
@@ -1820,14 +1857,17 @@ function createNativeShellHost({ directory, onTerminal, onError = () => {} } = {
 }
 
 // src/source/opencode2/native-runtime.js
+import { hostname as loopOwnerHostname } from "os";
 import { randomUUID as randomUUID2 } from "crypto";
+import path9 from "path";
 
 // src/source/opencode2/native-companion.js
+init_state();
 import { createHash } from "crypto";
-import { lstat, readFile } from "fs/promises";
-import path2 from "path";
+import { lstat } from "fs/promises";
+import path3 from "path";
 async function readCompanionWithDeadline(request) {
-  const controller = new AbortController();
+  const controller = new AbortController;
   let timer;
   const deadline = new Promise((_, reject) => {
     timer = setTimeout(() => {
@@ -1842,29 +1882,29 @@ async function readCompanionWithDeadline(request) {
   }
 }
 async function nativeGoalReservesSession(directory, sessionID) {
-  try { return await readCompanionWithDeadline(() => readGoalShardReservation(directory, sessionID)); }
-  catch { return true; }
+  try {
+    return await readCompanionWithDeadline(() => readGoalShardReservation(directory, sessionID));
+  } catch {
+    return true;
+  }
 }
-
 async function readGoalShardReservation(directory, sessionID) {
   const shard = createHash("sha256").update(sessionID).digest("hex").slice(0, 32);
-  const root = path2.resolve(directory);
+  const root = path3.resolve(directory);
   const parts = [".opencode", "goals", `${shard}.json`];
   let file = root;
-  let observedShard=false;
+  let observedShard = false;
   try {
     for (const [index, part] of parts.entries()) {
-      file = path2.join(file, part);
+      file = path3.join(file, part);
       const info = await lstat(file);
-      if (info.isSymbolicLink() || (index < 2 ? !info.isDirectory() : !info.isFile() || info.size > 16*1024*1024))
+      if (info.isSymbolicLink() || (index < 2 ? !info.isDirectory() : !info.isFile() || info.size > 16 * 1024 * 1024))
         return true;
     }
-    // Match GoalX's current storage limit. An unreadable, replaced or
-    // malformed record is unknown ownership, never an available session.
-    observedShard=true;
-    const bytes=await readLoopShardBytes(file,16*1024*1024);
-    await assertStatePathSafe(directory,file);
-    const goal=JSON.parse(new TextDecoder("utf-8",{fatal:true}).decode(bytes));
+    observedShard = true;
+    const bytes = await readLoopShardBytes(file, 16 * 1024 * 1024);
+    await assertStatePathSafe(directory, file);
+    const goal = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
     if (goal?.schemaVersion !== 1 || goal?.sessionID !== sessionID || (typeof goal?.id !== "string" || !goal.id.trim()))
       return true;
     return !["completed", "cleared"].includes(goal.status);
@@ -1909,11 +1949,10 @@ async function nativeOpenCodeGoalReservesSession(ctx, sessionID) {
   if (typeof ctx?.rpc !== "function")
     return true;
   try {
-    const goal = await readCompanionWithDeadline(signal => ctx.rpc(nativeGoalRPC).get({ sessionID }, { signal }));
+    const goal = await readCompanionWithDeadline((signal) => ctx.rpc(nativeGoalRPC).get({ sessionID }, { signal }));
     if (goal === null)
       return false;
-    if (!goal || typeof goal !== "object" || Array.isArray(goal) ||
-        (goal.sessionID !== undefined && goal.sessionID !== sessionID))
+    if (!goal || typeof goal !== "object" || Array.isArray(goal) || goal.sessionID !== undefined && goal.sessionID !== sessionID)
       return true;
     // Active/paused/unknown states reserve the session. A bare "complete"
     // flag is not sufficient: require the public Goal.State shape used by
@@ -1936,9 +1975,7 @@ async function nativeOpenCodeGoalReservesSession(ctx, sessionID) {
     try {
       const response = await readCompanionWithDeadline(() => ctx.plugin.list());
       const plugins = Array.isArray(response) ? response : response?.data;
-      if (response?.error || response?.data?.error || !Array.isArray(plugins) ||
-        plugins.some(plugin => !plugin || typeof plugin !== "object" || Array.isArray(plugin) ||
-          (typeof plugin.id !== "string" && typeof plugin.source?.target !== "string")))
+      if (response?.error || response?.data?.error || !Array.isArray(plugins) || plugins.some((plugin) => !plugin || typeof plugin !== "object" || Array.isArray(plugin) || typeof plugin.id !== "string" && typeof plugin.source?.target !== "string"))
         return true;
       return plugins.some((plugin) => plugin?.id === "opencode.goal");
     } catch {
@@ -1954,9 +1991,7 @@ async function byBraweGoalPluginInstalled(ctx) {
   try {
     const response = await readCompanionWithDeadline(() => ctx.plugin.list());
     const plugins = Array.isArray(response) ? response : response?.data;
-    if (response?.error || response?.data?.error || !Array.isArray(plugins) ||
-        plugins.some(plugin => !plugin || typeof plugin !== "object" || Array.isArray(plugin) ||
-          (typeof plugin.id !== "string" && typeof plugin.source?.target !== "string")))
+    if (response?.error || response?.data?.error || !Array.isArray(plugins) || plugins.some((plugin) => !plugin || typeof plugin !== "object" || Array.isArray(plugin) || typeof plugin.id !== "string" && typeof plugin.source?.target !== "string"))
       return true;
     return plugins.some((plugin) => plugin?.id === "@bybrawe/opencode-goal" || plugin?.source?.target === "@bybrawe/opencode-goal" || String(plugin?.source?.target || "").startsWith("@bybrawe/opencode-goal@"));
   } catch {
@@ -2170,31 +2205,241 @@ function parseOpenCode2LoopCommandText(value) {
 init_state();
 init_process();
 
-// src/source/opencode2/status.js
+// src/source/tui/format.js
 init_jobs();
-function dueAt(job, current) {
-  if (Number(job?.runNowRequestedAt || 0) > 0)
+
+// src/source/runtime/schedule-policy.js
+init_jobs();
+var TERMINAL_GOAL_STATUSES = new Set(["completed", "blocked", "cleared"]);
+function inferredScheduleMode(job) {
+  const explicit = String(job?.scheduleMode || "").toLowerCase();
+  if (["idle", "interval", "once", "watch"].includes(explicit))
+    return explicit;
+  if (job?.watchPaths?.length)
+    return "watch";
+  if (Number(job?.maxRuns || 0) === 1 && job?.immediate === false && Number(job?.intervalMs || 0) > 0)
+    return "once";
+  return Number(job?.intervalMs || 0) === 0 ? "idle" : "interval";
+}
+function jobRunnable(job) {
+  if (!job)
+    return false;
+  if (isGoalJob(job) && TERMINAL_GOAL_STATUSES.has(job.goalStatus))
+    return false;
+  if (!job.enabled || job.paused)
+    return false;
+  if (Number(job.maxRuns || 0) > 0 && Number(job.runCount || 0) >= Number(job.maxRuns || 0))
+    return false;
+  return true;
+}
+function jobDueAt(job, current = Date.now()) {
+  if (!jobRunnable(job))
+    return Infinity;
+  if (Number(job.runNowRequestedAt || 0) > 0)
     return current;
-  const intervalMs = Math.max(0, Number(job?.intervalMs || 0));
-  const lastRunAt = Number(job?.lastRunAt || 0);
+  const created = Date.parse(job.createdAt || "");
+  if (Number(job.maxRuntimeMs || 0) > 0 && Number.isFinite(created) && current - created >= Number(job.maxRuntimeMs || 0))
+    return current;
+  if (job.watchPaths?.length)
+    return job.watchTriggered === true ? current : Infinity;
+  const intervalMs = Number(job.intervalMs || 0);
   if (intervalMs === 0)
     return current;
-  if (lastRunAt > 0)
-    return lastRunAt + intervalMs;
-  if (job?.immediate === false) {
-    const createdAt = Date.parse(job?.createdAt || "");
-    return (Number.isFinite(createdAt) ? createdAt : current) + intervalMs;
+  const lastRunAt = Number(job.lastRunAt || 0);
+  if (!lastRunAt) {
+    if (job.immediate === false)
+      return (Number.isFinite(created) ? created : current) + intervalMs;
+    return current;
   }
-  return current;
+  return lastRunAt + intervalMs;
 }
+function scheduleDescription(job) {
+  const mode = inferredScheduleMode(job);
+  const intervalMs = Number(job?.intervalMs || 0);
+  if (mode === "idle")
+    return "every idle";
+  if (mode === "watch")
+    return `on watch: ${(job.watchPaths || []).join(", ")}`;
+  if (mode === "once")
+    return intervalMs > 0 ? `once after ${durationToText(intervalMs)}` : "once on next idle";
+  if (job?.immediate === false)
+    return `every ${durationToText(intervalMs)}, first after ${durationToText(intervalMs)}`;
+  return `every ${durationToText(intervalMs)}, starts on next idle`;
+}
+
+// src/source/tui/format.js
+var MAX_JOBS = 6;
+var MAX_NAME = 18;
+var OVERDUE_AFTER_MS = 30000;
+function truncate(value, max) {
+  const text = String(value ?? "").replace(/\s+/g, " ").trim();
+  return text.length <= max ? text : `${text.slice(0, Math.max(1, max - 1))}\u2026`;
+}
+function count(value) {
+  return Number.isFinite(Number(value)) && Number(value) > 0 ? Math.round(Number(value)) : 0;
+}
+function compactNumber(value) {
+  const n = Math.max(0, Number(value) || 0);
+  if (n < 1000)
+    return String(Math.round(n));
+  if (n < 1e6)
+    return `${(n / 1000).toFixed(n < 1e4 ? 1 : 0)}K`;
+  if (n < 1e9)
+    return `${(n / 1e6).toFixed(n < 1e7 ? 2 : 1)}M`;
+  return `${(n / 1e9).toFixed(2)}B`;
+}
+function jobName(job) {
+  return truncate(job?.name || job?.id || "job", MAX_NAME);
+}
+function failureReason(job) {
+  return truncate(job?.pauseReason || job?.lastFailureReason || "", 160);
+}
+function humanDuration(ms) {
+  const value = Math.max(0, Math.round(Number(ms) || 0));
+  if (value < 1000)
+    return `${value}ms`;
+  const seconds = Math.floor(value / 1000);
+  if (seconds < 60)
+    return `${seconds}s`;
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60)
+    return `${minutes}m`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 48)
+    return `${hours}h`;
+  return `${Math.floor(hours / 24)}d`;
+}
+function sidebarJobState(job, availability) {
+  if (job?.v2Run)
+    return job.stopRequested ? "stopping" : "reserved";
+  if (!jobRunnable(job?.paused ? { ...job, paused: false } : job))
+    return "stopped";
+  if (job?.paused)
+    return "paused";
+  if (!availability.streamAvailable)
+    return "waiting-stream";
+  if (availability.reserved)
+    return "waiting-reservation";
+  return "runnable";
+}
+function describeScheduleState(job, current, availability) {
+  const state = sidebarJobState(job, availability);
+  if (state === "stopping")
+    return "stopping; awaiting verified terminal";
+  if (state === "reserved") {
+    const phase = ["reserved", "preparing", "admitting"].includes(job.v2Run.phase) ? job.v2Run.phase : "unknown";
+    const detail = job.v2Run.status === "admitted" ? "admitted" : phase;
+    return "persisted reservation (" + detail + ")" + (job.v2Run.delivered === true ? "; delivery recorded" : "");
+  }
+  if (state === "waiting-stream")
+    return "scheduler unavailable";
+  if (state === "waiting-reservation")
+    return "waiting for session reservation";
+  if (state === "stopped")
+    return "stopped";
+  if (state === "paused")
+    return "paused";
+  if (Number(job?.runNowRequestedAt || 0) > 0)
+    return "due now; waiting for idle";
+  const mode = inferredScheduleMode(job);
+  const runnable = jobRunnable(job);
+  if (!runnable)
+    return "not runnable";
+  const dueAt = jobDueAt(job, current);
+  if (!Number.isFinite(dueAt))
+    return mode === "watch" ? "waiting for watched change" : "not scheduled";
+  if (dueAt <= current)
+    return mode === "idle" ? "waiting for idle" : "due; waiting for idle";
+  return `due in ${humanDuration(dueAt - current)}`;
+}
+function describeLastFinalization(job) {
+  if (typeof job?.lastFinalization !== "string")
+    return "";
+  const value = truncate(job.lastFinalization.replace(/[\u0000-\u001f\u007f-\u009f]/g, " "), 60);
+  return value ? "last result: " + value : "";
+}
+function describeJob(job, current, availability) {
+  const parts = [];
+  parts.push(truncate(scheduleDescription(job), 90));
+  const runnable = sidebarJobState(job, availability) === "runnable";
+  const dueAt = jobDueAt(job, current);
+  const overdueMs = runnable && Number.isFinite(dueAt) ? current - dueAt : Number.POSITIVE_INFINITY;
+  if (Number.isFinite(overdueMs) && overdueMs >= OVERDUE_AFTER_MS) {
+    parts.push(`! overdue ${humanDuration(overdueMs)}`);
+  }
+  parts.push(describeScheduleState(job, current, availability));
+  parts.push(`runs ${compactNumber(count(job?.runCount))}`);
+  parts.push(`fail ${compactNumber(count(job?.failureCount))}`);
+  const result = describeLastFinalization(job);
+  if (result)
+    parts.push(result);
+  if (job?.safe)
+    parts.push("safe");
+  if (job?.askNever)
+    parts.push("ask-never");
+  if (job?.noOverlap)
+    parts.push("no-overlap");
+  return parts.join(" \xB7 ");
+}
+function formatLoopSidebar(state, current = Date.now(), options = {}) {
+  const jobs = Array.isArray(state?.jobs) ? state.jobs.filter((job) => job && typeof job === "object") : [];
+  if (!jobs.length)
+    return `OpenCode Loop
+No loop jobs` + (options.liveReserved ? `
+Session reservation active` : "") + (options.streamAvailable === false ? `
+Scheduler unavailable` : "");
+  const availability = {
+    reserved: Boolean(options.liveReserved || jobs.some((job) => job.v2Run)),
+    streamAvailable: options.streamAvailable !== false
+  };
+  const states = jobs.map((job) => sidebarJobState(job, availability));
+  const countState = (...wanted) => states.filter((state2) => wanted.includes(state2)).length;
+  const summary = [`${jobs.length} job${jobs.length === 1 ? "" : "s"} \xB7 ${countState("runnable")} runnable`];
+  const reserved = countState("reserved", "stopping");
+  const waiting = countState("waiting-stream", "waiting-reservation");
+  const paused = countState("paused");
+  const stopped = countState("stopped");
+  if (reserved)
+    summary.push(`${reserved} reserved`);
+  else if (availability.reserved)
+    summary.push("session reserved");
+  if (waiting)
+    summary.push(`${waiting} waiting`);
+  if (paused)
+    summary.push(`${paused} paused`);
+  if (stopped)
+    summary.push(`${stopped} stopped`);
+  if (!availability.streamAvailable)
+    summary.push("scheduler unavailable");
+  const lines = ["OpenCode Loop", summary.join(" \xB7 ")];
+  for (const job of jobs.slice(0, MAX_JOBS)) {
+    const mark = isGoalJob(job) ? `goal:${truncate(goalStatusText(job) || "unknown", 20)}` : jobKindLabel(job);
+    lines.push(`${jobName(job)} \xB7 ${mark} \xB7 ${describeJob(job, current, availability)}`);
+  }
+  if (jobs.length > MAX_JOBS)
+    lines.push(`\u2026 +${jobs.length - MAX_JOBS} more`);
+  const failures = jobs.map((job) => [jobName(job), failureReason(job)]).filter(([, reason]) => reason);
+  for (const [name, reason] of failures.slice(0, 3))
+    lines.push(`! ${reason} (${truncate(name, MAX_NAME)})`);
+  if (failures.length > 3)
+    lines.push(`\u2026 +${failures.length - 3} more stop reason(s)`);
+  return lines.join(`
+`);
+}
+function jobKindLabel(job) {
+  return truncate(String(job?.kind || "prompt").toLowerCase(), 12);
+}
+
+// src/source/opencode2/status.js
+init_jobs();
 function formatOpenCode2LoopStatus(state, current = Date.now(), options = {}) {
   const jobs = Array.isArray(state?.jobs) ? state.jobs : [];
-  const availability={reserved:Boolean(options.liveReserved||jobs.some(job=>job.v2Run)),streamAvailable:options.streamAvailable!==false};
+  const availability = { reserved: Boolean(options.liveReserved || jobs.some((job) => job.v2Run)), streamAvailable: options.streamAvailable !== false };
   const lines = jobs.length ? jobs.map((job, index) => {
-    const schedule=describeScheduleState(job,current,availability);
+    const schedule = describeScheduleState(job, current, availability);
     const flags = [
       isGoalJob(job) ? `goal:${goalStatusText(job)}` : undefined,
-      ({reserved:"admission-reserved",runnable:"scheduled"}[sidebarJobState(job,availability)] || sidebarJobState(job,availability)),
+      { reserved: "admission-reserved", runnable: "scheduled" }[sidebarJobState(job, availability)] || sidebarJobState(job, availability),
       Number(job.runNowRequestedAt || 0) > 0 ? "run-now" : undefined,
       job.safe ? "safe" : undefined,
       job.askNever ? "ask-never" : undefined,
@@ -2224,7 +2469,8 @@ import { stat } from "fs/promises";
 import path8 from "path";
 
 // src/source/runtime/checklist-completion.js
-import { promises as fs4, constants } from "fs";
+init_state();
+import { promises as fs4 } from "fs";
 import path7 from "path";
 import { createHash as createHash2 } from "crypto";
 var MAX_CHECKLIST_BYTES = 256000;
@@ -2318,45 +2564,52 @@ async function inspectTaskChecklist(directory, progressFile) {
   if (parts.some((part) => EXCLUDED_PROJECT_DIRS.has(part.toLowerCase())))
     return unavailable("control-plane-path");
   try {
-    // Check every component before and after the bounded byte snapshot.
-    const observe=async()=>{
-      const rootInfo=await fs4.lstat(root);
-      if(!rootInfo.isDirectory()||rootInfo.isSymbolicLink())throw new Error("unsafe-project-root");
-      const entries=[rootInfo];
-      let current=root;
-      for(const [index,part] of parts.entries()){
-        current=path7.join(current,part);
-        const info=await fs4.lstat(current);
-        if(info.isSymbolicLink())throw new Error("symlink-path");
-        if(index<parts.length-1&&!info.isDirectory())throw new Error("invalid-parent");
-        if(index===parts.length-1){
-          if(!info.isFile())throw new Error("not-regular-file");
-          if(info.size>MAX_CHECKLIST_BYTES)throw new Error("file-too-large");
+    const observe = async () => {
+      const rootInfo = await fs4.lstat(root);
+      if (!rootInfo.isDirectory() || rootInfo.isSymbolicLink())
+        throw new Error("unsafe-project-root");
+      const entries = [rootInfo];
+      let current = root;
+      for (const [index, part] of parts.entries()) {
+        current = path7.join(current, part);
+        const info = await fs4.lstat(current);
+        if (info.isSymbolicLink())
+          throw new Error("symlink-path");
+        if (index < parts.length - 1 && !info.isDirectory())
+          throw new Error("invalid-parent");
+        if (index === parts.length - 1) {
+          if (!info.isFile())
+            throw new Error("not-regular-file");
+          if (info.size > MAX_CHECKLIST_BYTES)
+            throw new Error("file-too-large");
         }
         entries.push(info);
       }
       return entries;
     };
-    const before=await observe();
-    const bytes=await readLoopShardBytes(target,MAX_CHECKLIST_BYTES);
-    const after=await observe();
-    if(before.length!==after.length||before.some((info,index)=>{
-      const next=after[index];
-      return !next||info.dev!==next.dev||info.ino!==next.ino||
-        (index===before.length-1&&(info.size!==next.size||info.mtimeMs!==next.mtimeMs||info.ctimeMs!==next.ctimeMs||bytes.length!==next.size));
-    }))return unavailable("file-changed-during-read");
+    const before = await observe();
+    const bytes = await readLoopShardBytes(target, MAX_CHECKLIST_BYTES);
+    const after = await observe();
+    if (before.length !== after.length || before.some((info, index) => {
+      const next = after[index];
+      return !next || info.dev !== next.dev || info.ino !== next.ino || index === before.length - 1 && (info.size !== next.size || info.mtimeMs !== next.mtimeMs || info.ctimeMs !== next.ctimeMs || bytes.length !== next.size);
+    }))
+      return unavailable("file-changed-during-read");
     let content;
-    try{content=new TextDecoder("utf-8",{fatal:true,ignoreBOM:true}).decode(bytes);}
-    catch{return unavailable("invalid-utf8");}
-    return {...summarizeTaskChecklist(content),digest:createHash2("sha256").update(bytes).digest("hex")};
+    try {
+      content = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+    } catch {
+      return unavailable("invalid-utf8");
+    }
+    return { ...summarizeTaskChecklist(content), digest: createHash2("sha256").update(bytes).digest("hex") };
   } catch (error) {
-    return unavailable(["unsafe-project-root","symlink-path","invalid-parent","not-regular-file","file-too-large"].includes(error?.message)?error.message:error?.code==="ENOENT"?"file-missing":error?.code==="ELOOP"?"symlink-path":"file-unreadable");
+    return unavailable(["unsafe-project-root", "symlink-path", "invalid-parent", "not-regular-file", "file-too-large"].includes(error?.message) ? error.message : error?.code === "ENOENT" ? "file-missing" : error?.code === "ELOOP" ? "symlink-path" : "file-unreadable");
   }
 }
 
 // src/source/opencode2/native-policy.js
 function createNativeJobPolicy(options = {}) {
-  const now = options.now || Date.now;
+  const now2 = options.now || Date.now;
   const run = options.runShellCommand || runShellCommand;
   const workspace = options.workspace || createJobWorkspaceRuntime({ toast: async () => {} });
   function pause(job, reason, failed = false) {
@@ -2382,7 +2635,7 @@ function createNativeJobPolicy(options = {}) {
   }
   async function checkStop(scope, job) {
     const created = Date.parse(job.createdAt);
-    if (job.maxRuntimeMs > 0 && Number.isFinite(created) && now() - created >= job.maxRuntimeMs) {
+    if (job.maxRuntimeMs > 0 && Number.isFinite(created) && now2() - created >= job.maxRuntimeMs) {
       job.enabled = false;
       return pause(job, "max-runtime");
     }
@@ -2410,7 +2663,7 @@ function createNativeJobPolicy(options = {}) {
       delete job.lastChecklistError;
       if (checklist.status === "complete" && (!job.verifyCommand || job.lastVerifyAt > 0 && job.lastVerifyCode === 0 && job.lastVerifyChecklistDigest === checklist.digest)) {
         job.enabled = false;
-        job.checklistCompletedAt = now();
+        job.checklistCompletedAt = now2();
         return pause(job, "checklist-complete");
       }
     }
@@ -2437,22 +2690,23 @@ function createNativeJobPolicy(options = {}) {
     return Boolean(await isCurrent())
   }
   async function finish(scope, job, isCurrent = () => true) {
-    if (!await isCurrent() || job.dryRun) return "review";
+    if (!await isCurrent() || job.dryRun)
+      return "review";
     if (job.verifyCommand) {
-      // A passing command may only attest to the checklist it started with.
-      // Invalidate older proof before entering an asynchronous verification.
       delete job.lastVerifyChecklistDigest;
       const before = job.untilChecklistComplete ? await inspectTaskChecklist(scope.directory, job.progressFile) : undefined;
-      if (!await isCurrent()) return "review";
+      if (!await isCurrent())
+        return "review";
       if (before?.status === "unavailable") {
         job.lastChecklistError = before.reason;
         pause(job, "checklist-unavailable");
         return "checklist-unavailable";
       }
       const result = await shell(scope, job, job.verifyCommand, "verify");
-      if (!await isCurrent()) return "review";
+      if (!await isCurrent())
+        return "review";
       job.lastVerifyCode = result.code;
-      job.lastVerifyAt = now();
+      job.lastVerifyAt = now2();
       job.lastVerifyOutput = `${result.stdout || ""}
 ${result.stderr || ""}`.trim().slice(-8000);
       if (result.code !== 0) {
@@ -2465,7 +2719,8 @@ ${result.stderr || ""}`.trim().slice(-8000);
       job.failureCount = 0;
       if (job.untilChecklistComplete) {
         const verified = await inspectTaskChecklist(scope.directory, job.progressFile);
-        if (!await isCurrent()) return "review";
+        if (!await isCurrent())
+          return "review";
         if (!before || verified.status === "unavailable" || before.digest !== verified.digest) {
           delete job.lastVerifyChecklistDigest;
           pause(job, "checklist-changed-during-verification");
@@ -2474,26 +2729,29 @@ ${result.stderr || ""}`.trim().slice(-8000);
         job.lastVerifyChecklistDigest = verified.digest;
       }
     }
-    if (!await isCurrent()) return "review";
+    if (!await isCurrent())
+      return "review";
     if (job.postrunCommand) {
       const result = await shell(scope, job, job.postrunCommand, "postrun");
-      if (!await isCurrent()) return "review";
+      if (!await isCurrent())
+        return "review";
       job.lastPostrunCode = result.code;
       if (result.code !== 0) {
         pause(job, "postrun-failed", true);
         return "postrun-failed";
       }
     }
-    if (!await isCurrent()) return "review";
-    const checkpoint=await workspace.createCheckpoint(scope.directory,scope.sessionID,job,undefined,isCurrent);
-    if (!await isCurrent() || checkpoint==="review") return "review";
-    if (checkpoint==="failed") {
-      pause(job,"checkpoint-failed",true);
+    if (!await isCurrent())
+      return "review";
+    const checkpoint = await workspace.createCheckpoint(scope.directory, scope.sessionID, job, undefined, isCurrent);
+    if (!await isCurrent() || checkpoint === "review")
+      return "review";
+    if (checkpoint === "failed") {
+      pause(job, "checkpoint-failed", true);
       return "checkpoint-failed";
     }
     return "finalized";
   }
-
   async function notify(scope, job, reason) {
     if (!job.notifyCommand || job.dryRun)
       return;
@@ -2518,8 +2776,6 @@ ${result.stderr || ""}`.trim().slice(-8000);
 var PREFIX = "AUTONOMOUS OPENCODE LOOP ITERATION. Continue the configured task now. Do not explain the /loop command. Work directly on the configured task.";
 var result = (detail = {}) => ({ handled: true, dispatched: false, ...detail });
 var id = () => `msg_loop_${randomUUID2().replaceAll("-", "")}`;
-// Admission timeout only bounds the caller's wait. A late host response
-// is never evidence that the durable reservation may be reused.
 async function awaitNativeLoopAdmission(request, timeoutMs = 30000) {
   let timer;
   try {
@@ -2527,62 +2783,70 @@ async function awaitNativeLoopAdmission(request, timeoutMs = 30000) {
       timer = setTimeout(() => reject(new Error("Native admission response timed out; inspect the retained reservation")), timeoutMs);
     });
     return await Promise.race([Promise.resolve().then(request), deadline]);
-  } finally { clearTimeout(timer); }
+  } finally {
+    clearTimeout(timer);
+  }
 }
-
 async function sendNativeLoopReport(prompt, request, stillCurrent = () => true) {
   let timer;
   try {
     const response = await Promise.race([
-      new Promise((_,reject)=>{ timer=setTimeout(()=>reject(new Error("Native Loop report delivery timed out; do not automatically resend")),10000); }),
-      Promise.resolve().then(()=>{
-        if (!stillCurrent()) throw new Error("Loop report session changed before delivery");
-        return prompt({...request,resume:false,metadata:{...request.metadata,opencode_loop_v2:true}});
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error("Native Loop report delivery timed out; do not automatically resend")), 1e4);
       }),
+      Promise.resolve().then(() => {
+        if (!stillCurrent())
+          throw new Error("Loop report session changed before delivery");
+        return prompt({ ...request, resume: false, metadata: { ...request.metadata, opencode_loop_v2: true } });
+      })
     ]);
-    const payload=response?.data??response;
-    if(response===false || response?.accepted===false || response?.error ||
-       payload===false || payload?.accepted===false || payload?.error) {
+    const payload = response?.data ?? response;
+    if (response === false || response?.accepted === false || response?.error || payload === false || payload?.accepted === false || payload?.error) {
       throw new Error("Native Loop report was rejected; use the local panel or inspect state");
     }
-  } finally { clearTimeout(timer); }
+  } finally {
+    clearTimeout(timer);
+  }
 }
-
 function createNativeLoopRuntime(options = {}) {
   if (typeof options.prompt !== "function")
     throw new TypeError("Native Loop requires prompt()");
-  const now = options.now || Date.now;
+  const now2 = options.now || Date.now;
   const setTimer = options.setTimer || setTimeout;
   const clearTimer = options.clearTimer || clearTimeout;
-  const policy = createNativeJobPolicy({ ...options, now });
+  const policy = createNativeJobPolicy({ ...options, now: now2 });
   const scopes = new Map;
   let disposed = false;
   let eventStreamLost = false;
   function scopeFor(event) {
-    if (disposed) return undefined;
+    if (disposed)
+      return;
     const sessionID = String(event?.sessionID || "").trim();
     const reported = String(event?.directory || options.directory || "").trim();
-    if (!sessionID || !reported || !path.isAbsolute(reported)) return undefined;
+    if (!sessionID || !reported || !path9.isAbsolute(reported))
+      return;
     const configured = typeof options.directory === "string" && options.directory.trim() ? options.directory : undefined;
-    if (configured && (!path.isAbsolute(configured) || path.relative(path.resolve(configured),path.resolve(reported)) !== "")) return undefined;
-    // The same Windows path with different case, separators or a trailing
-    // slash must not create a second scheduler for the same native session.
-    const directory = path.resolve(configured || reported);
+    if (configured && (!path9.isAbsolute(configured) || path9.relative(path9.resolve(configured), path9.resolve(reported)) !== ""))
+      return;
+    const directory = path9.resolve(configured || reported);
     const canonical = process.platform === "win32" ? directory.toLowerCase() : directory;
-    const key = JSON.stringify([canonical,sessionID]);
-    if (!scopes.has(key)) scopes.set(key,{key,sessionID,directory,epoch:0,busy:false,queue:Promise.resolve()});
+    const key = JSON.stringify([canonical, sessionID]);
+    if (!scopes.has(key))
+      scopes.set(key, { key, sessionID, directory, epoch: 0, busy: false, queue: Promise.resolve() });
     return scopes.get(key);
   }
-  const current = scope => !disposed && !scope.deleted && scopes.get(scope.key)===scope;
-  // A failed location observation is not an idle boundary. Invalidate
-  // in-flight preparation but retain the exact native admission for review.
+  const current = (scope) => !disposed && !scope.deleted && scopes.get(scope.key) === scope;
   function suspendSession(sessionID) {
     for (const scope of scopes.values()) {
-      if (scope.sessionID!==sessionID) continue;
+      if (scope.sessionID !== sessionID)
+        continue;
       scope.epoch++;
-      scope.busy=true;
-      if (scope.active) scope.active.foreground=true;
-      clear(scope,"timer");clear(scope,"deadline");clear(scope,"companionTimer");
+      scope.busy = true;
+      if (scope.active)
+        scope.active.foreground = true;
+      clear(scope, "timer");
+      clear(scope, "deadline");
+      clear(scope, "companionTimer");
     }
   }
   const read = (scope) => readState(scope.directory, scope.sessionID);
@@ -2609,7 +2873,8 @@ function createNativeLoopRuntime(options = {}) {
       return;
     scope.goalRetryDelay = Math.min(30000, Math.max(1000, (scope.goalRetryDelay || 500) * 2));
     const timer = setTimer(() => {
-      if (scope.companionTimer !== timer) return;
+      if (scope.companionTimer !== timer)
+        return;
       delete scope.companionTimer;
       return enqueue(scope, () => advance(scope)).catch(report);
     }, scope.goalRetryDelay);
@@ -2639,12 +2904,12 @@ function createNativeLoopRuntime(options = {}) {
   }
   function dueAt(job) {
     if (job.runNowRequestedAt > 0)
-      return now();
+      return now2();
     if (job.watchPaths?.length && !job.watchTriggered)
       return Infinity;
     if (job.lastRunAt > 0)
       return job.lastRunAt + Math.max(0, job.intervalMs || 0);
-    return job.immediate === false ? Date.parse(job.createdAt) + Math.max(0, job.intervalMs || 0) : now();
+    return job.immediate === false ? Date.parse(job.createdAt) + Math.max(0, job.intervalMs || 0) : now2();
   }
   function blocked(job) {
     const kind = actionKind(job.action, job);
@@ -2670,39 +2935,41 @@ function createNativeLoopRuntime(options = {}) {
     if (eventStreamLost || !current(scope) || scope.busy || scope.active || scope.compaction || scope.backgroundPending)
       return;
     const jobs = state.jobs || [];
-    const reservations = jobs.filter(job=>job.v2Run);
-    const reserved = reservations.length>0;
-    // A lone paused/stopped reservation can still be safely recoverable.
-    // Poll only the new, not-yet-started phase, never assume an admitted
-    // request timed out merely because no other job is runnable.
-    const recoverable = reservations.length===1 && unstartedOwnerCandidate(reservations[0]);
-    const runnable = jobs.some(job=>!job.v2Run && eligible(job) && !blocked(job).length);
-    if (!runnable && !recoverable) { clear(scope,"companionTimer"); return; }
-    if (scope.companionTimer !== undefined) return;
-    let delay = reserved && (runnable || recoverable) ? 30000 : Infinity;
+    const reservations = jobs.filter((job) => job.v2Run);
+    const reserved = reservations.length > 0;
+    const recoverable = reservations.length === 1 && unstartedOwnerCandidate(reservations[0]);
+    const runnable = jobs.some((job) => !job.v2Run && eligible(job) && !blocked(job).length);
+    if (!runnable && !recoverable) {
+      clear(scope, "companionTimer");
+      return;
+    }
+    if (scope.companionTimer !== undefined)
+      return;
+    let delay2 = reserved && (runnable || recoverable) ? 30000 : Infinity;
     for (const job of reserved ? [] : jobs) {
       if (!eligible(job) || job.v2Run || blocked(job).length)
         continue;
       if (job.watchPaths?.length || job.stopFile || job.until)
-        delay = Math.min(delay, 1000);
+        delay2 = Math.min(delay2, 1000);
       if (job.untilChecklistComplete)
-        delay = Math.min(delay, 5000);
+        delay2 = Math.min(delay2, 5000);
       const due = dueAt(job);
-      if (due > now())
-        delay = Math.min(delay, due - now());
+      if (due > now2())
+        delay2 = Math.min(delay2, due - now2());
       else if (Number.isFinite(due))
-        delay = Math.min(delay, 250);
+        delay2 = Math.min(delay2, 250);
       const expiresAt = Date.parse(job.createdAt) + Number(job.maxRuntimeMs);
       if (job.maxRuntimeMs > 0 && Number.isFinite(expiresAt))
-        delay = Math.min(delay, Math.max(1, expiresAt - now()));
+        delay2 = Math.min(delay2, Math.max(1, expiresAt - now2()));
     }
-    if (!Number.isFinite(delay))
+    if (!Number.isFinite(delay2))
       return;
     const timer = setTimer(() => {
-      if (scope.timer !== timer) return;
+      if (scope.timer !== timer)
+        return;
       delete scope.timer;
       return enqueue(scope, () => advance(scope)).catch(report);
-    }, Math.max(1, Math.min(delay, 2147483647)));
+    }, Math.max(1, Math.min(delay2, 2147483647)));
     scope.timer = timer;
     scope.timer?.unref?.();
   }
@@ -2710,319 +2977,361 @@ function createNativeLoopRuntime(options = {}) {
     await appendLoopLog(scope.directory, `v2-native-${name}`, { sessionID: scope.sessionID, ...detail });
   }
   async function pauseActive(scope, reason, failed = true, stillValid = () => !eventStreamLost && current(scope)) {
-    if (!stillValid()) return result({reason:"pause-conflict"});
+    if (!stillValid())
+      return result({ reason: "pause-conflict" });
     clear(scope, "deadline");
     const run = scope.active;
-    if (!run) return result({reason:"no-owned-run"});
-    const expectedReservation={jobID:run.jobID,runID:run.id};
-    for (let attempt=0;attempt<3;attempt++) {
-      const state=await read(scope);
-      const job=state.jobs.find(entry=>entry.id===run.jobID);
-      if (!stillValid() || scope.active!==run || job?.v2Run?.id!==run.id) return result({reason:"pause-conflict"});
-      // A late timeout or host error cannot replace an explicit stop/pause
-      // or increment the failure counter a second time.
+    if (!run)
+      return result({ reason: "no-owned-run" });
+    const expectedReservation = { jobID: run.jobID, runID: run.id };
+    for (let attempt = 0;attempt < 3; attempt++) {
+      const state = await read(scope);
+      const job = state.jobs.find((entry) => entry.id === run.jobID);
+      if (!stillValid() || scope.active !== run || job?.v2Run?.id !== run.id)
+        return result({ reason: "pause-conflict" });
       if (!job.paused && !job.stopRequested) {
-        policy.pause(job,reason,failed);
-        if (!await writeState(scope.directory,scope.sessionID,state,{expectedReservation})) continue;
+        policy.pause(job, reason, failed);
+        if (!await writeState(scope.directory, scope.sessionID, state, { expectedReservation }))
+          continue;
       }
-      if (!stillValid()) return result({reason:"pause-conflict"});
-      await cancelPending(scope,state);
-      await note(scope,"paused",{jobID:run.jobID,reason});
-      return result({reason});
+      if (!stillValid())
+        return result({ reason: "pause-conflict" });
+      await cancelPending(scope, state);
+      await note(scope, "paused", { jobID: run.jobID, reason });
+      return result({ reason });
     }
-    await note(scope,"pause-conflict",{jobID:run.jobID,runID:run.id});
-    return result({reason:"pause-conflict"});
+    await note(scope, "pause-conflict", { jobID: run.jobID, runID: run.id });
+    return result({ reason: "pause-conflict" });
   }
-
-  // Refund only an admission charged by this run. A concurrent user edit
-  // must not be overwritten by either the cancel RPC or its inbox event.
   function refundAdmission(job, run) {
-    if (run.kind === "cadence" || job.v2Run.status !== "admitted" ||
-        run.admittedAt === undefined || job.lastRunAt !== run.admittedAt ||
-        job.runCount !== run.previous.runCount + 1) return;
+    if (run.kind === "cadence" || job.v2Run.status !== "admitted" || run.admittedAt === undefined || job.lastRunAt !== run.admittedAt || job.runCount !== run.previous.runCount + 1)
+      return;
     job.runCount = run.previous.runCount;
     job.lastRunAt = run.previous.lastRunAt;
-    if (run.disabledByAdmission && !job.stopRequested && job.enabled === false &&
-        job.maxRuns === run.admissionMaxRuns) job.enabled = run.previous.enabled;
+    if (run.disabledByAdmission && !job.stopRequested && job.enabled === false && job.maxRuns === run.admissionMaxRuns)
+      job.enabled = run.previous.enabled;
   }
-
-  // A host acknowledgement is not permission to merge stale accounting into
-  // a replacement run. Retry a bounded exact-reservation checkpoint, preserving
-  // unrelated concurrent job edits and any user pause/stop.
   async function checkpointAdmission(scope, run, submitted) {
-    const expectedReservation = {jobID:run.jobID,runID:run.id};
-    const admittedAt = now();
-    for (let attempt=0; attempt<3; attempt++) {
+    const expectedReservation = { jobID: run.jobID, runID: run.id };
+    const admittedAt = now2();
+    for (let attempt = 0;attempt < 3; attempt++) {
       const fresh = await read(scope);
-      const live = fresh.jobs.find(entry=>entry.id===run.jobID);
-      if (scope.active !== run || live?.v2Run?.id !== run.id || live.v2Run.status !== "admitting") break;
+      const live = fresh.jobs.find((entry) => entry.id === run.jobID);
+      if (scope.active !== run || live?.v2Run?.id !== run.id || live.v2Run.status !== "admitting")
+        break;
       let disabledByAdmission = false;
       if (run.kind !== "cadence") {
-        if ((live.runCount || 0) !== run.previous.runCount || (live.lastRunAt || 0) !== run.previous.lastRunAt) break;
+        if ((live.runCount || 0) !== run.previous.runCount || (live.lastRunAt || 0) !== run.previous.lastRunAt)
+          break;
         live.runCount = run.previous.runCount + 1;
         live.lastRunAt = admittedAt;
         disabledByAdmission = live.enabled !== false && live.maxRuns > 0 && live.runCount >= live.maxRuns;
-        if (disabledByAdmission) live.enabled = false;
+        if (disabledByAdmission)
+          live.enabled = false;
       }
-      if (live.runNowRequestedAt === submitted.runNowRequestedAt) delete live.runNowRequestedAt;
-      if (live.watchTriggered === submitted.watchTriggered) live.watchTriggered = false;
-      live.v2Run = {...live.v2Run, status:"admitted", inboxID:run.inboxID, shellID:run.shellID};
-      if (await writeState(scope.directory,scope.sessionID,fresh,{expectedReservation})) {
+      if (live.runNowRequestedAt === submitted.runNowRequestedAt)
+        delete live.runNowRequestedAt;
+      if (live.watchTriggered === submitted.watchTriggered)
+        live.watchTriggered = false;
+      live.v2Run = { ...live.v2Run, status: "admitted", inboxID: run.inboxID, shellID: run.shellID };
+      if (await writeState(scope.directory, scope.sessionID, fresh, { expectedReservation })) {
         run.admittedAt = run.kind === "cadence" ? undefined : admittedAt;
         run.disabledByAdmission = disabledByAdmission;
         run.admissionMaxRuns = live.maxRuns;
-        return fresh.jobs.find(entry=>entry.id===run.jobID);
+        return fresh.jobs.find((entry) => entry.id === run.jobID);
       }
     }
     throw new Error("Native admission acknowledged but its exact local checkpoint could not be confirmed");
   }
-
   async function pauseUncertainAdmission(scope, run, detail) {
-    const expectedReservation = {jobID:run.jobID,runID:run.id};
-    for (let attempt=0; attempt<3; attempt++) {
+    const expectedReservation = { jobID: run.jobID, runID: run.id };
+    for (let attempt = 0;attempt < 3; attempt++) {
       const fresh = await read(scope);
-      const live = fresh.jobs.find(entry=>entry.id===run.jobID);
-      if (scope.active!==run || live?.v2Run?.id!==run.id) return false;
-      if (!live.stopRequested && !live.paused) policy.pause(live,"admission-uncertain",true);
-      live.lastError=detail;
-      if (await writeState(scope.directory,scope.sessionID,fresh,{expectedReservation})) return true;
+      const live = fresh.jobs.find((entry) => entry.id === run.jobID);
+      if (scope.active !== run || live?.v2Run?.id !== run.id)
+        return false;
+      if (!live.stopRequested && !live.paused)
+        policy.pause(live, "admission-uncertain", true);
+      live.lastError = detail;
+      if (await writeState(scope.directory, scope.sessionID, fresh, { expectedReservation }))
+        return true;
     }
     return false;
   }
-
-  // A restart loses the in-memory run, not the durable admission. Only an
-  // exact native prompt cancellation can settle that orphan here. If the
-  // admission checkpoint was lost, also require a definitively dead local
-  // owner. An idle event, missing item or elapsed time is not terminal evidence.
-  async function recoverPersistedInboxEvent(scope,event) {
-    if (event.nativeInboxEvent!==true || !["delivered","cancelled"].includes(event.action) ||
-        typeof event.inboxID!=="string" || !/^msg_loop_[0-9a-f]{32}$/.test(event.inboxID)) return undefined;
-    const allowed=()=>current(scope)&&!eventStreamLost&&!scope.active&&!scope.admissionPending;
-    if (!allowed()) return undefined;
-    for (let attempt=0;attempt<3;attempt++) {
-      const state=await read(scope);
-      if (!allowed()) return undefined;
-      const matches=state.jobs.filter(job=>{
-        const run=job.v2Run;
-        return run?.id===event.inboxID && run.kind==="prompt" &&
-          ((run.status==="admitted" && run.inboxID===event.inboxID) ||
-           (run.status==="admitting" && run.phase==="admitting" &&
-            (run.inboxID===undefined || run.inboxID===event.inboxID) &&
-            (event.action==="delivered" || reservationOwnerGone(run))));
+  async function recoverPersistedInboxEvent(scope, event) {
+    if (event.nativeInboxEvent !== true || !["delivered", "cancelled"].includes(event.action) || typeof event.inboxID !== "string" || !/^msg_loop_[0-9a-f]{32}$/.test(event.inboxID))
+      return;
+    const allowed = () => current(scope) && !eventStreamLost && !scope.active && !scope.admissionPending;
+    if (!allowed())
+      return;
+    for (let attempt = 0;attempt < 3; attempt++) {
+      const state = await read(scope);
+      if (!allowed())
+        return;
+      const matches = state.jobs.filter((job2) => {
+        const run2 = job2.v2Run;
+        return run2?.id === event.inboxID && run2.kind === "prompt" && (run2.status === "admitted" && run2.inboxID === event.inboxID || run2.status === "admitting" && run2.phase === "admitting" && (run2.inboxID === undefined || run2.inboxID === event.inboxID) && (event.action === "delivered" || reservationOwnerGone(run2)));
       });
-      if (matches.length!==1) return undefined;
-      const job=matches[0], run=job.v2Run;
-      const expectedReservation={jobID:job.id,runID:run.id};
-      if (event.action==="delivered") {
-        if (run.delivered===true) return result({reason:"delivery-already-recorded"});
-        job.v2Run={...run,delivered:true,inboxID:event.inboxID};
-        // Delivery does not confirm accounting or terminal execution.
+      if (matches.length !== 1)
+        return;
+      const job = matches[0], run = job.v2Run;
+      const expectedReservation = { jobID: job.id, runID: run.id };
+      if (event.action === "delivered") {
+        if (run.delivered === true)
+          return result({ reason: "delivery-already-recorded" });
+        job.v2Run = { ...run, delivered: true, inboxID: event.inboxID };
       } else {
-        if (run.delivered===true) return result({reason:"stale-inbox-cancellation"});
-        if (!job.paused && !job.stopRequested) policy.pause(job,"recovered-inbox-cancelled");
-        // Preserve accounting: this process cannot reconstruct the previous
-        // owner's exact charged counters or concurrent user edits.
-        job.lastTerminalAt=now();
-        job.lastFinalization="recovered-inbox-cancelled";
+        if (run.delivered === true)
+          return result({ reason: "stale-inbox-cancellation" });
+        if (!job.paused && !job.stopRequested)
+          policy.pause(job, "recovered-inbox-cancelled");
+        job.lastTerminalAt = now2();
+        job.lastFinalization = "recovered-inbox-cancelled";
         delete job.v2Run;
-        if (job.stopRequested) state.jobs=state.jobs.filter(entry=>entry.id!==job.id);
+        if (job.stopRequested)
+          state.jobs = state.jobs.filter((entry) => entry.id !== job.id);
       }
-      if (!allowed()) return undefined;
-      if (await writeState(scope.directory,scope.sessionID,state,{expectedReservation})) {
-        const reason=event.action==="delivered"?"recovered-inbox-delivered":"recovered-inbox-cancelled";
-        await note(scope,reason,{jobID:job.id,inboxID:event.inboxID});
-        if (event.action==="cancelled") await schedule(scope);
-        return result({reason});
+      if (!allowed())
+        return;
+      if (await writeState(scope.directory, scope.sessionID, state, { expectedReservation })) {
+        const reason = event.action === "delivered" ? "recovered-inbox-delivered" : "recovered-inbox-cancelled";
+        await note(scope, reason, { jobID: job.id, inboxID: event.inboxID });
+        if (event.action === "cancelled")
+          await schedule(scope);
+        return result({ reason });
       }
     }
-    return result({reason:"inbox-recovery-conflict"});
+    return result({ reason: "inbox-recovery-conflict" });
   }
-
-  // Record delivery on the same reservation so a later replayed cancellation
-  // cannot release a delivered prompt merely because the runtime restarted.
   async function checkpointDelivery(scope, run) {
-    if (run.kind!=="prompt") return;
-    const expectedReservation = {jobID:run.jobID,runID:run.id};
-    for (let attempt=0; attempt<3; attempt++) {
-      if (!current(scope) || eventStreamLost || scope.active!==run) return;
-      const state=await read(scope);
-      const job=state.jobs.find(entry=>entry.id===run.jobID);
-      if (!current(scope) || eventStreamLost || scope.active!==run || job?.v2Run?.id!==run.id) return;
-      if (job.v2Run.delivered===true) return;
-      job.v2Run={...job.v2Run,delivered:true};
-      if (await writeState(scope.directory,scope.sessionID,state,{expectedReservation})) return;
+    if (run.kind !== "prompt")
+      return;
+    const expectedReservation = { jobID: run.jobID, runID: run.id };
+    for (let attempt = 0;attempt < 3; attempt++) {
+      if (!current(scope) || eventStreamLost || scope.active !== run)
+        return;
+      const state = await read(scope);
+      const job = state.jobs.find((entry) => entry.id === run.jobID);
+      if (!current(scope) || eventStreamLost || scope.active !== run || job?.v2Run?.id !== run.id)
+        return;
+      if (job.v2Run.delivered === true)
+        return;
+      job.v2Run = { ...job.v2Run, delivered: true };
+      if (await writeState(scope.directory, scope.sessionID, state, { expectedReservation }))
+        return;
     }
-    await note(scope,"delivery-checkpoint-conflict",{jobID:run.jobID,runID:run.id});
+    await note(scope, "delivery-checkpoint-conflict", { jobID: run.jobID, runID: run.id });
   }
-
+  async function resumeFailedActive(scope, run, reason) {
+    if (reason !== "session.execution.failed" || !run?.delivered || run.foreground)
+      return;
+    const state = await read(scope);
+    const job = (state.jobs || []).find((entry) => entry.id === run.jobID);
+    if (job?.resumeOnFailure !== true || job.paused)
+      return;
+    const failureCount = (job.failureCount || 0) + 1;
+    if (job.maxFailures > 0 && failureCount >= job.maxFailures)
+      return;
+    clear(scope, "deadline");
+    job.failureCount = failureCount;
+    if (job.v2Run?.id === run.id)
+      delete job.v2Run;
+    if (eligible(job))
+      job.runNowRequestedAt = Math.max(1, now2());
+    await save(scope, state);
+    if (scope.active === run)
+      delete scope.active;
+    await note(scope, "failure-resume", { jobID: run.jobID, failureCount });
+    return advance(scope);
+  }
   async function cancelPending(scope, state) {
     const run = scope.active;
-    if (eventStreamLost || !run || run.delivered || !["prompt","command"].includes(run.kind) ||
-        !run.inboxID || typeof options.cancel !== "function") return false;
+    if (eventStreamLost || !run || run.delivered || !["prompt", "command"].includes(run.kind) || !run.inboxID || typeof options.cancel !== "function")
+      return false;
     const fresh = await read(scope);
-    const job = fresh.jobs.find(entry=>entry.id===run.jobID);
-    if (eventStreamLost || !current(scope) || scope.active!==run || run.delivered || job?.v2Run?.id!==run.id || job.v2Run.delivered===true) return false;
+    const job = fresh.jobs.find((entry) => entry.id === run.jobID);
+    if (eventStreamLost || !current(scope) || scope.active !== run || run.delivered || job?.v2Run?.id !== run.id || job.v2Run.delivered === true)
+      return false;
     let cancelled = false;
     try {
-      cancelled = (await awaitNativeLoopAdmission(() => {
-        if (eventStreamLost || !current(scope) || scope.active!==run || run.delivered) return false;
-        return options.cancel({sessionID:scope.sessionID,inboxID:run.inboxID});
-      },10000)) === true;
-    } catch (error) { report(error); }
-    if (!cancelled || scope.active!==run || run.delivered) return false;
-    const released=await releaseOwnedTerminal(scope,run,live=>{
-      if (live.v2Run.delivered===true) return false;
-      refundAdmission(live,run);
-      live.lastTerminalAt=now();
-      live.lastFinalization="inbox-cancelled";
+      cancelled = await awaitNativeLoopAdmission(() => {
+        if (eventStreamLost || !current(scope) || scope.active !== run || run.delivered)
+          return false;
+        return options.cancel({ sessionID: scope.sessionID, inboxID: run.inboxID });
+      }, 1e4) === true;
+    } catch (error) {
+      report(error);
+    }
+    if (!cancelled || scope.active !== run || run.delivered)
+      return false;
+    const released = await releaseOwnedTerminal(scope, run, (live) => {
+      if (live.v2Run.delivered === true)
+        return false;
+      refundAdmission(live, run);
+      live.lastTerminalAt = now2();
+      live.lastFinalization = "inbox-cancelled";
     });
-    if (!released) return false;
-    if (scope.active===run) delete scope.active;
-    clear(scope,"deadline");
+    if (!released)
+      return false;
+    if (scope.active === run)
+      delete scope.active;
+    clear(scope, "deadline");
     return true;
   }
-
   async function releaseOwnedTerminal(scope, run, update, stillValid = () => !eventStreamLost && current(scope) && scope.active === run) {
-    const expectedReservation = {jobID:run.jobID,runID:run.id};
-    for (let attempt=0; attempt<3; attempt++) {
-      if (!stillValid()) return false;
+    const expectedReservation = { jobID: run.jobID, runID: run.id };
+    for (let attempt = 0;attempt < 3; attempt++) {
+      if (!stillValid())
+        return false;
       const fresh = await read(scope);
-      if (!stillValid()) return false;
-      const job = fresh.jobs.find(entry => entry.id === run.jobID);
-      if (job?.v2Run?.id !== run.id) return true;
-      if (update(job) === false) return false;
+      if (!stillValid())
+        return false;
+      const job = fresh.jobs.find((entry) => entry.id === run.jobID);
+      if (job?.v2Run?.id !== run.id)
+        return true;
+      if (update(job) === false)
+        return false;
       delete job.v2Run;
-      if (job.stopRequested) fresh.jobs = fresh.jobs.filter(entry => entry.id !== job.id);
-      if (await writeState(scope.directory, scope.sessionID, fresh, {expectedReservation})) return true;
+      if (job.stopRequested)
+        fresh.jobs = fresh.jobs.filter((entry) => entry.id !== job.id);
+      if (await writeState(scope.directory, scope.sessionID, fresh, { expectedReservation }))
+        return true;
     }
-    await note(scope, "terminal-release-conflict", {jobID:run.jobID,runID:run.id});
+    await note(scope, "terminal-release-conflict", { jobID: run.jobID, runID: run.id });
     return false;
   }
-
-  // Only a host-confirmed terminal shell response may release this admission.
   async function settleFailedShell(scope, run) {
-    if (scope.active !== run) return result({reason:"stale-shell-terminal"});
-    if (!await releaseOwnedTerminal(scope, run, job => {
-      job.lastTerminalAt = now();
+    if (scope.active !== run)
+      return result({ reason: "stale-shell-terminal" });
+    if (!await releaseOwnedTerminal(scope, run, (job) => {
+      job.lastTerminalAt = now2();
       job.lastFinalization = "shell-failed";
-      if (!job.stopRequested && !job.paused) policy.pause(job, "shell-failed", true);
-    })) return result({reason:"terminal-release-conflict"});
+      if (!job.stopRequested && !job.paused)
+        policy.pause(job, "shell-failed", true);
+    }))
+      return result({ reason: "terminal-release-conflict" });
     clear(scope, "deadline");
-    if (scope.active === run) delete scope.active;
-    await note(scope, "shell-failed", {jobID:run.jobID});
+    if (scope.active === run)
+      delete scope.active;
+    await note(scope, "shell-failed", { jobID: run.jobID });
     await schedule(scope);
-    return result({reason:"shell-failed"});
+    return result({ reason: "shell-failed" });
   }
-
   async function finish(scope) {
     const run = scope.active;
-    if (!run || scope.compaction || scope.busy || scope.backgroundPending) return result({reason:"no-terminal-boundary"});
-    if ((run.kind === "prompt" && !run.delivered) || (run.kind === "command" && !run.commandFinished) ||
-        (run.kind === "shell" && !run.shellFinished) ||
-        (["compact", "cadence"].includes(run.kind) && (!run.compactionStarted || !run.compactFinished))) {
-      return result({reason:"awaiting-owned-completion"});
+    if (!run || scope.compaction || scope.busy || scope.backgroundPending)
+      return result({ reason: "no-terminal-boundary" });
+    if (run.kind === "prompt" && !run.delivered || run.kind === "command" && !run.commandFinished || run.kind === "shell" && !run.shellFinished || ["compact", "cadence"].includes(run.kind) && (!run.compactionStarted || !run.compactFinished)) {
+      return result({ reason: "awaiting-owned-completion" });
     }
     const epoch = scope.epoch;
-    const settled = () => !eventStreamLost && current(scope) && scope.active === run && scope.epoch === epoch &&
-      !scope.busy && !scope.compaction && !scope.backgroundPending;
+    const settled = () => !eventStreamLost && current(scope) && scope.active === run && scope.epoch === epoch && !scope.busy && !scope.compaction && !scope.backgroundPending;
     const state = await read(scope);
-    if (!settled()) return result({reason:"terminal-boundary-changed"});
-    const job = state.jobs.find(entry=>entry.id===run.jobID);
-    let terminalOutcome="review";
+    if (!settled())
+      return result({ reason: "terminal-boundary-changed" });
+    const job = state.jobs.find((entry) => entry.id === run.jobID);
+    let terminalOutcome = "review";
     if (job?.v2Run?.id === run.id) {
-      const expectedReservation = {jobID:run.jobID,runID:run.id};
+      const expectedReservation = { jobID: run.jobID, runID: run.id };
       const baseline = JSON.stringify(job);
-      // Every side-effectful finalization phase must still see the exact
-      // reserved snapshot. A stop or edit in another process invalidates it.
       const canFinalize = async () => {
-        if (!settled() || run.foreground) return false;
-        if (typeof options.scopeAllowed === "function" && !await options.scopeAllowed(scope)) return false;
-        if (!settled() || await goalReserves(scope) || !settled()) return false;
+        if (!settled() || run.foreground)
+          return false;
+        if (typeof options.scopeAllowed === "function" && !await options.scopeAllowed(scope))
+          return false;
+        if (!settled() || await goalReserves(scope) || !settled())
+          return false;
         const fresh = await read(scope);
-        const live = fresh.jobs.find(entry=>entry.id===run.jobID);
+        const live = fresh.jobs.find((entry) => entry.id === run.jobID);
         return settled() && !run.foreground && JSON.stringify(live) === baseline;
       };
       let review = Boolean(run.finalizationStarted) || job.v2Run.status !== "admitted";
-      let outcome="review";
-      if (["compact","cadence"].includes(run.kind)) {
-        job.lastCompactAt = now();
+      let outcome = "review";
+      if (["compact", "cadence"].includes(run.kind)) {
+        job.lastCompactAt = now2();
         job.lastCompactRunCount = job.runCount || 0;
-        if (!review) outcome="compacted";
+        if (!review)
+          outcome = "compacted";
       } else if (!job.paused && !run.foreground && !review) {
         run.finalizationStarted = true;
         try {
           if (await canFinalize()) {
             outcome = await policy.finish(scope, job, canFinalize);
             review = outcome === "review" || !await canFinalize();
-          } else review = true;
+          } else
+            review = true;
         } catch (error) {
           review = true;
-          await note(scope, "finalization-error", {jobID:job.id,message:String(error?.message || error)});
+          await note(scope, "finalization-error", { jobID: job.id, message: String(error?.message || error) });
         }
       }
-      if (!settled()) return result({reason:"terminal-boundary-changed"});
-      // An explicitly paused or foreground-interrupted model turn can have
-      // a real terminal without a successful Loop-owned finalization.
-      if (outcome==="review") review=true;
+      if (!settled())
+        return result({ reason: "terminal-boundary-changed" });
+      if (outcome === "review")
+        review = true;
       let committed = false;
       if (!review) {
         delete job.v2Run;
-        job.lastTerminalAt = now();
+        job.lastTerminalAt = now2();
         job.lastFinalization = outcome;
-        if (outcome==="finalized" || outcome==="compacted") job.lastCompletedAt = job.lastTerminalAt;
-        if (job.stopRequested) state.jobs = state.jobs.filter(entry=>entry.id!==job.id);
-        committed = await writeState(scope.directory, scope.sessionID, state, {expectedReservation});
+        if (outcome === "finalized" || outcome === "compacted")
+          job.lastCompletedAt = job.lastTerminalAt;
+        if (job.stopRequested)
+          state.jobs = state.jobs.filter((entry) => entry.id !== job.id);
+        committed = await writeState(scope.directory, scope.sessionID, state, { expectedReservation });
       }
       if (!committed) {
-        // The terminal is known, but the old verification/checkpoint result
-        // may no longer describe this job. Release without replaying hooks.
         run.finalizationStarted = true;
-        committed = await releaseOwnedTerminal(scope, run, live => {
-          live.lastTerminalAt = now();
+        committed = await releaseOwnedTerminal(scope, run, (live) => {
+          live.lastTerminalAt = now2();
           live.lastFinalization = "review";
           delete live.lastVerifyChecklistDigest;
-          if (!live.stopRequested && !live.paused) policy.pause(live,"finalization-changed");
+          if (!live.stopRequested && !live.paused)
+            policy.pause(live, "finalization-changed");
         }, settled);
-        if (!committed) return result({reason:"terminal-release-conflict"});
+        if (!committed)
+          return result({ reason: "terminal-release-conflict" });
       } else {
-        terminalOutcome=outcome;
+        terminalOutcome = outcome;
         if (settled() && !job.stopRequested && (job.paused || job.enabled === false)) {
-          // Notifications are advisory. An error after a durable terminal
-          // commit must not strand the in-memory owner.
           try {
-            if (!await goalReserves(scope) && settled()) await policy.notify(scope,job,job.pauseReason||(outcome==="finalized"||outcome==="compacted"?"completed":outcome));
-          } catch(error) { report(error); }
+            if (!await goalReserves(scope) && settled())
+              await policy.notify(scope, job, job.pauseReason || (outcome === "finalized" || outcome === "compacted" ? "completed" : outcome));
+          } catch (error) {
+            report(error);
+          }
         }
       }
     }
-    clear(scope,"deadline");
-    if (scope.active===run) delete scope.active;
-    await note(scope,terminalOutcome==="finalized"||terminalOutcome==="compacted"?"completed":"terminal-"+terminalOutcome,{jobID:run.jobID,kind:run.kind,foreground:Boolean(run.foreground),outcome:terminalOutcome});
+    clear(scope, "deadline");
+    if (scope.active === run)
+      delete scope.active;
+    await note(scope, terminalOutcome === "finalized" || terminalOutcome === "compacted" ? "completed" : "terminal-" + terminalOutcome, { jobID: run.jobID, kind: run.kind, foreground: Boolean(run.foreground), outcome: terminalOutcome });
     return advance(scope);
   }
-
-  // No native request has been invoked on this path. Release only our exact
-  // durable marker, preserving a concurrent stop and never touching a peer.
   async function withdrawPreparation(scope, run, reason, pauseForReview = false) {
-    const expectedReservation = {jobID:run.jobID,runID:run.id};
-    for (let attempt=0; attempt<3; attempt++) {
+    const expectedReservation = { jobID: run.jobID, runID: run.id };
+    for (let attempt = 0;attempt < 3; attempt++) {
       const fresh = await read(scope);
-      const job = fresh.jobs.find(entry => entry.id === run.jobID);
-      if (job?.v2Run?.id !== run.id) break;
-      if (pauseForReview && !job.paused && !job.stopRequested) policy.pause(job, reason);
+      const job = fresh.jobs.find((entry) => entry.id === run.jobID);
+      if (job?.v2Run?.id !== run.id)
+        break;
+      if (pauseForReview && !job.paused && !job.stopRequested)
+        policy.pause(job, reason);
       delete job.v2Run;
-      if (job.stopRequested) fresh.jobs = fresh.jobs.filter(entry => entry.id !== job.id);
-      if (await writeState(scope.directory, scope.sessionID, fresh, {expectedReservation})) break;
+      if (job.stopRequested)
+        fresh.jobs = fresh.jobs.filter((entry) => entry.id !== job.id);
+      if (await writeState(scope.directory, scope.sessionID, fresh, { expectedReservation }))
+        break;
       if (attempt === 2) {
-        await note(scope, "preparation-release-conflict", {jobID:run.jobID});
+        await note(scope, "preparation-release-conflict", { jobID: run.jobID });
         await schedule(scope);
-        return result({reason:"preparation-release-conflict"});
+        return result({ reason: "preparation-release-conflict" });
       }
     }
     await schedule(scope);
     return result({ reason });
   }
-
   async function dispatch(scope, state, job, kind) {
     const epoch = scope.epoch;
     const isCurrent = () => !eventStreamLost && current(scope) && scope.epoch === epoch && !scope.busy && !scope.compaction && !scope.backgroundPending;
@@ -3043,25 +3352,30 @@ function createNativeLoopRuntime(options = {}) {
       deferForGoal(scope);
       return result({ reason: "goal-owns-session" });
     }
-    if (!isCurrent()) return result({reason:"foreground-or-compaction"});
+    if (!isCurrent())
+      return result({ reason: "foreground-or-compaction" });
     if (job.dryRun) {
-      if (kind === "prompt") request.text = `${PREFIX}\n\n${await policy.buildPrompt(scope.directory, job)}`;
-      if (!isCurrent()) return result({ reason: "foreground-or-compaction" });
+      if (kind === "prompt")
+        request.text = `${PREFIX}
+
+${await policy.buildPrompt(scope.directory, job)}`;
+      if (!isCurrent())
+        return result({ reason: "foreground-or-compaction" });
       policy.pause(job, "dry-run");
-      if (!isCurrent() || !await writeState(scope.directory,scope.sessionID,state,{expectedJobs:[job.id]})) {
-          await schedule(scope);
-          return result({reason:"pre-dispatch-state-conflict"});
-        }
+      if (!isCurrent() || !await writeState(scope.directory, scope.sessionID, state, { expectedJobs: [job.id] })) {
         await schedule(scope);
+        return result({ reason: "pre-dispatch-state-conflict" });
+      }
+      await schedule(scope);
       return result({ dryRun: true, request });
     }
     if (kind === "shell" && job.safe) {
-      await Promise.resolve().then(() => init_job_workspace());
-      if (dangerousShell(request.command)) {
+      const { dangerousShell: dangerousShell2 } = await Promise.resolve().then(() => (init_job_workspace(), exports_job_workspace));
+      if (dangerousShell2(request.command)) {
         policy.pause(job, "unsafe-shell", true);
-        if (!isCurrent() || !await writeState(scope.directory,scope.sessionID,state,{expectedJobs:[job.id]})) {
+        if (!isCurrent() || !await writeState(scope.directory, scope.sessionID, state, { expectedJobs: [job.id] })) {
           await schedule(scope);
-          return result({reason:"pre-dispatch-state-conflict"});
+          return result({ reason: "pre-dispatch-state-conflict" });
         }
         await schedule(scope);
         return result({ reason: "unsafe-shell" });
@@ -3071,158 +3385,160 @@ function createNativeLoopRuntime(options = {}) {
       id: request.id || id(),
       jobID: job.id,
       kind,
-      createdAt: now(),
+      createdAt: now2(),
       delivered: false,
       previous: { runCount: job.runCount || 0, lastRunAt: job.lastRunAt || 0, enabled: job.enabled }
     };
-    scope.admissionPending = true
-    job.v2Run = { id: run.id, kind, status: "admitting", phase: "reserved", createdAt: run.createdAt, ownerPID: process.pid, ownerHost: loopOwnerHostname() }
-    let claimed = false
-    let peerBlocked = false
+    scope.admissionPending = true;
+    job.v2Run = { id: run.id, kind, status: "admitting", phase: "reserved", createdAt: run.createdAt, ownerPID: process.pid, ownerHost: loopOwnerHostname() };
+    let claimed = false;
+    let peerBlocked = false;
     try {
-      const installed = typeof options.dedicatedGoalInstalled !== "function" || await options.dedicatedGoalInstalled()
+      const installed = typeof options.dedicatedGoalInstalled !== "function" || await options.dedicatedGoalInstalled();
       const claim = async () => {
-        if (!isCurrent()) return false
-        // Recheck the private Goal shard only inside the shared lease. The
-        // pre-lock native RPC checks cannot serialize independent writers.
-        if (installed && await nativeGoalReservesSession(scope.directory,scope.sessionID)) {
-          peerBlocked=true
-          return false
+        if (!isCurrent())
+          return false;
+        if (installed && await nativeGoalReservesSession(scope.directory, scope.sessionID)) {
+          peerBlocked = true;
+          return false;
         }
-        if (!isCurrent()) return false
-        return writeState(scope.directory,scope.sessionID,state,{admission:{jobID:run.jobID,runID:run.id}})
-      }
-      claimed = installed ? await withGoalAdmissionLease(scope.directory,scope.sessionID,claim) : await claim()
+        if (!isCurrent())
+          return false;
+        return writeState(scope.directory, scope.sessionID, state, { admission: { jobID: run.jobID, runID: run.id } });
+      };
+      claimed = installed ? await withGoalAdmissionLease(scope.directory, scope.sessionID, claim) : await claim();
     } catch (error) {
-      report(error)
-      await note(scope,"admission-lease-error",{jobID:run.jobID,message:String(error?.message||error)})
-      // A release failure after publication leaves a durable reservation.
-      // Never invoke the host when the write/lease result is uncertain.
-    } finally { scope.admissionPending = false }
+      report(error);
+      await note(scope, "admission-lease-error", { jobID: run.jobID, message: String(error?.message || error) });
+    } finally {
+      scope.admissionPending = false;
+    }
     if (peerBlocked) {
-      deferForGoal(scope)
-      return result({reason:"goal-owns-session"})
+      deferForGoal(scope);
+      return result({ reason: "goal-owns-session" });
     }
     if (!claimed) {
       await note(scope, "admission-conflict", { jobID: run.jobID });
       await schedule(scope);
       return result({ reason: "admission-conflict" });
     }
-    job = state.jobs.find(entry => entry.id === run.jobID);
-    if (!isCurrent() || !job || !eligible(job)) return withdrawPreparation(scope, run, "admission-withdrawn");
+    job = state.jobs.find((entry) => entry.id === run.jobID);
+    if (!isCurrent() || !job || !eligible(job))
+      return withdrawPreparation(scope, run, "admission-withdrawn");
     const reserved = await goalReserves(scope);
     if (reserved || !isCurrent()) {
       const withdrawn = await withdrawPreparation(scope, run, reserved ? "goal-owns-session" : "admission-withdrawn");
-      if (reserved) deferForGoal(scope);
+      if (reserved)
+        deferForGoal(scope);
       return withdrawn;
     }
     let latest = await read(scope);
-    let liveJob = latest.jobs.find(entry => entry.id === run.jobID);
-    const owns = candidate => isCurrent() && candidate?.v2Run?.id === run.id &&
-      eligible(candidate) && !latest.jobs.some(entry => entry.id !== run.jobID && entry.v2Run);
+    let liveJob = latest.jobs.find((entry) => entry.id === run.jobID);
+    const owns = (candidate) => isCurrent() && candidate?.v2Run?.id === run.id && eligible(candidate) && !latest.jobs.some((entry) => entry.id !== run.jobID && entry.v2Run);
     if (!owns(liveJob) || JSON.stringify(liveJob) !== JSON.stringify(job)) {
       return withdrawPreparation(scope, run, "admission-withdrawn");
     }
     state = latest;
     job = liveJob;
-    // Preflight and branch changes are real side effects. They must not run
-    // before the reservation is durable, even when no model prompt is sent.
-    const expectedReservation = {jobID:run.jobID,runID:run.id};
-    // Publish the preparing phase and confirm it before calling policy.prepare.
-    job.v2Run={...job.v2Run,phase:"preparing"};
-    if (!await writeState(scope.directory,scope.sessionID,state,{expectedReservation})) {
-      return withdrawPreparation(scope,run,"preparation-checkpoint-conflict",true);
+    const expectedReservation = { jobID: run.jobID, runID: run.id };
+    job.v2Run = { ...job.v2Run, phase: "preparing" };
+    if (!await writeState(scope.directory, scope.sessionID, state, { expectedReservation })) {
+      return withdrawPreparation(scope, run, "preparation-checkpoint-conflict", true);
     }
-    job=state.jobs.find(entry=>entry.id===run.jobID);
-    if (!isCurrent() || job?.v2Run?.id!==run.id || job.v2Run.phase!=="preparing" || !eligible(job)) {
-      return withdrawPreparation(scope,run,"preparation-interrupted",true);
+    job = state.jobs.find((entry) => entry.id === run.jobID);
+    if (!isCurrent() || job?.v2Run?.id !== run.id || job.v2Run.phase !== "preparing" || !eligible(job)) {
+      return withdrawPreparation(scope, run, "preparation-interrupted", true);
     }
     const preparationBaseline = JSON.stringify(job);
     const canPrepare = async () => {
-      if (!isCurrent()) return false;
-      if (typeof options.scopeAllowed === "function" && !await options.scopeAllowed(scope)) return false;
-      if (!isCurrent() || await goalReserves(scope) || !isCurrent()) return false;
+      if (!isCurrent())
+        return false;
+      if (typeof options.scopeAllowed === "function" && !await options.scopeAllowed(scope))
+        return false;
+      if (!isCurrent() || await goalReserves(scope) || !isCurrent())
+        return false;
       const observed = await read(scope);
-      const entry = observed.jobs.find(candidate=>candidate.id===run.jobID);
-      return isCurrent() && entry?.v2Run?.id===run.id && eligible(entry) &&
-        !observed.jobs.some(candidate=>candidate.id!==run.jobID && candidate.v2Run) &&
-        JSON.stringify(entry)===preparationBaseline;
+      const entry = observed.jobs.find((candidate) => candidate.id === run.jobID);
+      return isCurrent() && entry?.v2Run?.id === run.id && eligible(entry) && !observed.jobs.some((candidate) => candidate.id !== run.jobID && candidate.v2Run) && JSON.stringify(entry) === preparationBaseline;
     };
     let prepared = false;
     try {
       prepared = await policy.prepare(scope, job, canPrepare);
-      // A failed intermediate gate invalidates this preparation permanently.
-      // Do not allow a later successful probe to revive an empty prompt.
       if (prepared && kind === "prompt") {
         prepared = await canPrepare();
-        if (prepared) request.text = `${PREFIX}\n\n${await policy.buildPrompt(scope.directory, job)}`;
+        if (prepared)
+          request.text = `${PREFIX}
+
+${await policy.buildPrompt(scope.directory, job)}`;
       }
-      if (prepared) prepared = await canPrepare();
+      if (prepared)
+        prepared = await canPrepare();
     } catch (error) {
       policy.pause(job, "preparation-failed", true);
       job.lastError = String(error?.message || error);
     }
     if (!prepared || !isCurrent() || !eligible(job)) {
-      if (!job.paused && job.enabled !== false) policy.pause(job, "preparation-interrupted");
+      if (!job.paused && job.enabled !== false)
+        policy.pause(job, "preparation-interrupted");
       const reason = job.pauseReason || "preparation-interrupted";
       delete job.v2Run;
-      if (!await writeState(scope.directory, scope.sessionID, state, {expectedReservation})) {
+      if (!await writeState(scope.directory, scope.sessionID, state, { expectedReservation })) {
         return withdrawPreparation(scope, run, "preparation-conflict", true);
       }
       await schedule(scope);
-      return result({reason});
+      return result({ reason });
     }
-    job.v2Run = {...job.v2Run, phase:"admitting"};
+    job.v2Run = { ...job.v2Run, phase: "admitting" };
     const preparedSnapshot = JSON.stringify(job);
-    if (!await writeState(scope.directory, scope.sessionID, state, {expectedReservation})) {
+    if (!await writeState(scope.directory, scope.sessionID, state, { expectedReservation })) {
       return withdrawPreparation(scope, run, "preparation-conflict", true);
     }
-    // The peer, location or foreground boundary may have changed during
-    // preparation. Do not replay preflight automatically after withdrawal.
     const peer = await goalReserves(scope);
-    if (peer || !isCurrent() || (typeof options.scopeAllowed === "function" && !await options.scopeAllowed(scope))) {
+    if (peer || !isCurrent() || typeof options.scopeAllowed === "function" && !await options.scopeAllowed(scope)) {
       return withdrawPreparation(scope, run, peer ? "goal-owns-session-after-preparation" : "preparation-interrupted", true);
     }
     latest = await read(scope);
-    liveJob = latest.jobs.find(entry => entry.id === run.jobID);
+    liveJob = latest.jobs.find((entry) => entry.id === run.jobID);
     if (!owns(liveJob) || JSON.stringify(liveJob) !== preparedSnapshot) {
       return withdrawPreparation(scope, run, "preparation-conflict", true);
     }
     state = latest;
     job = liveJob;
     scope.active = run;
-    // Exact requested IDs also let a later terminal event identify an
-    // operation whose response was lost. Commands have no such guarantee.
     run.inboxID = request.id;
-    if (kind === "shell") run.shellID = request.id;
+    if (kind === "shell")
+      run.shellID = request.id;
     clear(scope, "timer");
     let invoked = false;
     try {
       const invoke = () => {
-        if (!isCurrent() || scope.active !== run) throw new Error("Native admission boundary changed before invocation");
+        if (!isCurrent() || scope.active !== run)
+          throw new Error("Native admission boundary changed before invocation");
         invoked = true;
-        if (kind === "prompt") return options.prompt(request);
-        if (kind === "compact" || kind === "cadence") return options.compact(request);
-        if (kind === "shell") return options.shell(request);
+        if (kind === "prompt")
+          return options.prompt(request);
+        if (kind === "compact" || kind === "cadence")
+          return options.compact(request);
+        if (kind === "shell")
+          return options.shell(request);
         return options.command(request);
       };
       const raw = await awaitNativeLoopAdmission(invoke);
       const response = raw?.data ?? raw;
-      if (raw === false || raw?.accepted === false || raw?.error ||
-          response === false || response?.accepted === false || response?.error) {
+      if (raw === false || raw?.accepted === false || raw?.error || response === false || response?.accepted === false || response?.error) {
         const failure = raw?.error ?? response?.error;
         throw new Error(String(failure?.message || failure || "Native admission rejected"));
       }
-      const confirmedID=response?.id ?? response?.shell?.id ?? raw?.id;
-      if (kind==="prompt" && confirmedID!==request.id) {
+      const confirmedID = response?.id ?? response?.shell?.id ?? raw?.id;
+      if (kind === "prompt" && confirmedID !== request.id) {
         throw new Error("Native prompt response did not confirm the requested inbox ID");
       }
-      if (request.id && confirmedID && confirmedID!==request.id) {
+      if (request.id && confirmedID && confirmedID !== request.id) {
         throw new Error("Native admission returned an unexpected identity");
       }
       run.inboxID = confirmedID || request.id;
-      run.shellID = kind === "shell" ? (confirmedID || request.id) : undefined;
-      job = await checkpointAdmission(scope,run,job);
+      run.shellID = kind === "shell" ? confirmedID || request.id : undefined;
+      job = await checkpointAdmission(scope, run, job);
       await note(scope, "admitted", { jobID: job.id, kind, inboxID: run.inboxID, runCount: job.runCount });
       if (!eventStreamLost && current(scope) && job.timeoutMs > 0) {
         scope.deadline = setTimer(() => enqueue(scope, () => scope.active === run ? pauseActive(scope, "timeout-waiting-for-host-boundary") : result()).catch(report), Math.min(job.timeoutMs, 2147483647));
@@ -3230,24 +3546,20 @@ function createNativeLoopRuntime(options = {}) {
       }
       if (kind === "command" && !eventStreamLost && current(scope)) {
         Promise.resolve().then(async () => {
-          if (eventStreamLost || !current(scope) || scope.active!==run) return false;
-          const response=await options.wait({sessionID:scope.sessionID});
-          const payload=response?.data ?? response;
-          if (response===false || response?.accepted===false || response?.error ||
-              payload===false || payload?.accepted===false || payload?.error) {
+          if (eventStreamLost || !current(scope) || scope.active !== run)
+            return false;
+          const response2 = await options.wait({ sessionID: scope.sessionID });
+          const payload = response2?.data ?? response2;
+          if (response2 === false || response2?.accepted === false || response2?.error || payload === false || payload?.accepted === false || payload?.error) {
             throw new Error("Native command wait was rejected or failed");
           }
           return true;
-        }).then(
-          confirmed=>enqueue(scope,async()=>{
-            if (!confirmed || eventStreamLost || scope.active!==run) return result();
-            run.commandFinished=true;
-            return finish(scope);
-          }),
-          ()=>enqueue(scope,()=>!eventStreamLost && scope.active===run
-            ? pauseActive(scope,"command-wait-uncertain")
-            : result({reason:"stale-command-failure"})),
-        ).catch(report);
+        }).then((confirmed) => enqueue(scope, async () => {
+          if (!confirmed || eventStreamLost || scope.active !== run)
+            return result();
+          run.commandFinished = true;
+          return finish(scope);
+        }), () => enqueue(scope, () => !eventStreamLost && scope.active === run ? pauseActive(scope, "command-wait-uncertain") : result({ reason: "stale-command-failure" }))).catch(report);
       }
       if (kind === "shell" && response?.status && response.status !== "running") {
         run.shellFinished = true;
@@ -3258,63 +3570,59 @@ function createNativeLoopRuntime(options = {}) {
       return result({ dispatched: true, job, kind, request });
     } catch (error) {
       if (!invoked) {
-        // No native call escaped this runtime. Do not strand a reservation
-        // solely because a foreground hook changed the dispatch gate.
-        if (scope.active===run) delete scope.active;
-        return withdrawPreparation(scope,run,"admission-withdrawn-before-invocation",true);
+        if (scope.active === run)
+          delete scope.active;
+        return withdrawPreparation(scope, run, "admission-withdrawn-before-invocation", true);
       }
       const detail = error instanceof Error ? error.message : String(error);
-      const preserved = await pauseUncertainAdmission(scope,run,detail);
-      await note(scope,"admission-failed",{jobID:run.jobID,message:detail,checkpointPreserved:preserved});
-      return result({reason:"admission-uncertain",error:detail});
+      const preserved = await pauseUncertainAdmission(scope, run, detail);
+      await note(scope, "admission-failed", { jobID: run.jobID, message: detail, checkpointPreserved: preserved });
+      return result({ reason: "admission-uncertain", error: detail });
     }
   }
-  // A durable "reserved" phase precedes every side-effectful preparation.
-  // Only recover that phase after a same-host owner PID is definitively gone.
-  // Older receipts, preparation already started, and ambiguous admissions
-  // always remain reserved. Never use elapsed time as ownership evidence.
   function localReservationOwner(run) {
-    return typeof run?.id==="string" && /^msg_loop_[0-9a-f]{32}$/.test(run.id) &&
-      run.ownerHost===loopOwnerHostname() &&
-      Number.isSafeInteger(run.ownerPID) && run.ownerPID>0 &&
-      run.ownerPID<=2147483647 && run.ownerPID!==process.pid;
+    return typeof run?.id === "string" && /^msg_loop_[0-9a-f]{32}$/.test(run.id) && run.ownerHost === loopOwnerHostname() && Number.isSafeInteger(run.ownerPID) && run.ownerPID > 0 && run.ownerPID <= 2147483647 && run.ownerPID !== process.pid;
   }
-
   function unstartedOwnerCandidate(job) {
-    const run=job?.v2Run;
-    return run?.status==="admitting" && run.phase==="reserved" && localReservationOwner(run);
+    const run = job?.v2Run;
+    return run?.status === "admitting" && run.phase === "reserved" && localReservationOwner(run);
   }
-
   function reservationOwnerGone(run) {
-    if (!localReservationOwner(run)) return false;
-    try { process.kill(run.ownerPID,0); return false; }
-    catch (error) { return error?.code==="ESRCH"; }
+    if (!localReservationOwner(run))
+      return false;
+    try {
+      process.kill(run.ownerPID, 0);
+      return false;
+    } catch (error) {
+      return error?.code === "ESRCH";
+    }
   }
-
   function abandonedBeforePreparation(job) {
     return unstartedOwnerCandidate(job) && reservationOwnerGone(job.v2Run);
   }
-
   async function recoverUnstartedReservation(scope, state, idle) {
-    const candidate=state.jobs.filter(job=>job.v2Run);
-    if (candidate.length!==1 || !abandonedBeforePreparation(candidate[0]) || !idle()) return false;
-    const job=candidate[0], run=job.v2Run;
-    const expectedReservation={jobID:job.id,runID:run.id};
-    // This is not a run failure or a retry. Pause the saved job for review;
-    // retain its counters, and remove only an explicitly stopped job.
-    if (!job.paused && !job.stopRequested) policy.pause(job,"abandoned-before-preparation");
-    job.lastTerminalAt=now();
-    job.lastFinalization="abandoned-before-preparation";
+    const candidate = state.jobs.filter((job2) => job2.v2Run);
+    if (candidate.length !== 1 || !abandonedBeforePreparation(candidate[0]) || !idle())
+      return false;
+    const job = candidate[0], run = job.v2Run;
+    const expectedReservation = { jobID: job.id, runID: run.id };
+    if (!job.paused && !job.stopRequested)
+      policy.pause(job, "abandoned-before-preparation");
+    job.lastTerminalAt = now2();
+    job.lastFinalization = "abandoned-before-preparation";
     delete job.v2Run;
-    if (job.stopRequested) state.jobs=state.jobs.filter(entry=>entry.id!==job.id);
-    if (!idle()) return false;
-    if (!await writeState(scope.directory,scope.sessionID,state,{expectedReservation})) return false;
-    await note(scope,"abandoned-before-preparation",{jobID:job.id,runID:run.id});
+    if (job.stopRequested)
+      state.jobs = state.jobs.filter((entry) => entry.id !== job.id);
+    if (!idle())
+      return false;
+    if (!await writeState(scope.directory, scope.sessionID, state, { expectedReservation }))
+      return false;
+    await note(scope, "abandoned-before-preparation", { jobID: job.id, runID: run.id });
     return true;
   }
-
   async function advance(scope) {
-    if (eventStreamLost) return result({ reason: "event-stream-unavailable" });
+    if (eventStreamLost)
+      return result({ reason: "event-stream-unavailable" });
     if (!current(scope) || scope.busy || scope.compaction || scope.active || scope.backgroundPending)
       return result({ reason: "host-not-idle" });
     const epoch = scope.epoch;
@@ -3324,13 +3632,13 @@ function createNativeLoopRuntime(options = {}) {
       return result({ reason: "host-not-idle" });
     const unresolved = (state.jobs || []).filter((job) => job.v2Run);
     if (unresolved.length) {
-      const idle=()=>!eventStreamLost&&current(scope)&&scope.epoch===epoch&&!scope.busy&&!scope.compaction&&!scope.active&&!scope.admissionPending&&!scope.backgroundPending;
-      if (await recoverUnstartedReservation(scope,state,idle)) {
+      const idle = () => !eventStreamLost && current(scope) && scope.epoch === epoch && !scope.busy && !scope.compaction && !scope.active && !scope.admissionPending && !scope.backgroundPending;
+      if (await recoverUnstartedReservation(scope, state, idle)) {
         await schedule(scope);
-        return result({reason:"abandoned-before-preparation"});
+        return result({ reason: "abandoned-before-preparation" });
       }
       await schedule(scope);
-      return result({reason:"persisted-admission-reserved",unresolved:unresolved.length});
+      return result({ reason: "persisted-admission-reserved", unresolved: unresolved.length });
     }
     if (!(state.jobs || []).some(eligible))
       return result();
@@ -3339,13 +3647,13 @@ function createNativeLoopRuntime(options = {}) {
       return result({ reason: "goal-owns-session" });
     }
     delete scope.goalRetryDelay;
-    // Rotate eligible jobs, retaining stored list order for selectors.
-    const candidates=[...(state.jobs||[])].sort((a,b)=>{
-      const ar=Number(a.runNowRequestedAt)||0,br=Number(b.runNowRequestedAt)||0;
-      if (Boolean(ar)!==Boolean(br)) return ar?-1:1;
-      if (ar&&br&&ar!==br) return ar-br;
-      return (Number(a.lastRunAt)||0)-(Number(b.lastRunAt)||0) ||
-        (Number(a.runCount)||0)-(Number(b.runCount)||0);
+    const candidates = [...state.jobs || []].sort((a, b) => {
+      const ar = Number(a.runNowRequestedAt) || 0, br = Number(b.runNowRequestedAt) || 0;
+      if (Boolean(ar) !== Boolean(br))
+        return ar ? -1 : 1;
+      if (ar && br && ar !== br)
+        return ar - br;
+      return (Number(a.lastRunAt) || 0) - (Number(b.lastRunAt) || 0) || (Number(a.runCount) || 0) - (Number(b.runCount) || 0);
     });
     for (const job of candidates) {
       if (!eligible(job))
@@ -3357,34 +3665,39 @@ function createNativeLoopRuntime(options = {}) {
       const safe = () => !eventStreamLost && current(scope) && !scope.busy && !scope.compaction && !scope.active && !scope.backgroundPending && scope.epoch === epoch;
       if (!safe())
         return result({ reason: "foreground-or-compaction" });
-      // Commit asynchronous stop decisions against the exact selected job.
       let mayContinue;
-      try { mayContinue=await policy.checkStop(scope,job); }
-      catch(error) {
-        if (!safe()) return result({reason:"terminal-boundary-changed"});
-        policy.pause(job,"stop-check-unavailable");
-        job.lastError=String(error?.message||error).slice(0,1000);
-        mayContinue=false;
+      try {
+        mayContinue = await policy.checkStop(scope, job);
+      } catch (error) {
+        if (!safe())
+          return result({ reason: "terminal-boundary-changed" });
+        policy.pause(job, "stop-check-unavailable");
+        job.lastError = String(error?.message || error).slice(0, 1000);
+        mayContinue = false;
       }
-      if (!safe()) return result({reason:"terminal-boundary-changed"});
+      if (!safe())
+        return result({ reason: "terminal-boundary-changed" });
       if (!mayContinue) {
-        if (!await writeState(scope.directory,scope.sessionID,state,{expectedJobs:[job.id]})) {
+        if (!await writeState(scope.directory, scope.sessionID, state, { expectedJobs: [job.id] })) {
           await schedule(scope);
-          return result({reason:"stop-check-conflict"});
+          return result({ reason: "stop-check-conflict" });
         }
-        const stopped=state.jobs.find(entry=>entry.id===job.id);
+        const stopped = state.jobs.find((entry) => entry.id === job.id);
         if (safe() && stopped?.paused && !stopped.v2Run) {
           try {
-            if (!await goalReserves(scope) && safe()) await policy.notify(scope,stopped,stopped.pauseReason);
-          } catch(error) { report(error); }
+            if (!await goalReserves(scope) && safe())
+              await policy.notify(scope, stopped, stopped.pauseReason);
+          } catch (error) {
+            report(error);
+          }
         }
         await schedule(scope);
-        return result({reason:stopped?.pauseReason||"stop-check-settled"});
+        return result({ reason: stopped?.pauseReason || "stop-check-settled" });
       }
-      if (dueAt(job) > now())
+      if (dueAt(job) > now2())
         continue;
       const kind = actionKind(job.action, job);
-      const cadence = kind !== "compact" && job.runCount > 0 && (job.compactEveryRuns > 0 && job.runCount - (job.lastCompactRunCount || 0) >= job.compactEveryRuns || job.compactEveryMs > 0 && now() - (job.lastCompactAt || Date.parse(job.createdAt)) >= job.compactEveryMs);
+      const cadence = kind !== "compact" && job.runCount > 0 && (job.compactEveryRuns > 0 && job.runCount - (job.lastCompactRunCount || 0) >= job.compactEveryRuns || job.compactEveryMs > 0 && now2() - (job.lastCompactAt || Date.parse(job.createdAt)) >= job.compactEveryMs);
       return dispatch(scope, state, job, cadence ? "cadence" : kind);
     }
     await schedule(scope);
@@ -3394,9 +3707,10 @@ function createNativeLoopRuntime(options = {}) {
     if (eventStreamLost && (event.name === "loop" || OPENCODE_LOOP_V2_PRESET_NAMES.includes(event.name) || ["loop-now", "loop-resume"].includes(event.name))) {
       return result({ accepted: false, error: "Loop event stream unavailable. Reload OpenCode and review unresolved admissions before starting or resuming work." });
     }
-    const readOnly=["loop-status","loop-export"].includes(event.name);
-    const state = readOnly ? await peekState(scope.directory,scope.sessionID) : await read(scope);
-    if (eventStreamLost && (event.name === "loop" || OPENCODE_LOOP_V2_PRESET_NAMES.includes(event.name) || ["loop-now", "loop-resume"].includes(event.name))) return result({ accepted: false, error: "Loop event stream unavailable; reload OpenCode." });
+    const readOnly = ["loop-status", "loop-export"].includes(event.name);
+    const state = readOnly ? await peekState(scope.directory, scope.sessionID) : await read(scope);
+    if (eventStreamLost && (event.name === "loop" || OPENCODE_LOOP_V2_PRESET_NAMES.includes(event.name) || ["loop-now", "loop-resume"].includes(event.name)))
+      return result({ accepted: false, error: "Loop event stream unavailable; reload OpenCode." });
     const target = String(event.arguments || "").trim() || "all";
     if (event.name === "loop" || OPENCODE_LOOP_V2_PRESET_NAMES.includes(event.name)) {
       const defaults = event.name === "loop" ? {} : presetDefaults(event.name);
@@ -3420,7 +3734,7 @@ function createNativeLoopRuntime(options = {}) {
         return result({ accepted: false, reason: "unsupported", blockers, error: blockers.join(" ") });
       const job = parsed.job;
       job.name = String(job.name || "default");
-      job.createdAt = new Date(now()).toISOString();
+      job.createdAt = new Date(now2()).toISOString();
       job.lastRunAt = 0;
       if (job.watchPaths?.length)
         job.watchSnapshot = await policy.snapshotPaths(scope.directory, job.watchPaths);
@@ -3429,79 +3743,83 @@ function createNativeLoopRuntime(options = {}) {
         return result({ accepted: false, error: "Pause/stop the existing in-flight job before replacing it." });
       state.jobs = job.multi ? jobs : jobs.filter((other) => (other.name || "default") !== job.name);
       state.jobs.push(job);
-      if (eventStreamLost || !current(scope)) return result({accepted:false,error:"Scheduler changed while creating the job."});
-      const replacedIDs=job.multi?[]:jobs.filter(other=>(other.name||"default")===job.name).map(other=>other.id);
-      if (!await writeState(scope.directory,scope.sessionID,state,{expectedJobs:replacedIDs,replaceName:job.multi?undefined:job.name,newJobID:job.id})) {
-        return result({accepted:false,reason:"state-conflict",error:"Loop jobs changed during creation. Reopen status and retry."});
+      if (eventStreamLost || !current(scope))
+        return result({ accepted: false, error: "Scheduler changed while creating the job." });
+      const replacedIDs = job.multi ? [] : jobs.filter((other) => (other.name || "default") === job.name).map((other) => other.id);
+      if (!await writeState(scope.directory, scope.sessionID, state, { expectedJobs: replacedIDs, replaceName: job.multi ? undefined : job.name, newJobID: job.id })) {
+        return result({ accepted: false, reason: "state-conflict", error: "Loop jobs changed during creation. Reopen status and retry." });
       }
-      try { await schedule(scope); }
-      catch (error) {
+      try {
+        await schedule(scope);
+      } catch (error) {
         report(error);
-        return result({accepted:true,job,warning:"Loop job was saved, but scheduling could not be confirmed. Inspect /loop-status before retrying."});
+        return result({ accepted: true, job, warning: "Loop job was saved, but scheduling could not be confirmed. Inspect /loop-status before retrying." });
       }
       return result({ accepted: true, job });
     }
     if (event.name === "loop-status" || event.name === "loop-export") {
-      const status = formatOpenCode2LoopStatus(state, now(), {liveReserved:Boolean(scope.active||scope.admissionPending),streamAvailable:!eventStreamLost});
+      const status = formatOpenCode2LoopStatus(state, now2(), { liveReserved: Boolean(scope.active || scope.admissionPending), streamAvailable: !eventStreamLost });
       const text = event.name === "loop-export" ? JSON.stringify(state, null, 2) : status.text;
-      if (!current(scope) || (typeof options.scopeAllowed==="function" && !await options.scopeAllowed(scope))) {
-        return result({accepted:false,error:"Loop report session location changed."});
+      if (!current(scope) || typeof options.scopeAllowed === "function" && !await options.scopeAllowed(scope)) {
+        return result({ accepted: false, error: "Loop report session location changed." });
       }
-      await sendNativeLoopReport(options.prompt,{sessionID:scope.sessionID,text},()=>current(scope));
+      await sendNativeLoopReport(options.prompt, { sessionID: scope.sessionID, text }, () => current(scope));
       return result({ accepted: true, status });
     }
     if (!["loop-now", "loop-pause", "loop-resume", "loop-stop", "loop-remove", "loop-clear"].includes(event.name))
       return { handled: false };
-    if (event.name === "loop-clear" && target.toLowerCase() !== "all") return result({accepted:false,error:"/loop-clear accepts no job selector; use /loop-stop id:<job-id>."});
+    if (event.name === "loop-clear" && target.toLowerCase() !== "all")
+      return result({ accepted: false, error: "/loop-clear accepts no job selector; use /loop-stop id:<job-id>." });
     const exactID = target.startsWith("id:") ? target.slice(3) : undefined;
-    if (exactID !== undefined && (state.jobs || []).filter(job => job.id === exactID).length !== 1) return result({accepted:false,error:"Selected Loop job no longer exists or its identity is ambiguous."});
+    if (exactID !== undefined && (state.jobs || []).filter((job) => job.id === exactID).length !== 1)
+      return result({ accepted: false, error: "Selected Loop job no longer exists or its identity is ambiguous." });
     const matches = (job, index) => event.name === "loop-clear" || (exactID !== undefined ? job.id === exactID : matchJob(job, target, index));
-    // Freeze the selected identities before awaiting a merged state write.
-    const selectedIDs = new Set((state.jobs || []).filter(matches).map(job=>job.id));
+    const selectedIDs = new Set((state.jobs || []).filter(matches).map((job) => job.id));
     const hadUnresolved = (state.jobs || []).some((job) => job.v2Run);
-    const touchedIDs=new Set();
-    const stopping=["loop-stop","loop-remove","loop-clear"].includes(event.name);
-    let count = 0;
+    const touchedIDs = new Set;
+    const stopping = ["loop-stop", "loop-remove", "loop-clear"].includes(event.name);
+    let count2 = 0;
     for (const [index, job] of (state.jobs || []).entries()) {
-      if (!selectedIDs.has(job.id)) continue;
-      // Reject jobs which cannot run without a new user-defined budget/limit.
-      if (["loop-now", "loop-resume"].includes(event.name) && (job.v2Run || job.enabled === false || (job.maxRuns > 0 && (job.runCount || 0) >= job.maxRuns) || blocked(job).length)) continue;
-      count++;
+      if (!selectedIDs.has(job.id))
+        continue;
+      if (["loop-now", "loop-resume"].includes(event.name) && (job.v2Run || job.enabled === false || job.maxRuns > 0 && (job.runCount || 0) >= job.maxRuns || blocked(job).length))
+        continue;
+      count2++;
       touchedIDs.add(job.id);
       if (["loop-pause", "loop-stop", "loop-remove", "loop-clear"].includes(event.name)) {
-        const stopping = event.name !== "loop-pause";
-        policy.pause(job, stopping && (job.v2Run || scope.active?.jobID === job.id) ? "stop-awaiting-terminal" : "user-paused");
-        if (stopping && (job.v2Run || scope.active?.jobID === job.id)) job.stopRequested = true;
+        const stopping2 = event.name !== "loop-pause";
+        policy.pause(job, stopping2 && (job.v2Run || scope.active?.jobID === job.id) ? "stop-awaiting-terminal" : "user-paused");
+        if (stopping2 && (job.v2Run || scope.active?.jobID === job.id))
+          job.stopRequested = true;
       } else if (!job.v2Run) {
         job.paused = false;
         delete job.pauseReason;
         delete job.stopRequested;
         if (event.name === "loop-now" || event.name === "loop-resume")
-          job.runNowRequestedAt = Math.max(1, now());
+          job.runNowRequestedAt = Math.max(1, now2());
       }
     }
-    if (!count) return result({ accepted: false, error: selectedIDs.size ? "Selected jobs are disabled, unsupported by this host, at their run limit, or have unresolved admissions; review them before resuming." : "No matching Loop jobs." });
+    if (!count2)
+      return result({ accepted: false, error: selectedIDs.size ? "Selected jobs are disabled, unsupported by this host, at their run limit, or have unresolved admissions; review them before resuming." : "No matching Loop jobs." });
     if (stopping) {
-      state.jobs=state.jobs.filter(job=>!touchedIDs.has(job.id)||scope.active?.jobID===job.id||job.v2Run);
+      state.jobs = state.jobs.filter((job) => !touchedIDs.has(job.id) || scope.active?.jobID === job.id || job.v2Run);
     }
-    if (!current(scope) || (eventStreamLost && ["loop-now","loop-resume"].includes(event.name))) {
-      return result({accepted:false,reason:"scheduler-changed",error:"Loop scheduler changed during the command; inspect status."});
+    if (!current(scope) || eventStreamLost && ["loop-now", "loop-resume"].includes(event.name)) {
+      return result({ accepted: false, reason: "scheduler-changed", error: "Loop scheduler changed during the command; inspect status." });
     }
-    if (!await writeState(scope.directory,scope.sessionID,state,{expectedJobs:[...touchedIDs]})) {
-      return result({accepted:false,reason:"state-conflict",error:"Selected Loop jobs changed during the command. Reopen status and retry."});
+    if (!await writeState(scope.directory, scope.sessionID, state, { expectedJobs: [...touchedIDs] })) {
+      return result({ accepted: false, reason: "state-conflict", error: "Selected Loop jobs changed during the command. Reopen status and retry." });
     }
-    // Do not merge a second deletion from a stale pre-cancellation snapshot.
-    // The exact cancellation settlement removes stop-requested jobs itself.
     try {
-      if (state.jobs.some(job=>job.id===scope.active?.jobID&&job.paused)) await cancelPending(scope,state);
-      const latest=await read(scope);
+      if (state.jobs.some((job) => job.id === scope.active?.jobID && job.paused))
+        await cancelPending(scope, state);
+      const latest = await read(scope);
       await schedule(scope);
-      return result({accepted:true,count,target,releasedReservation:hadUnresolved&&!scope.active&&!latest.jobs.some(job=>job.v2Run)});
-    } catch(error) {
+      return result({ accepted: true, count: count2, target, releasedReservation: hadUnresolved && !scope.active && !latest.jobs.some((job) => job.v2Run) });
+    } catch (error) {
       report(error);
-      return result({accepted:true,count,target,releasedReservation:false,warning:"Loop control change was saved, but its follow-up is uncertain. Inspect /loop-status before retrying."});
+      return result({ accepted: true, count: count2, target, releasedReservation: false, warning: "Loop control change was saved, but its follow-up is uncertain. Inspect /loop-status before retrying." });
     }
-
   }
   async function onEvent(event) {
     if (disposed)
@@ -3514,13 +3832,12 @@ function createNativeLoopRuntime(options = {}) {
     if (!scope)
       return { handled: false };
     if (event.kind === "background") {
-      // The 2.4.4 idle hook reports jobs owned by this session and descendants.
-      // Only this session's jobs will reliably wake it again; descendant jobs
-      // are informational. Never dispatch or verify from inside the idle hook.
       const pending = event.pending === true;
-      if (pending && !scope.backgroundPending) scope.epoch++;
+      if (pending && !scope.backgroundPending)
+        scope.epoch++;
       scope.backgroundPending = pending;
-      if (pending) clear(scope, "timer");
+      if (pending)
+        clear(scope, "timer");
       return result({ reason: pending ? "waiting-for-background-work" : "background-clear" });
     }
     if (event.kind === "foreground") {
@@ -3532,15 +3849,10 @@ function createNativeLoopRuntime(options = {}) {
       return result({ reason: "foreground-admission" });
     }
     if (event.kind === "compaction" && event.action === "started") {
-      // The generic compaction hook and the raw start event describe the
-      // same boundary. The hook has no input ID; never erase the raw identity
-      // or already observed terminal information with that weaker signal.
       const existing = scope.compaction;
-      if (!existing || (existing.inputID && event.inputID && existing.inputID !== event.inputID)) {
-        // A new compaction is a new activity boundary, even when the host
-        // already reported busy. Invalidate queued older terminal events.
+      if (!existing || existing.inputID && event.inputID && existing.inputID !== event.inputID) {
         scope.epoch++;
-        scope.compaction = {ended:false,terminal:false,inputID:event.inputID};
+        scope.compaction = { ended: false, terminal: false, inputID: event.inputID };
       } else if (event.inputID && !existing.inputID) {
         existing.inputID = event.inputID;
       }
@@ -3551,7 +3863,8 @@ function createNativeLoopRuntime(options = {}) {
       return result({ reason: "compacting" });
     }
     if (event.kind === "session" && event.action === "status" && ["busy", "retry"].includes(event.status)) {
-      if (!scope.busy) scope.epoch++;
+      if (!scope.busy)
+        scope.epoch++;
       scope.busy = true;
       clear(scope, "timer");
       return result();
@@ -3564,40 +3877,43 @@ function createNativeLoopRuntime(options = {}) {
       scopes.delete(scope.key);
       return result({ disposedScope: true });
     }
-    // Foreground/compaction hooks can run while this event waits for an
-    // earlier asynchronous task or a location lookup. Do not let an old
-    // session terminal clear a newer busy boundary.
     const observedEpoch = scope.epoch;
     const sameBoundary = () => !eventStreamLost && current(scope) && scope.epoch === observedEpoch;
     return enqueue(scope, async () => {
       if ((event.kind === "session" || event.kind === "compaction") && !sameBoundary()) {
-        return result({reason:"stale-activity-boundary"});
+        return result({ reason: "stale-activity-boundary" });
       }
       if (event.kind === "command" && event.action === "executed")
         return command(scope, event);
       if (event.kind === "inbox") {
         if (!scope.active) {
-          const recovered=await recoverPersistedInboxEvent(scope,event);
-          if (recovered) return recovered;
+          const recovered = await recoverPersistedInboxEvent(scope, event);
+          if (recovered)
+            return recovered;
         }
         if (scope.active && event.inboxID && (scope.active.inboxID === event.inboxID || scope.active.id === event.inboxID)) {
           if (event.action === "delivered") {
-            const run=scope.active;
-            run.delivered=true;
-            await checkpointDelivery(scope,run);
+            const run = scope.active;
+            run.delivered = true;
+            await checkpointDelivery(scope, run);
           }
           if (event.action === "cancelled") {
             const run = scope.active;
-            if (run.delivered) return result({reason:"stale-inbox-cancellation"});
-            if (!await releaseOwnedTerminal(scope, run, job => {
-              if (job.v2Run.delivered===true) return false;
-              refundAdmission(job,run);
-              job.lastTerminalAt=now();
-              job.lastFinalization="inbox-cancelled";
-              if (!job.stopRequested && !job.paused) policy.pause(job,"inbox-cancelled");
-            })) return result({reason:"terminal-release-conflict"});
-            if (scope.active===run) delete scope.active;
-            clear(scope,"deadline");
+            if (run.delivered)
+              return result({ reason: "stale-inbox-cancellation" });
+            if (!await releaseOwnedTerminal(scope, run, (job) => {
+              if (job.v2Run.delivered === true)
+                return false;
+              refundAdmission(job, run);
+              job.lastTerminalAt = now2();
+              job.lastFinalization = "inbox-cancelled";
+              if (!job.stopRequested && !job.paused)
+                policy.pause(job, "inbox-cancelled");
+            }))
+              return result({ reason: "terminal-release-conflict" });
+            if (scope.active === run)
+              delete scope.active;
+            clear(scope, "deadline");
             await advance(scope);
             return result({ reason: "inbox-cancelled" });
           }
@@ -3605,8 +3921,8 @@ function createNativeLoopRuntime(options = {}) {
         return result();
       }
       if (event.kind === "shell" && event.action === "uncertain" && scope.active?.kind === "shell" && event.shellID && scope.active.shellID === event.shellID) {
-        const run=scope.active;
-        return pauseActive(scope,"shell-termination-uncertain",true,()=>!eventStreamLost && current(scope) && scope.active===run);
+        const run = scope.active;
+        return pauseActive(scope, "shell-termination-uncertain", true, () => !eventStreamLost && current(scope) && scope.active === run);
       }
       if (event.kind === "shell" && event.action === "ended" && scope.active?.kind === "shell" && event.shellID && scope.active.shellID === event.shellID) {
         scope.active.shellFinished = true;
@@ -3618,57 +3934,55 @@ function createNativeLoopRuntime(options = {}) {
       if (event.kind === "session" && ["error", "failed", "interrupted"].includes(event.action) || event.kind === "compaction" && event.action === "failed") {
         const run = scope.active;
         if (event.kind === "compaction" && event.action === "failed") {
-          const owned = ["compact","cadence"].includes(run?.kind) && event.reason==="manual" &&
-            ((event.inputID && event.inputID===run.inboxID) || (!event.inputID && run.compactionStarted && scope.compaction?.inputID===run.inboxID));
+          const owned = ["compact", "cadence"].includes(run?.kind) && event.reason === "manual" && (event.inputID && event.inputID === run.inboxID || !event.inputID && run.compactionStarted && scope.compaction?.inputID === run.inboxID);
           if (!owned) {
-            // An unrelated summary error does not prove the foreground
-            // execution has ended. Wait for its actual terminal boundary.
-            const boundary=scope.compaction;
-            if (boundary && (!event.inputID || !boundary.inputID || event.inputID===boundary.inputID)) {
-              boundary.ended=true;
-              // Execution success may arrive before the unrelated summary
-              // failure. Consume both observations in either order, but
-              // require an exact compaction identity for this early release.
-              // finish() still requires the active run's own completion
-              // evidence; never mark an unrelated manual compact finished.
-              if (boundary.terminal && event.inputID && boundary.inputID===event.inputID && sameBoundary()) {
+            const boundary = scope.compaction;
+            if (boundary && (!event.inputID || !boundary.inputID || event.inputID === boundary.inputID)) {
+              boundary.ended = true;
+              if (boundary.terminal && event.inputID && boundary.inputID === event.inputID && sameBoundary()) {
                 delete scope.compaction;
-                scope.busy=false;
+                scope.busy = false;
                 return scope.active ? finish(scope) : advance(scope);
               }
             }
-            return result({reason:"unowned-compaction-failed"});
+            return result({ reason: "unowned-compaction-failed" });
           }
         }
         delete scope.compaction;
-        scope.busy=false;
+        scope.busy = false;
         const detail = String(event.error || "").replace(/\s+/g, " ").trim().slice(0, 160);
         const reason = event.kind === "compaction" ? `compaction-failed${detail ? `: ${detail}` : ""}` : event.reason || `${event.kind}-${event.action}`;
         if (!run) {
           await schedule(scope);
           return result({ reason: "unowned-session-error" });
         }
+        const resumed = event.kind === "session" ? await resumeFailedActive(scope, run, reason) : undefined;
+        if (resumed)
+          return resumed;
         const paused = await pauseActive(scope, reason, true, sameBoundary);
-        if (paused.reason==="pause-conflict") return paused;
-        // A session error is not proof of an independent shell/compaction terminal.
-        if (run && ((run.kind === "prompt" && run.delivered) || (["compact","cadence"].includes(run.kind) && event.kind === "compaction" && event.action === "failed"))) {
-          if (!await releaseOwnedTerminal(scope, run, live => {
-            live.lastTerminalAt=now();
-            live.lastFinalization=event.kind==="compaction"?"compaction-failed":"execution-failed";
-          }, () => sameBoundary() && scope.active===run)) return result({reason:"terminal-release-conflict"});
-          if (scope.active===run) delete scope.active;
+        if (paused.reason === "pause-conflict")
+          return paused;
+        if (run && (run.kind === "prompt" && run.delivered || ["compact", "cadence"].includes(run.kind) && event.kind === "compaction" && event.action === "failed")) {
+          if (!await releaseOwnedTerminal(scope, run, (live) => {
+            live.lastTerminalAt = now2();
+            live.lastFinalization = event.kind === "compaction" ? "compaction-failed" : "execution-failed";
+          }, () => sameBoundary() && scope.active === run))
+            return result({ reason: "terminal-release-conflict" });
+          if (scope.active === run)
+            delete scope.active;
         }
-        if (!scope.active) await schedule(scope);
+        if (!scope.active)
+          await schedule(scope);
         return paused;
       }
       if (event.kind === "compaction" && event.action === "ended") {
-        if (scope.compaction?.inputID && event.inputID && scope.compaction.inputID!==event.inputID) {
-          return result({reason:"stale-compaction-terminal"});
+        if (scope.compaction?.inputID && event.inputID && scope.compaction.inputID !== event.inputID) {
+          return result({ reason: "stale-compaction-terminal" });
         }
         scope.compaction ||= { ended: false, terminal: false };
         scope.compaction.ended = true;
-        if (["compact","cadence"].includes(scope.active?.kind) && scope.active.compactionStarted &&
-            event.reason==="manual" && (event.inputID===scope.active.inboxID || (!event.inputID && scope.compaction.inputID===scope.active.inboxID))) scope.active.compactFinished=true;
+        if (["compact", "cadence"].includes(scope.active?.kind) && scope.active.compactionStarted && event.reason === "manual" && (event.inputID === scope.active.inboxID || !event.inputID && scope.compaction.inputID === scope.active.inboxID))
+          scope.active.compactFinished = true;
         if (!scope.compaction.terminal)
           return result({ reason: "awaiting-execution-terminal" });
       } else if (event.kind === "session" && event.action === "idle") {
@@ -3692,7 +4006,8 @@ function createNativeLoopRuntime(options = {}) {
     return scope ? enqueue(scope, () => advance(scope)) : { handled: false };
   }
   function suspendEventStream() {
-    if (eventStreamLost || disposed) return;
+    if (eventStreamLost || disposed)
+      return;
     eventStreamLost = true;
     for (const scope of scopes.values()) {
       scope.epoch++;
@@ -3714,8 +4029,11 @@ function createNativeLoopRuntime(options = {}) {
     scopes.clear();
     return true;
   }
-  return Object.freeze({ onEvent, wake, dispose, suspendSession, suspendEventStream, eventStreamAvailable: () => !eventStreamLost && !disposed, hasAdmission: (sessionID) => [...scopes.values()].some(scope => current(scope) && scope.sessionID === sessionID && Boolean(scope.active || scope.admissionPending)), scheduledCount: () => [...scopes.values()].filter((scope) => scope.timer !== undefined).length });
+  return Object.freeze({ onEvent, wake, dispose, suspendSession, suspendEventStream, eventStreamAvailable: () => !eventStreamLost && !disposed, hasAdmission: (sessionID) => [...scopes.values()].some((scope) => current(scope) && scope.sessionID === sessionID && Boolean(scope.active || scope.admissionPending)), scheduledCount: () => [...scopes.values()].filter((scope) => scope.timer !== undefined).length });
 }
+
+// src/source/opencode2/event-bridge.js
+import path10 from "path";
 
 // src/source/runtime/events.js
 function record(value) {
@@ -3834,8 +4152,8 @@ var DEFAULT_SESSION_STALE_MS = 12 * 60 * 60 * 1000;
 function sessionKey(sessionID) {
   return String(sessionID || "").trim();
 }
-function createSessionRegistry({ now = Date.now, staleAfterMs = DEFAULT_SESSION_STALE_MS } = {}) {
-  if (typeof now !== "function")
+function createSessionRegistry({ now: now2 = Date.now, staleAfterMs = DEFAULT_SESSION_STALE_MS } = {}) {
+  if (typeof now2 !== "function")
     throw new TypeError("session registry requires a clock function");
   if (!Number.isFinite(staleAfterMs) || staleAfterMs < 0)
     throw new TypeError("session registry requires a non-negative staleAfterMs");
@@ -3844,7 +4162,7 @@ function createSessionRegistry({ now = Date.now, staleAfterMs = DEFAULT_SESSION_
     const key = sessionKey(sessionID);
     if (!key)
       throw new TypeError("session registry requires a session ID");
-    const seenAt = Number(now());
+    const seenAt = Number(now2());
     if (!Number.isFinite(seenAt))
       throw new TypeError("session registry clock must return a finite number");
     const entry = Object.freeze({ sessionID: key, runtime, seenAt });
@@ -3863,7 +4181,7 @@ function createSessionRegistry({ now = Date.now, staleAfterMs = DEFAULT_SESSION_
       return false;
     return sessions.delete(key);
   }
-  function pruneStale(at = now()) {
+  function pruneStale(at = now2()) {
     const timestamp = Number(at);
     if (!Number.isFinite(timestamp))
       throw new TypeError("session registry prune time must be finite");
@@ -3947,7 +4265,7 @@ function createRuntimeScope() {
 }
 
 // src/source/runtime/timers.js
-function createOwnedTimer(scope, callback, delay, repeat, api, ref) {
+function createOwnedTimer(scope, callback, delay2, repeat, api, ref) {
   if (!scope?.isActive?.())
     return;
   let active = true;
@@ -3962,7 +4280,7 @@ function createOwnedTimer(scope, callback, delay, repeat, api, ref) {
     }
     callback(...args);
   });
-  handle = repeat ? api.setInterval(invoke, delay) : api.setTimeout(invoke, delay);
+  handle = repeat ? api.setInterval(invoke, delay2) : api.setTimeout(invoke, delay2);
   release = scope.track(() => {
     if (repeat)
       api.clearInterval(handle);
@@ -3988,11 +4306,11 @@ function createOwnedTimer(scope, callback, delay, repeat, api, ref) {
 }
 function createRuntimeTimers(scope, api = globalThis) {
   return Object.freeze({
-    timeout(callback, delay, options = {}) {
-      return createOwnedTimer(scope, callback, delay, false, api, options.ref !== false);
+    timeout(callback, delay2, options = {}) {
+      return createOwnedTimer(scope, callback, delay2, false, api, options.ref !== false);
     },
-    interval(callback, delay, options = {}) {
-      return createOwnedTimer(scope, callback, delay, true, api, options.ref !== false);
+    interval(callback, delay2, options = {}) {
+      return createOwnedTimer(scope, callback, delay2, true, api, options.ref !== false);
     }
   });
 }
@@ -4017,14 +4335,14 @@ function validateRuntime(runtime, sessionID) {
   return runtime;
 }
 function createSessionRuntimeManager({
-  now = Date.now,
+  now: now2 = Date.now,
   staleAfterMs = DEFAULT_SESSION_STALE_MS,
   timerAPI = globalThis,
   runtimeFactory = defaultRuntimeFactory
 } = {}) {
   if (typeof runtimeFactory !== "function")
     throw new TypeError("session runtime manager requires a runtime factory");
-  const registry = createSessionRegistry({ now, staleAfterMs });
+  const registry = createSessionRegistry({ now: now2, staleAfterMs });
   let disposed = false;
   function observeExternal(sessionID) {
     if (disposed)
@@ -4054,7 +4372,7 @@ function createSessionRuntimeManager({
     current.runtime.dispose(reason);
     return true;
   }
-  function pruneStale(at = now()) {
+  function pruneStale(at = now2()) {
     const before = new Map(registry.entries().map((entry) => [entry.sessionID, entry.runtime]));
     const removed = registry.pruneStale(at);
     const errors = [];
@@ -4209,11 +4527,12 @@ function eventStream(registration) {
   return stream;
 }
 function sameDirectory(expected, actual) {
-  if (!expected || !actual) return true;
-  if (!path.isAbsolute(String(expected)) || !path.isAbsolute(String(actual))) return false;
-  return path.relative(path.resolve(String(expected)),path.resolve(String(actual))) === "";
+  if (!expected || !actual)
+    return true;
+  if (!path10.isAbsolute(String(expected)) || !path10.isAbsolute(String(actual)))
+    return false;
+  return path10.relative(path10.resolve(String(expected)), path10.resolve(String(actual))) === "";
 }
-
 function createOpenCode2EventBridge({
   directory,
   workspaceID,
@@ -4221,209 +4540,229 @@ function createOpenCode2EventBridge({
   onEvent = async () => {},
   onError = () => {},
   onStreamLost = () => {},
-  runtimeManager = createSessionRuntimeManager(),
+  runtimeManager = createSessionRuntimeManager()
 } = {}) {
-  if (typeof onEvent !== "function") throw new TypeError("OpenCode 2 event bridge requires onEvent to be a function")
-  if (typeof onError !== "function") throw new TypeError("OpenCode 2 event bridge requires onError to be a function")
-
-  let registration
-  let iterator
-  let iteratorClosed = false
-  let pump
-  let attached = false
-  let attaching = false
-  let stopped = false
-  let disposed = false
-  let managerDisposed = false
-  let disposal
-  let queue = Promise.resolve()
-  const sessionDirectories = new Map()
-  const seenEventIDs = new Set()
-
+  if (typeof onEvent !== "function")
+    throw new TypeError("OpenCode 2 event bridge requires onEvent to be a function");
+  if (typeof onError !== "function")
+    throw new TypeError("OpenCode 2 event bridge requires onError to be a function");
+  let registration;
+  let iterator;
+  let iteratorClosed = false;
+  let pump;
+  let attached = false;
+  let attaching = false;
+  let stopped = false;
+  let disposed = false;
+  let managerDisposed = false;
+  let disposal;
+  let queue = Promise.resolve();
+  const sessionDirectories = new Map;
+  const seenEventIDs = new Set;
   function report(error) {
-    try { onError(error) } catch {}
+    try {
+      onError(error);
+    } catch {}
   }
-
   async function closeWithin(label, work, timeoutMs = 5000) {
-    let timer
+    let timer;
     try {
       return await Promise.race([
         Promise.resolve().then(work),
         new Promise((_, reject) => {
-          timer = setTimeout(() => reject(new Error("Loop " + label + " did not settle during cleanup")), timeoutMs)
-        }),
-      ])
-    } finally { clearTimeout(timer) }
+          timer = setTimeout(() => reject(new Error("Loop " + label + " did not settle during cleanup")), timeoutMs);
+        })
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
   }
-
   function loseStream(error) {
-    if (stopped) return
-    stopped = true
-    if (error) report(error)
-    try { onStreamLost() } catch (failure) { report(failure) }
-  }
-
-  function disposeManager(reason) {
-    if (managerDisposed) return false
-    managerDisposed = true
-    return runtimeManager.dispose(reason)
-  }
-
-  async function closeIterator() {
-    if (iteratorClosed) return false
-    iteratorClosed = true
-    const current = iterator
-    iterator = undefined
-    if (typeof current?.return === "function") await closeWithin("event iterator", () => current.return())
-    return Boolean(current)
-  }
-
-  function normalize(raw) {
-    const current = normalizeOpenCode2NativeEvent(raw) || normalizeOpenCodeEvent(raw)
-    if (!current) return undefined
-    const sessionID = current.sessionID
-    const rememberedDirectory = sessionID ? sessionDirectories.get(sessionID) : undefined
-    const eventDirectory = current.directory || rememberedDirectory || directory
-    const event = eventDirectory === current.directory
-      ? current
-      : Object.freeze({ ...current, directory: eventDirectory })
-    return event
-  }
-
-  async function process(raw) {
-    if (stopped) return undefined
-    if (!allowInboxCommands && raw?.type === "session.inbox.enqueued") return undefined
-    const event = normalize(raw)
-    if (!event || !sameDirectory(directory, event.directory)) return undefined
-    // Only reject an explicitly different workspace. Older events may omit
-    // workspace identity; native session.get still verifies those events.
-    const eventWorkspace=raw?.location?.workspaceID ?? raw?.data?.location?.workspaceID;
-    if (eventWorkspace!=null && eventWorkspace!==(workspaceID??"")) return undefined
-    if (typeof raw?.id === "string") {
-      const key=JSON.stringify([raw.type,event.sessionID,eventWorkspace??null,raw.id]);
-      if (seenEventIDs.has(key)) return undefined
-      seenEventIDs.add(key)
-      if (seenEventIDs.size > 2048) seenEventIDs.delete(seenEventIDs.values().next().value)
-    }
-
-    const runtime = event.sessionID ? runtimeManager.observeExternal(event.sessionID) : undefined
-    const observed=await onEvent(event, runtime)
-    if (stopped || observed === false) return undefined
-    // A rejected or foreign event must not poison the location cache.
-    if (event.sessionID && event.directory && observed !== false) sessionDirectories.set(event.sessionID,event.directory)
-
-    if (event.kind === "session" && event.action === "deleted") {
-      sessionDirectories.delete(event.sessionID)
-      runtimeManager.remove(event.sessionID, { expectedRuntime: runtime, reason: "session-deleted" })
-    }
-
-    if (event.kind === "server" && event.action === "disposed") {
-      loseStream()
-      sessionDirectories.clear()
-      disposeManager("server-disposed")
-    }
-
-    return event
-  }
-
-  function dispatch(raw) {
-    if (stopped) return Promise.resolve(undefined)
-    const result = queue.then(() => process(raw))
-    queue = result.catch(() => undefined)
-    return result
-  }
-
-  function callback(raw) {
-    const pending = dispatch(raw)
-    return pending.catch(error => { loseStream(error); return undefined })
-  }
-
-  async function consume(stream) {
-    let current
+    if (stopped)
+      return;
+    stopped = true;
+    if (error)
+      report(error);
     try {
-      current = stream[Symbol.asyncIterator]()
-      iterator = current
-      iteratorClosed = false
+      onStreamLost();
+    } catch (failure) {
+      report(failure);
+    }
+  }
+  function disposeManager(reason) {
+    if (managerDisposed)
+      return false;
+    managerDisposed = true;
+    return runtimeManager.dispose(reason);
+  }
+  async function closeIterator() {
+    if (iteratorClosed)
+      return false;
+    iteratorClosed = true;
+    const current = iterator;
+    iterator = undefined;
+    if (typeof current?.return === "function")
+      await closeWithin("event iterator", () => current.return());
+    return Boolean(current);
+  }
+  function normalize(raw) {
+    const current = normalizeOpenCode2NativeEvent(raw) || normalizeOpenCodeEvent(raw);
+    if (!current)
+      return;
+    const sessionID = current.sessionID;
+    const rememberedDirectory = sessionID ? sessionDirectories.get(sessionID) : undefined;
+    const eventDirectory = current.directory || rememberedDirectory || directory;
+    const event = eventDirectory === current.directory ? current : Object.freeze({ ...current, directory: eventDirectory });
+    return event;
+  }
+  async function process2(raw) {
+    if (stopped)
+      return;
+    if (!allowInboxCommands && raw?.type === "session.inbox.enqueued")
+      return;
+    const event = normalize(raw);
+    if (!event || !sameDirectory(directory, event.directory))
+      return;
+    const eventWorkspace = raw?.location?.workspaceID ?? raw?.data?.location?.workspaceID;
+    if (eventWorkspace != null && eventWorkspace !== (workspaceID ?? ""))
+      return;
+    if (typeof raw?.id === "string") {
+      const key = JSON.stringify([raw.type, event.sessionID, eventWorkspace ?? null, raw.id]);
+      if (seenEventIDs.has(key))
+        return;
+      seenEventIDs.add(key);
+      if (seenEventIDs.size > 2048)
+        seenEventIDs.delete(seenEventIDs.values().next().value);
+    }
+    const runtime = event.sessionID ? runtimeManager.observeExternal(event.sessionID) : undefined;
+    const observed = await onEvent(event, runtime);
+    if (stopped || observed === false)
+      return;
+    if (event.sessionID && event.directory && observed !== false)
+      sessionDirectories.set(event.sessionID, event.directory);
+    if (event.kind === "session" && event.action === "deleted") {
+      sessionDirectories.delete(event.sessionID);
+      runtimeManager.remove(event.sessionID, { expectedRuntime: runtime, reason: "session-deleted" });
+    }
+    if (event.kind === "server" && event.action === "disposed") {
+      loseStream();
+      sessionDirectories.clear();
+      disposeManager("server-disposed");
+    }
+    return event;
+  }
+  function dispatch(raw) {
+    if (stopped)
+      return Promise.resolve(undefined);
+    const result2 = queue.then(() => process2(raw));
+    queue = result2.catch(() => {
+      return;
+    });
+    return result2;
+  }
+  function callback(raw) {
+    const pending = dispatch(raw);
+    return pending.catch((error) => {
+      loseStream(error);
+      return;
+    });
+  }
+  async function consume(stream) {
+    let current;
+    try {
+      current = stream[Symbol.asyncIterator]();
+      iterator = current;
+      iteratorClosed = false;
       while (!stopped) {
-        const next = await current.next()
-        if (next?.done) break
-        await dispatch(next?.value)
+        const next = await current.next();
+        if (next?.done)
+          break;
+        await dispatch(next?.value);
       }
     } catch (error) {
-      loseStream(error)
+      loseStream(error);
     } finally {
-      // EOF and handler failures permanently revoke the observations used by
-      // this instance. Ignore further callbacks even if unsubscription fails.
-      loseStream()
-      if (!iteratorClosed) await closeIterator().catch(report)
-      if (iterator === current) iterator = undefined
+      loseStream();
+      if (!iteratorClosed)
+        await closeIterator().catch(report);
+      if (iterator === current)
+        iterator = undefined;
     }
   }
-
   async function attach(subscribe) {
-    if (disposed || stopped) throw new Error("OpenCode 2 event bridge is stopped")
-    if (attached || attaching) throw new Error("OpenCode 2 event bridge is already attached")
-    if (typeof subscribe !== "function") throw new TypeError("OpenCode 2 event bridge requires an event subscribe function")
-
-    attaching = true
+    if (disposed || stopped)
+      throw new Error("OpenCode 2 event bridge is stopped");
+    if (attached || attaching)
+      throw new Error("OpenCode 2 event bridge is already attached");
+    if (typeof subscribe !== "function")
+      throw new TypeError("OpenCode 2 event bridge requires an event subscribe function");
+    attaching = true;
     try {
-      const callbackMode = subscribe.length > 0
-      const next = await (callbackMode ? subscribe(callback) : subscribe())
+      const callbackMode = subscribe.length > 0;
+      const next = await (callbackMode ? subscribe(callback) : subscribe());
       if (disposed || stopped) {
-        const cleanup = cleanupRegistration(next)
-        if (cleanup) await closeWithin("late subscription", cleanup).catch(report)
-        throw new Error("OpenCode 2 event bridge stopped during subscription")
+        const cleanup = cleanupRegistration(next);
+        if (cleanup)
+          await closeWithin("late subscription", cleanup).catch(report);
+        throw new Error("OpenCode 2 event bridge stopped during subscription");
       }
-      registration = next
-      const stream = callbackMode ? undefined : eventStream(registration)
-      attached = true
-      if (stream) pump = consume(stream)
-      return registration
-    } finally { attaching = false }
+      registration = next;
+      const stream = callbackMode ? undefined : eventStream(registration);
+      attached = true;
+      if (stream)
+        pump = consume(stream);
+      return registration;
+    } finally {
+      attaching = false;
+    }
   }
-
   function dispose(reason = "bridge-disposed") {
-    if (disposal) return disposal
-    disposed = true
-    stopped = true
+    if (disposal)
+      return disposal;
+    disposed = true;
+    stopped = true;
     disposal = Promise.resolve().then(async () => {
-      const failures = []
-      const cleanup = cleanupRegistration(registration)
-      registration = undefined
+      const failures = [];
+      const cleanup = cleanupRegistration(registration);
+      registration = undefined;
       try {
-        // Unsubscribe first: some iterators cannot return until their source
-        // is closed. Both waits are bounded for a non-cooperative host.
         const closed = await Promise.allSettled([
           cleanup ? closeWithin("event subscription", cleanup) : Promise.resolve(),
-          closeIterator(),
-        ])
-        for (const item of closed) if (item.status === "rejected") failures.push(item.reason)
-        try { await closeWithin("event pump", () => Promise.allSettled([pump, queue]), 35000) }
-        catch (error) { failures.push(error) }
+          closeIterator()
+        ]);
+        for (const item of closed)
+          if (item.status === "rejected")
+            failures.push(item.reason);
+        try {
+          await closeWithin("event pump", () => Promise.allSettled([pump, queue]), 35000);
+        } catch (error) {
+          failures.push(error);
+        }
       } finally {
-        sessionDirectories.clear()
-        seenEventIDs.clear()
-        disposeManager(reason)
+        sessionDirectories.clear();
+        seenEventIDs.clear();
+        disposeManager(reason);
       }
-      if (failures.length) throw new AggregateError(failures, "Loop event bridge cleanup incomplete")
-      return true
-    })
-    return disposal
+      if (failures.length)
+        throw new AggregateError(failures, "Loop event bridge cleanup incomplete");
+      return true;
+    });
+    return disposal;
   }
-
   return Object.freeze({
     attach,
     dispatch,
     dispose,
     runtimeManager,
     isAttached: () => attached,
-    isDisposed: () => disposed,
-  })
+    isDisposed: () => disposed
+  });
 }
 
 // src/source/opencode2/status-rpc.js
+import path11 from "path";
+import { createHash as dashboardHash } from "crypto";
 init_state();
-import path9 from "path";
 
 // src/source/status-rpc.js
 var RESERVED_ERROR_PREFIX = "rpc.";
@@ -4440,43 +4779,43 @@ var LoopStatusRpc = Object.freeze({
   id: "bybrawe-opencode-loop-status",
   methods: Object.freeze({
     reservation: Object.freeze({
-      "input": {
-        "type": "object",
-        "additionalProperties": false,
-        "properties": {
-          "sessionID": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 256
+      input: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          sessionID: {
+            type: "string",
+            minLength: 1,
+            maxLength: 256
           }
         },
-        "required": [
+        required: [
           "sessionID"
         ]
       },
-      "output": {
-        "type": "object",
-        "additionalProperties": false,
-        "properties": {
-          "schemaVersion": {
-            "type": "integer",
-            "const": 1
+      output: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          schemaVersion: {
+            type: "integer",
+            const: 1
           },
-          "sessionID": {
-            "type": "string"
+          sessionID: {
+            type: "string"
           },
-          "directory": {
-            "type": "string"
+          directory: {
+            type: "string"
           },
-          "reserved": {
-            "type": "boolean"
+          reserved: {
+            type: "boolean"
           },
-          "reason": {
-            "type": "string",
-            "maxLength": 100
+          reason: {
+            type: "string",
+            maxLength: 100
           }
         },
-        "required": [
+        required: [
           "schemaVersion",
           "sessionID",
           "directory",
@@ -4486,116 +4825,116 @@ var LoopStatusRpc = Object.freeze({
       }
     }),
     dashboard: Object.freeze({
-      "input": {
-        "type": "object",
-        "additionalProperties": false,
-        "properties": {
-          "sessionID": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 256
+      input: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          sessionID: {
+            type: "string",
+            minLength: 1,
+            maxLength: 256
           }
         },
-        "required": [
+        required: [
           "sessionID"
         ]
       },
-      "output": {
-        "type": "object",
-        "additionalProperties": false,
-        "properties": {
-          "schemaVersion": {
-            "type": "integer",
-            "const": 2
+      output: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          schemaVersion: {
+            type: "integer",
+            const: 2
           },
-          "sessionID": {
-            "type": "string",
-            "maxLength": 256
+          sessionID: {
+            type: "string",
+            maxLength: 256
           },
-          "directory": {
-            "type": "string"
+          directory: {
+            type: "string"
           },
-          "text": {
-            "type": "string",
-            "maxLength": 4096
+          text: {
+            type: "string",
+            maxLength: 4096
           },
-          "ready": {
-            "type": "boolean"
+          ready: {
+            type: "boolean"
           },
-          "token": {
-            "type": "string",
-            "maxLength": 64
+          token: {
+            type: "string",
+            maxLength: 64
           },
-          "metrics": {
-            "type": "array",
-            "items": {
-              "type": "object",
-              "additionalProperties": false,
-              "properties": {
-                "label": {
-                  "type": "string",
-                  "maxLength": 60
+          metrics: {
+            type: "array",
+            items: {
+              type: "object",
+              additionalProperties: false,
+              properties: {
+                label: {
+                  type: "string",
+                  maxLength: 60
                 },
-                "value": {
-                  "type": "string",
-                  "maxLength": 120
+                value: {
+                  type: "string",
+                  maxLength: 120
                 }
               },
-              "required": [
+              required: [
                 "label",
                 "value"
               ]
             },
-            "maxItems": 10
+            maxItems: 10
           },
-          "items": {
-            "type": "array",
-            "items": {
-              "type": "object",
-              "additionalProperties": false,
-              "properties": {
-                "id": {
-                  "type": "string",
-                  "maxLength": 256
+          items: {
+            type: "array",
+            items: {
+              type: "object",
+              additionalProperties: false,
+              properties: {
+                id: {
+                  type: "string",
+                  maxLength: 256
                 },
-                "kind": {
-                  "type": "string",
-                  "maxLength": 20
+                kind: {
+                  type: "string",
+                  maxLength: 20
                 },
-                "title": {
-                  "type": "string",
-                  "maxLength": 500
+                title: {
+                  type: "string",
+                  maxLength: 500
                 },
-                "status": {
-                  "type": "string",
-                  "maxLength": 40
+                status: {
+                  type: "string",
+                  maxLength: 40
                 },
-                "detail": {
-                  "type": "string",
-                  "maxLength": 500
+                detail: {
+                  type: "string",
+                  maxLength: 500
                 },
-                "meta": {
-                  "type": "string",
-                  "maxLength": 500
+                meta: {
+                  type: "string",
+                  maxLength: 500
                 },
-                "current": {
-                  "type": "integer",
-                  "minimum": 0
+                current: {
+                  type: "integer",
+                  minimum: 0
                 },
-                "total": {
-                  "type": "integer",
-                  "minimum": 0
+                total: {
+                  type: "integer",
+                  minimum: 0
                 },
-                "actions": {
-                  "type": "array",
-                  "items": {
-                    "type": "string",
-                    "maxLength": 20
+                actions: {
+                  type: "array",
+                  items: {
+                    type: "string",
+                    maxLength: 20
                   },
-                  "maxItems": 6
+                  maxItems: 6
                 }
               },
-              "required": [
+              required: [
                 "id",
                 "kind",
                 "title",
@@ -4607,10 +4946,10 @@ var LoopStatusRpc = Object.freeze({
                 "actions"
               ]
             },
-            "maxItems": 80
+            maxItems: 80
           }
         },
-        "required": [
+        required: [
           "schemaVersion",
           "sessionID",
           "directory",
@@ -4646,349 +4985,148 @@ var LoopStatusRpc = Object.freeze({
 });
 assertNoReservedErrors(LoopStatusRpc);
 
-// src/source/tui/format.js
-init_jobs();
-
-// src/source/runtime/schedule-policy.js
-init_jobs();
-var TERMINAL_GOAL_STATUSES = new Set(["completed", "blocked", "cleared"]);
-function inferredScheduleMode(job) {
-  const explicit = String(job?.scheduleMode || "").toLowerCase();
-  if (["idle", "interval", "once", "watch"].includes(explicit))
-    return explicit;
-  if (job?.watchPaths?.length)
-    return "watch";
-  if (Number(job?.maxRuns || 0) === 1 && job?.immediate === false && Number(job?.intervalMs || 0) > 0)
-    return "once";
-  return Number(job?.intervalMs || 0) === 0 ? "idle" : "interval";
-}
-function jobRunnable(job) {
-  if (!job)
-    return false;
-  if (isGoalJob(job) && TERMINAL_GOAL_STATUSES.has(job.goalStatus))
-    return false;
-  if (!job.enabled || job.paused)
-    return false;
-  if (Number(job.maxRuns || 0) > 0 && Number(job.runCount || 0) >= Number(job.maxRuns || 0))
-    return false;
-  return true;
-}
-function jobDueAt(job, current = Date.now()) {
-  if (!jobRunnable(job))
-    return Infinity;
-  if (Number(job.runNowRequestedAt || 0) > 0)
-    return current;
-  const created = Date.parse(job.createdAt || "");
-  if (Number(job.maxRuntimeMs || 0) > 0 && Number.isFinite(created) && current - created >= Number(job.maxRuntimeMs || 0))
-    return current;
-  if (job.watchPaths?.length)
-    return job.watchTriggered === true ? current : Infinity;
-  const intervalMs = Number(job.intervalMs || 0);
-  if (intervalMs === 0)
-    return current;
-  const lastRunAt = Number(job.lastRunAt || 0);
-  if (!lastRunAt) {
-    if (job.immediate === false)
-      return (Number.isFinite(created) ? created : current) + intervalMs;
-    return current;
-  }
-  return lastRunAt + intervalMs;
-}
-function scheduleDescription(job) {
-  const mode = inferredScheduleMode(job);
-  const intervalMs = Number(job?.intervalMs || 0);
-  if (mode === "idle")
-    return "every idle";
-  if (mode === "watch")
-    return `on watch: ${(job.watchPaths || []).join(", ")}`;
-  if (mode === "once")
-    return intervalMs > 0 ? `once after ${durationToText(intervalMs)}` : "once on next idle";
-  if (job?.immediate === false)
-    return `every ${durationToText(intervalMs)}, first after ${durationToText(intervalMs)}`;
-  return `every ${durationToText(intervalMs)}, starts on next idle`;
-}
-
-// src/source/tui/format.js
-var MAX_JOBS = 6;
-var MAX_NAME = 18;
-var OVERDUE_AFTER_MS = 30000;
-function truncate(value, max) {
-  const text = String(value ?? "").replace(/\s+/g, " ").trim();
-  return text.length <= max ? text : `${text.slice(0, Math.max(1, max - 1))}\u2026`;
-}
-function count(value) {
-  return Number.isFinite(Number(value)) && Number(value) > 0 ? Math.round(Number(value)) : 0;
-}
-function compactNumber(value) {
-  const n = Math.max(0, Number(value) || 0);
-  if (n < 1000)
-    return String(Math.round(n));
-  if (n < 1e6)
-    return `${(n / 1000).toFixed(n < 1e4 ? 1 : 0)}K`;
-  if (n < 1e9)
-    return `${(n / 1e6).toFixed(n < 1e7 ? 2 : 1)}M`;
-  return `${(n / 1e9).toFixed(2)}B`;
-}
-function jobName(job) {
-  return truncate(job?.name || job?.id || "job", MAX_NAME);
-}
-function failureReason(job) {
-  return truncate(job?.pauseReason || job?.lastFailureReason || "", 160);
-}
-function humanDuration(ms) {
-  const value = Math.max(0, Math.round(Number(ms) || 0));
-  if (value < 1000)
-    return `${value}ms`;
-  const seconds = Math.floor(value / 1000);
-  if (seconds < 60)
-    return `${seconds}s`;
-  const minutes = Math.floor(seconds / 60);
-  if (minutes < 60)
-    return `${minutes}m`;
-  const hours = Math.floor(minutes / 60);
-  if (hours < 48)
-    return `${hours}h`;
-  return `${Math.floor(hours / 24)}d`;
-}
-function sidebarJobState(job, availability) {
-  if (job?.v2Run) return job.stopRequested ? "stopping" : "reserved"
-  // Check permanent scheduling exclusions before pause, including terminal goal jobs.
-  if (!jobRunnable(job?.paused ? { ...job, paused: false } : job)) return "stopped"
-  if (job?.paused) return "paused"
-  if (!availability.streamAvailable) return "waiting-stream"
-  if (availability.reserved) return "waiting-reservation"
-  return "runnable"
-}
-
-function describeScheduleState(job, current, availability) {
-  const state = sidebarJobState(job,availability)
-  if (state === "stopping") return "stopping; awaiting verified terminal"
-  if (state === "reserved") {
-    const phase = ["reserved","preparing","admitting"].includes(job.v2Run.phase) ? job.v2Run.phase : "unknown";
-    const detail = job.v2Run.status === "admitted" ? "admitted" : phase;
-    return "persisted reservation (" + detail + ")" + (job.v2Run.delivered === true ? "; delivery recorded" : "");
-  }
-  if (state === "waiting-stream") return "scheduler unavailable"
-  if (state === "waiting-reservation") return "waiting for session reservation"
-  if (state === "stopped") return "stopped"
-  if (state === "paused") return "paused"
-  if (Number(job?.runNowRequestedAt || 0) > 0)
-    return "due now; waiting for idle";
-  const mode = inferredScheduleMode(job);
-  const runnable = jobRunnable(job);
-  if (!runnable)
-    return "not runnable";
-  const dueAt = jobDueAt(job, current);
-  if (!Number.isFinite(dueAt))
-    return mode === "watch" ? "waiting for watched change" : "not scheduled";
-  if (dueAt <= current)
-    return mode === "idle" ? "waiting for idle" : "due; waiting for idle";
-  return `due in ${humanDuration(dueAt - current)}`;
-}
-function describeLastFinalization(job) {
-  if (typeof job?.lastFinalization !== "string") return ""
-  const value = truncate(job.lastFinalization.replace(/[\u0000-\u001f\u007f-\u009f]/g, " "), 60)
-  return value ? "last result: " + value : ""
-}
-
-function describeJob(job, current, availability) {
-  const parts = [];
-  parts.push(truncate(scheduleDescription(job), 90));
-  const runnable = sidebarJobState(job,availability) === "runnable";
-  const dueAt = jobDueAt(job, current);
-  const overdueMs = runnable && Number.isFinite(dueAt) ? current - dueAt : Number.POSITIVE_INFINITY;
-  if (Number.isFinite(overdueMs) && overdueMs >= OVERDUE_AFTER_MS) {
-    parts.push(`! overdue ${humanDuration(overdueMs)}`);
-  }
-  parts.push(describeScheduleState(job, current, availability));
-  parts.push(`runs ${compactNumber(count(job?.runCount))}`);
-  parts.push(`fail ${compactNumber(count(job?.failureCount))}`);
-  const result = describeLastFinalization(job);
-  if (result) parts.push(result);
-  if (job?.safe)
-    parts.push("safe");
-  if (job?.askNever)
-    parts.push("ask-never");
-  if (job?.noOverlap)
-    parts.push("no-overlap");
-  return parts.join(" \xB7 ");
-}
-function formatLoopSidebar(state, current = Date.now(), options = {}) {
-  const jobs = Array.isArray(state?.jobs) ? state.jobs.filter((job) => job && typeof job === "object") : [];
-  if (!jobs.length)
-    return "OpenCode Loop\nNo loop jobs" + (options.liveReserved ? "\nSession reservation active" : "") + (options.streamAvailable === false ? "\nScheduler unavailable" : "");
-  const availability = {
-    reserved: Boolean(options.liveReserved || jobs.some(job=>job.v2Run)),
-    streamAvailable: options.streamAvailable !== false,
-  }
-  const states = jobs.map(job=>sidebarJobState(job,availability))
-  const countState = (...wanted) => states.filter(state=>wanted.includes(state)).length
-  const summary = [`${jobs.length} job${jobs.length === 1 ? "" : "s"} · ${countState("runnable")} runnable`]
-  const reserved = countState("reserved","stopping")
-  const waiting = countState("waiting-stream","waiting-reservation")
-  const paused = countState("paused")
-  const stopped = countState("stopped")
-  if (reserved) summary.push(`${reserved} reserved`)
-  else if (availability.reserved) summary.push("session reserved")
-  if (waiting) summary.push(`${waiting} waiting`)
-  if (paused) summary.push(`${paused} paused`)
-  if (stopped) summary.push(`${stopped} stopped`)
-  if (!availability.streamAvailable) summary.push("scheduler unavailable")
-
-  const lines = ["OpenCode Loop", summary.join(" \xB7 ")];
-  for (const job of jobs.slice(0, MAX_JOBS)) {
-    const mark = isGoalJob(job) ? `goal:${truncate(goalStatusText(job) || "unknown", 20)}` : jobKindLabel(job);
-    lines.push(`${jobName(job)} \xB7 ${mark} \xB7 ${describeJob(job, current, availability)}`);
-  }
-  if (jobs.length > MAX_JOBS)
-    lines.push(`\u2026 +${jobs.length - MAX_JOBS} more`);
-  const failures = jobs.map((job) => [jobName(job), failureReason(job)]).filter(([, reason]) => reason);
-  for (const [name, reason] of failures.slice(0, 3))
-    lines.push(`! ${reason} (${truncate(name, MAX_NAME)})`);
-  if (failures.length > 3)
-    lines.push(`\u2026 +${failures.length - 3} more stop reason(s)`);
-  return lines.join(`
-`);
-}
-function jobKindLabel(job) {
-  return truncate(String(job?.kind || "prompt").toLowerCase(), 12);
-}
-
 // src/source/opencode2/status-rpc.js
 var unavailable2 = () => new Error("Loop status is unavailable for this session location.");
 var record3 = (value) => value !== null && typeof value === "object" && !Array.isArray(value) ? value : undefined;
 var CONTROL_CHARS = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g;
-import { createHash as dashboardHash } from "node:crypto";
-function createHashForDashboard(value) { return dashboardHash("sha256").update(value).digest("hex"); }
-function scheduleState(job, current = Date.now()) {
-  if (!job?.enabled) return "stopped"
-  if (job?.paused) return "paused"
-  if (Number(job?.runNowRequestedAt || 0) > 0) return "due now; waiting for idle"
-  const mode = inferredScheduleMode(job)
-  const dueAt = jobDueAt(job, current)
-  if (!Number.isFinite(dueAt)) return mode === "watch" ? "waiting for watched change" : "not scheduled"
-  if (dueAt <= current) return mode === "idle" ? "waiting for idle" : "due; waiting for idle"
-  return `due in ${durationToText(dueAt - current)}`
+function createHashForDashboard(value) {
+  return dashboardHash("sha256").update(value).digest("hex");
 }
 function validatedLoopJobs(state) {
-  if (!Array.isArray(state?.jobs)) throw unavailable();
-  const ids = new Set();
+  if (!Array.isArray(state?.jobs))
+    throw unavailable2();
+  const ids = new Set;
   for (const job of state.jobs) {
-    if (!job || typeof job !== "object" || Array.isArray(job) || typeof job.id !== "string" || !job.id.trim() || ids.has(job.id)) throw unavailable();
+    if (!job || typeof job !== "object" || Array.isArray(job) || typeof job.id !== "string" || !job.id.trim() || ids.has(job.id))
+      throw unavailable2();
     ids.add(job.id);
-    if (job.v2Run != null && (typeof job.v2Run !== "object" || Array.isArray(job.v2Run) || typeof job.v2Run.id !== "string" || !job.v2Run.id)) throw unavailable();
+    if (job.v2Run != null && (typeof job.v2Run !== "object" || Array.isArray(job.v2Run) || typeof job.v2Run.id !== "string" || !job.v2Run.id))
+      throw unavailable2();
   }
   return state.jobs;
 }
-function loopSnapshot(state,now,streamAvailable,liveReserved) {
-  const clean=(v,n=500)=>String(v??"").replace(/[\u0000-\u001f\u007f-\u009f]/g," ").trim().slice(0,n);
-  const n=v=>Math.max(0,Math.min(Number.MAX_SAFE_INTEGER,Math.floor(Number(v)||0)));
-  const jobs=validatedLoopJobs(state);
-  const counts=new Map();
-  for(const j of jobs)counts.set(j.id,(counts.get(j.id)||0)+1);
-  const reserved=Boolean(liveReserved||jobs.some(j=>j.v2Run));
-  const availability={reserved,streamAvailable};
-  const states=jobs.map(job=>sidebarJobState(job,availability));
-  const countState=(...wanted)=>states.filter(state=>wanted.includes(state)).length;
-  const metrics=[{label:"Jobs",value:String(jobs.length)},{label:"Runnable",value:String(countState("runnable"))},{label:"Paused",value:String(countState("paused"))},{label:"Reservations",value:String(countState("reserved","stopping"))},{label:"Waiting",value:String(countState("waiting-stream","waiting-reservation"))},{label:"Stopped",value:String(countState("stopped"))},{label:"Runs",value:String(jobs.reduce((a,j)=>a+n(j.runCount),0))},{label:"Failures",value:String(jobs.reduce((a,j)=>a+n(j.failureCount),0))}];
-  metrics.push({label:"Scheduler",value:streamAvailable?"Connected":"Unavailable"});
-  if(jobs.length>80)metrics.push({label:"More jobs",value:String(jobs.length-80)});
-  const items=jobs.slice(0,80).map(j=>{
-    const id=clean(j.id,256), valid=/^[A-Za-z0-9_.-]{1,80}$/.test(id)&&id===j.id&&counts.get(j.id)===1;
-    const state=sidebarJobState(j,availability);
-    const status=state==="reserved"?"in-flight":state;
-    const actions=valid?(j.stopRequested&&j.v2Run?[]:["stop"]):[];
-    if(valid&&!j.v2Run&&state!=="stopped"){
-      if(j.paused){if(streamAvailable)actions.unshift("resume");}else if(jobRunnable(j)){actions.unshift("pause");if(!reserved&&streamAvailable)actions.unshift("now");}
-    }else if(valid&&j.v2Run&&!j.paused&&!j.stopRequested)actions.unshift("pause");
-    const kind=clean(j.kind||"prompt",20);
-    return {id,kind:"job",title:clean(j.name||id),status,detail:clean(j.pauseReason||j.lastFailureReason||(kind==="prompt"?j.action:"")||""),meta:clean([kind,describeScheduleState(j,now,availability),"runs "+n(j.runCount),"failures "+n(j.failureCount),describeLastFinalization(j),scheduleDescription(j)].filter(Boolean).join(" · ")),current:n(j.runCount),total:n(j.maxRuns),actions};
+function loopSnapshot(state, now2, streamAvailable, liveReserved) {
+  const clean = (v, n2 = 500) => String(v ?? "").replace(/[\u0000-\u001f\u007f-\u009f]/g, " ").trim().slice(0, n2);
+  const n = (v) => Math.max(0, Math.min(Number.MAX_SAFE_INTEGER, Math.floor(Number(v) || 0)));
+  const jobs = validatedLoopJobs(state);
+  const counts = new Map;
+  for (const j of jobs)
+    counts.set(j.id, (counts.get(j.id) || 0) + 1);
+  const reserved = Boolean(liveReserved || jobs.some((j) => j.v2Run));
+  const availability = { reserved, streamAvailable };
+  const states = jobs.map((job) => sidebarJobState(job, availability));
+  const countState = (...wanted) => states.filter((state2) => wanted.includes(state2)).length;
+  const metrics = [{ label: "Jobs", value: String(jobs.length) }, { label: "Runnable", value: String(countState("runnable")) }, { label: "Paused", value: String(countState("paused")) }, { label: "Reservations", value: String(countState("reserved", "stopping")) }, { label: "Waiting", value: String(countState("waiting-stream", "waiting-reservation")) }, { label: "Stopped", value: String(countState("stopped")) }, { label: "Runs", value: String(jobs.reduce((a, j) => a + n(j.runCount), 0)) }, { label: "Failures", value: String(jobs.reduce((a, j) => a + n(j.failureCount), 0)) }];
+  metrics.push({ label: "Scheduler", value: streamAvailable ? "Connected" : "Unavailable" });
+  if (jobs.length > 80)
+    metrics.push({ label: "More jobs", value: String(jobs.length - 80) });
+  const items = jobs.slice(0, 80).map((j) => {
+    const id2 = clean(j.id, 256), valid = /^[A-Za-z0-9_.-]{1,80}$/.test(id2) && id2 === j.id && counts.get(j.id) === 1;
+    const state2 = sidebarJobState(j, availability);
+    const status = state2 === "reserved" ? "in-flight" : state2;
+    const actions = valid ? j.stopRequested && j.v2Run ? [] : ["stop"] : [];
+    if (valid && !j.v2Run && state2 !== "stopped") {
+      if (j.paused) {
+        if (streamAvailable)
+          actions.unshift("resume");
+      } else if (jobRunnable(j)) {
+        actions.unshift("pause");
+        if (!reserved && streamAvailable)
+          actions.unshift("now");
+      }
+    } else if (valid && j.v2Run && !j.paused && !j.stopRequested)
+      actions.unshift("pause");
+    const kind = clean(j.kind || "prompt", 20);
+    return { id: id2, kind: "job", title: clean(j.name || id2), status, detail: clean(j.pauseReason || j.lastFailureReason || (kind === "prompt" ? j.action : "") || ""), meta: clean([kind, describeScheduleState(j, now2, availability), "runs " + n(j.runCount), "failures " + n(j.failureCount), describeLastFinalization(j), scheduleDescription(j)].filter(Boolean).join(" \xB7 ")), current: n(j.runCount), total: n(j.maxRuns), actions };
   });
-  // Include all persisted controls (including watch/limits) and live scheduler
-  // availability, but not the wall-clock countdown.
-  const token=createHashForDashboard(JSON.stringify([streamAvailable,Boolean(liveReserved),jobs]));
-  return {ready:true,token,metrics,items};
+  const token = createHashForDashboard(JSON.stringify([streamAvailable, Boolean(liveReserved), jobs]));
+  return { ready: true, token, metrics, items };
 }
 async function registerLoopStatusRpc(ctx, liveAdmission = () => false, streamAvailable = () => true) {
   if (typeof ctx?.rpc?.register !== "function")
     return async () => {};
   const directory = ctx?.location?.directory;
-  if (!directory || !path9.isAbsolute(directory) || typeof ctx?.session?.get !== "function")
+  if (!directory || !path11.isAbsolute(directory) || typeof ctx?.session?.get !== "function")
     throw unavailable2();
   let closed = false;
-  const lifetime = new AbortController();
+  const lifetime = new AbortController;
   let disposal;
   const resolve = async (input, context) => {
-      const request = record3(input);
-      const sessionID = request?.sessionID;
-      if (!request || Object.keys(request).some((key) => key !== "sessionID") || typeof sessionID !== "string" || !sessionID || sessionID.length > 256) {
-        throw unavailable2();
-      }
-      if (closed || context?.signal?.aborted)
-        throw unavailable2();
-      let session;
-      try {
-        session = record3(await readNativeSessionWithin(input=>ctx.session.get(input),sessionID,[context?.signal,lifetime.signal]));
-      } catch { throw unavailable2(); }
-      if (closed || context?.signal?.aborted || session?.id !== sessionID)
-        throw unavailable2();
-      const location = record3(session?.location);
-      const actual = location?.directory;
-      if (typeof actual !== "string" || !path9.isAbsolute(actual) || path9.relative(path9.resolve(directory), path9.resolve(actual)) !== "") {
-        throw unavailable2();
-      }
-      if ((location?.workspaceID ?? "") !== (ctx?.location?.workspaceID ?? ""))
-        throw unavailable2();
-      return { sessionID, actual };
+    const request = record3(input);
+    const sessionID = request?.sessionID;
+    if (!request || Object.keys(request).some((key) => key !== "sessionID") || typeof sessionID !== "string" || !sessionID || sessionID.length > 256) {
+      throw unavailable2();
+    }
+    if (closed || context?.signal?.aborted)
+      throw unavailable2();
+    let session;
+    try {
+      session = record3(await readNativeSessionWithin((input2) => ctx.session.get(input2), sessionID, [context?.signal, lifetime.signal]));
+    } catch {
+      throw unavailable2();
+    }
+    if (closed || context?.signal?.aborted || session?.id !== sessionID)
+      throw unavailable2();
+    const location = record3(session?.location);
+    const actual = location?.directory;
+    if (typeof actual !== "string" || !path11.isAbsolute(actual) || path11.relative(path11.resolve(directory), path11.resolve(actual)) !== "") {
+      throw unavailable2();
+    }
+    if ((location?.workspaceID ?? "") !== (ctx?.location?.workspaceID ?? ""))
+      throw unavailable2();
+    return { sessionID, actual };
   };
   const registration = await ctx.rpc.register(LoopStatusRpc, {
     read: async (input, context) => {
-      const {sessionID,actual}=await resolve(input,context);
-      let text;
+      const { sessionID, actual } = await resolve(input, context);
+      let text3;
       try {
-        const before=Boolean(liveAdmission(sessionID));
+        const before = Boolean(liveAdmission(sessionID));
         const state = await peekState(actual, sessionID);
         if (closed || context?.signal?.aborted)
           throw unavailable2();
-        text = formatLoopSidebar(state, Date.now(), {liveReserved:before||Boolean(liveAdmission(sessionID)),streamAvailable:Boolean(streamAvailable())});
+        text3 = formatLoopSidebar(state, Date.now(), { liveReserved: before || Boolean(liveAdmission(sessionID)), streamAvailable: Boolean(streamAvailable()) });
       } catch (error) {
         if (error?.message === unavailable2().message)
           throw error;
-        text = `OpenCode Loop
+        text3 = `OpenCode Loop
 ! Loop storage unavailable`;
       }
-      text = text.replace(CONTROL_CHARS, "").slice(0, 4096);
-      return { schemaVersion: 1, sessionID, directory: actual, text };
+      text3 = text3.replace(CONTROL_CHARS, "").slice(0, 4096);
+      return { schemaVersion: 1, sessionID, directory: actual, text: text3 };
     },
     reservation: async (input, context) => {
-      const {sessionID,actual}=await resolve(input,context);
-      let reserved=true, reason="state-unavailable";
+      const { sessionID, actual } = await resolve(input, context);
+      let reserved = true, reason = "state-unavailable";
       try {
-        // Read live admission both before and after the durable read. A stop
-        // command must not hide work still owned by the running runtime.
-        const before=liveAdmission(sessionID);
-        const state=await peekState(actual,sessionID);
-        const live=before||liveAdmission(sessionID);
-        reserved=Boolean(live||validatedLoopJobs(state).some(job=>job.v2Run));
-        reason=live?"live-loop-admission":reserved?"persisted-loop-admission":"none";
+        const before = liveAdmission(sessionID);
+        const state = await peekState(actual, sessionID);
+        const live = before || liveAdmission(sessionID);
+        reserved = Boolean(live || validatedLoopJobs(state).some((job) => job.v2Run));
+        reason = live ? "live-loop-admission" : reserved ? "persisted-loop-admission" : "none";
       } catch {}
-      if(closed||context?.signal?.aborted)throw unavailable2();
-      return {schemaVersion:1,sessionID,directory:actual,reserved,reason};
+      if (closed || context?.signal?.aborted)
+        throw unavailable2();
+      return { schemaVersion: 1, sessionID, directory: actual, reserved, reason };
     },
     dashboard: async (input, context) => {
-      const {sessionID,actual}=await resolve(input,context);
-      let snapshot, text;
+      const { sessionID, actual } = await resolve(input, context);
+      let snapshot, text3;
       try {
-        const before=Boolean(liveAdmission(sessionID));
-        const state=await peekState(actual,sessionID);
-        const now=Date.now();
-        const liveReserved=before||Boolean(liveAdmission(sessionID));
-        const connected=Boolean(streamAvailable());
-        snapshot=loopSnapshot(state,now,connected,liveReserved);
-        text=formatLoopSidebar(state,now,{liveReserved,streamAvailable:connected});
-      }catch{snapshot={ready:false,token:"",metrics:[],items:[]};text="Loop storage unavailable";}
-      if(closed||context?.signal?.aborted)throw unavailable2();
-      return {schemaVersion:2,sessionID,directory:actual,text:text.replace(CONTROL_CHARS,"").slice(0,4096),...snapshot};
+        const before = Boolean(liveAdmission(sessionID));
+        const state = await peekState(actual, sessionID);
+        const now2 = Date.now();
+        const liveReserved = before || Boolean(liveAdmission(sessionID));
+        const connected = Boolean(streamAvailable());
+        snapshot = loopSnapshot(state, now2, connected, liveReserved);
+        text3 = formatLoopSidebar(state, now2, { liveReserved, streamAvailable: connected });
+      } catch {
+        snapshot = { ready: false, token: "", metrics: [], items: [] };
+        text3 = "Loop storage unavailable";
+      }
+      if (closed || context?.signal?.aborted)
+        throw unavailable2();
+      return { schemaVersion: 2, sessionID, directory: actual, text: text3.replace(CONTROL_CHARS, "").slice(0, 4096), ...snapshot };
     }
   });
   return () => {
@@ -5009,7 +5147,7 @@ init_state();
 
 // src/source/core/progress.js
 import { promises as fs5 } from "fs";
-import path10 from "path";
+import path12 from "path";
 var DEFAULT_PROGRESS_MD = `# Progress
 
 ## Current Goal
@@ -5037,20 +5175,20 @@ Describe the current project goal here.
 - None.
 `;
 function inside(root, candidate) {
-  const relative = path10.relative(root, candidate);
-  return relative !== ".." && !relative.startsWith(`..${path10.sep}`) && !path10.isAbsolute(relative);
+  const relative = path12.relative(root, candidate);
+  return relative !== ".." && !relative.startsWith(`..${path12.sep}`) && !path12.isAbsolute(relative);
 }
 async function initializeProgressFile(directory, argumentsText = "") {
   const root = await fs5.realpath(directory);
   const target = String(argumentsText || "").trim() || "progress.md";
-  const file = path10.resolve(root, target);
-  const relative = path10.relative(root, file);
+  const file = path12.resolve(root, target);
+  const relative = path12.relative(root, file);
   if (!relative || !inside(root, file))
     throw new Error("Progress file must be inside the project");
-  if ([".git", ".opencode"].includes(relative.split(path10.sep)[0].toLowerCase())) {
+  if ([".git", ".opencode"].includes(relative.split(path12.sep)[0].toLowerCase())) {
     throw new Error("Progress file cannot replace a control-plane path");
   }
-  const parent = await fs5.realpath(path10.dirname(file));
+  const parent = await fs5.realpath(path12.dirname(file));
   if (!inside(root, parent))
     throw new Error("Progress file must remain inside the project; symlink escape refused");
   const resolvedFile = path10.join(parent, path10.basename(file));
@@ -5071,6 +5209,7 @@ async function initializeProgressFile(directory, argumentsText = "") {
 // src/source/opencode2/native-plugin.js
 var HELP = `OpenCode Loop: native OpenCode 2 runtime
 /loop 0s <task> --max-runs 3
+/loop 0s <task> --resume-on-failure --max-failures 5
 /loop 5m <task> --verify "npm test" --pause-on-verify-fail
 /loop --watch progress.md <task>
 /loop 0s <task> --prompt-file instructions.md --include-file progress.md
@@ -5088,6 +5227,7 @@ Scheduled shell commands run as bounded local child processes managed by Loop; O
 Manual /loop-compact, --compact and --compact-every use public session.compact when the V2 host exposes it. Loop matches the admitted manual compaction inputID and waits for host completion; older hosts without this capability reject the job before creation. Automatic compaction stays host-owned.
 An unfinished native OpenCode /goal or separately installed ByBrawe Goal reserves its session; Loop will not override it.
 --timeout pauses future iterations without aborting the current native model/tool/compaction operation.
+--resume-on-failure requeues delivered failed executions; interruptions and uncertain admissions still pause for review.
 --safe is a command heuristic, not a sandbox. --dry-run does not dispatch or run hooks.
 Native sessions stay serialized; --allow-overlap is rejected.
 OpenCode 2.2.x provides native /goal; ByBrawe Goal is optional and separately managed. Legacy Loop Goal state is not silently migrated.
@@ -5110,22 +5250,20 @@ var OpenCodeLoopNativePlugin = Object.freeze({
     const directory = String(ctx.location?.directory || "").trim();
     if (!directory)
       throw new Error("Native OpenCode Loop requires a project directory");
-    const lifecycleAbort = new AbortController();
-    // Losing the event stream revokes scheduling, not access to local controls.
-    // A separate lifetime abort cancels location checks only during disposal.
-    const locationAbort = new AbortController();
+    const lifecycleAbort = new AbortController;
+    const locationAbort = new AbortController;
     const ownsSession = createNativeSessionLocationGuard({
       directory,
       workspaceID: ctx.location?.workspaceID,
       getSession: (input) => ctx.session.get(input),
-      signals: [locationAbort.signal],
+      signals: [locationAbort.signal]
     });
     const registrations = [];
     let runtime;
     let statusRpcState = "unsupported";
     let stopStatusRpc = async () => {};
     try {
-      stopStatusRpc = await registerLoopStatusRpc(ctx, sessionID => runtime ? runtime.hasAdmission(sessionID) : true, () => runtime?.eventStreamAvailable() === true);
+      stopStatusRpc = await registerLoopStatusRpc(ctx, (sessionID) => runtime ? runtime.hasAdmission(sessionID) : true, () => runtime?.eventStreamAvailable() === true);
       statusRpcState = typeof ctx.rpc?.register === "function" ? "registered" : "unsupported";
     } catch (error) {
       statusRpcState = "unavailable";
@@ -5160,10 +5298,10 @@ var OpenCodeLoopNativePlugin = Object.freeze({
         appendLoopLog(directory, "v2-native-error", { message: String(error?.message || error) }).catch(() => {});
       }
     });
-    const bridge = createOpenCode2EventBridge({ directory, workspaceID:ctx.location?.workspaceID, allowInboxCommands: false, onStreamLost: () => {
+    const bridge = createOpenCode2EventBridge({ directory, workspaceID: ctx.location?.workspaceID, allowInboxCommands: false, onStreamLost: () => {
       runtime.suspendEventStream();
       lifecycleAbort.abort();
-      void appendLoopLog(directory, "v2-native-event-stream-lost", { message: "New Loop work blocked until plugin reload; unresolved admissions retained." }).catch(() => {});
+      appendLoopLog(directory, "v2-native-event-stream-lost", { message: "New Loop work blocked until plugin reload; unresolved admissions retained." }).catch(() => {});
     }, onEvent: async (event) => {
       if (event.sessionID && !(event.kind === "session" && event.action === "deleted") && !await ownsSession(event.sessionID)) {
         runtime.suspendSession(event.sessionID);
@@ -5186,10 +5324,10 @@ var OpenCodeLoopNativePlugin = Object.freeze({
         });
         lifecycleAbort.abort();
         locationAbort.abort();
-        // Stop native scheduling and terminate owned shell children together.
-        // Waiting on the runtime first can strand a shell-dependent task.
         const shutdown = await Promise.allSettled([runtime.dispose(), shellHost.dispose(), stopped]);
-        for (const item of shutdown) if (item.status === "rejected") errors.push(item.reason);
+        for (const item of shutdown)
+          if (item.status === "rejected")
+            errors.push(item.reason);
         for (const registration of [...registrations].reverse()) {
           try {
             await cleanup(registration);
@@ -5211,18 +5349,19 @@ var OpenCodeLoopNativePlugin = Object.freeze({
         throw new Error("Native Loop is disposed");
       if (name === "loop-init") {
         const output = await initializeProgressFile(directory, argumentsText);
-        const text=output.created ? `Created ${output.file}.` : `${output.file} already exists; preserved unchanged.`;
+        const text3 = output.created ? `Created ${output.file}.` : `${output.file} already exists; preserved unchanged.`;
         try {
-          if (closed || !await ownsSession(sessionID)) throw new Error("Session changed after progress file initialization");
-          await sendNativeLoopReport(prompt,{sessionID,text},()=>!closed);
-          return {handled:true,accepted:true,...output};
-        } catch(error) {
-          await appendLoopLog(directory,"v2-init-report-unavailable",{sessionID,message:String(error?.message||error)}).catch(()=>{});
-          return {handled:true,accepted:true,...output,warning:text+" Report delivery was not confirmed."};
+          if (closed || !await ownsSession(sessionID))
+            throw new Error("Session changed after progress file initialization");
+          await sendNativeLoopReport(prompt, { sessionID, text: text3 }, () => !closed);
+          return { handled: true, accepted: true, ...output };
+        } catch (error) {
+          await appendLoopLog(directory, "v2-init-report-unavailable", { sessionID, message: String(error?.message || error) }).catch(() => {});
+          return { handled: true, accepted: true, ...output, warning: text3 + " Report delivery was not confirmed." };
         }
       }
       if (["loop-help", "loop-doctor", "loop-logs"].includes(name)) {
-        const text = name === "loop-logs" ? await readLoopLogTail(path11.join(stateDir(directory),"loop.log"),60) : name === "loop-doctor" ? `Native OpenCode Loop
+        const text3 = name === "loop-logs" ? await readLoopLogTail(path13.join(stateDir(directory), "loop.log"), 60) : name === "loop-doctor" ? `Native OpenCode Loop
 Host: ${ctx.app?.version || "unknown"}
 Directory: ${directory}
 Prompt hooks: enabled
@@ -5232,52 +5371,68 @@ Scheduled timers: ${runtime.scheduledCount()}
 Event stream: ${runtime.eventStreamAvailable() ? "connected" : "unavailable; reload OpenCode"}
 Sidebar RPC: ${statusRpcState}
 Use /loop-status for paused/admitted job state.` : HELP;
-        if (closed || !await ownsSession(sessionID)) throw new Error("Loop report session location changed.");
-        await sendNativeLoopReport(prompt,{sessionID,text},()=>!closed);
+        if (closed || !await ownsSession(sessionID))
+          throw new Error("Loop report session location changed.");
+        await sendNativeLoopReport(prompt, { sessionID, text: text3 }, () => !closed);
         return { handled: true, accepted: true };
       }
       const event = { kind: "command", action: "executed", directory, sessionID, name, arguments: argumentsText };
-      const result = await runtime.onEvent(event);
-      if (result?.accepted === false)
-        throw new Error(result.error || result.blockers?.join(" ") || "Loop command rejected");
-      const shouldWake = result?.releasedReservation || (result?.job ? result.job.immediate !== false : ["loop-now", "loop-resume"].includes(name));
-      if (result?.accepted && shouldWake && !result.warning) {
+      const result2 = await runtime.onEvent(event);
+      if (result2?.accepted === false)
+        throw new Error(result2.error || result2.blockers?.join(" ") || "Loop command rejected");
+      const shouldWake = result2?.releasedReservation || (result2?.job ? result2.job.immediate !== false : ["loop-now", "loop-resume"].includes(name));
+      if (result2?.accepted && shouldWake && !result2.warning) {
         try {
-          const wake=await runtime.wake(event);
-          if (wake?.accepted===false || wake?.reason==="event-stream-unavailable" || wake?.reason==="disposed") {
-            return {...result,warning:"Loop change was saved, but the wake could not be confirmed. Inspect /loop-status before retrying."};
+          const wake = await runtime.wake(event);
+          if (wake?.accepted === false || wake?.reason === "event-stream-unavailable" || wake?.reason === "disposed") {
+            return { ...result2, warning: "Loop change was saved, but the wake could not be confirmed. Inspect /loop-status before retrying." };
           }
-        } catch(error) {
-          await appendLoopLog(directory,"v2-command-wake-unavailable",{sessionID,message:String(error?.message||error)}).catch(()=>{});
-          return {...result,warning:"Loop change was saved, but the wake could not be confirmed. Inspect /loop-status before retrying."};
+        } catch (error) {
+          await appendLoopLog(directory, "v2-command-wake-unavailable", { sessionID, message: String(error?.message || error) }).catch(() => {});
+          return { ...result2, warning: "Loop change was saved, but the wake could not be confirmed. Inspect /loop-status before retrying." };
         }
       }
-      return result;
+      return result2;
     }
     try {
       registrations.push(await ctx.session.hook("prompt", async (event) => {
-        if (closed || event.metadata?.opencode_loop_v2 === true) return;
-        if (!await ownsSession(event.sessionID)) { runtime.suspendSession(event.sessionID); return; }
-        if (closed) return;
-        return runtime.onEvent({kind:"foreground",directory,sessionID:event.sessionID});
+        if (closed || event.metadata?.opencode_loop_v2 === true)
+          return;
+        if (!await ownsSession(event.sessionID)) {
+          runtime.suspendSession(event.sessionID);
+          return;
+        }
+        if (closed)
+          return;
+        return runtime.onEvent({ kind: "foreground", directory, sessionID: event.sessionID });
       }));
-      // Invalid location observations must suspend scheduling in hooks as
-      // well as in stream events.
       try {
         registrations.push(await ctx.session.hook("experimental.idle", async (event) => {
-          if (closed || !Array.isArray(event?.background)) return;
-          if (!await ownsSession(event.sessionID)) { runtime.suspendSession(event.sessionID); return; }
-          if (closed) return;
-          return runtime.onEvent({kind:"background",directory,sessionID:event.sessionID,
-            pending:event.background.some(job=>job?.sessionID===event.sessionID)});
+          if (closed || !Array.isArray(event?.background))
+            return;
+          if (!await ownsSession(event.sessionID)) {
+            runtime.suspendSession(event.sessionID);
+            return;
+          }
+          if (closed)
+            return;
+          return runtime.onEvent({
+            kind: "background",
+            directory,
+            sessionID: event.sessionID,
+            pending: event.background.some((job) => job?.sessionID === event.sessionID)
+          });
         }));
-      } catch {
-        // Legacy V2 hooks do not expose background information.
-      }
+      } catch {}
       registrations.push(await ctx.session.hook("compaction", async (event) => {
-        if (closed) return;
-        if (!await ownsSession(event.sessionID)) { runtime.suspendSession(event.sessionID); return; }
-        if (!closed) return runtime.onEvent({kind:"compaction",action:"started",directory,sessionID:event.sessionID});
+        if (closed)
+          return;
+        if (!await ownsSession(event.sessionID)) {
+          runtime.suspendSession(event.sessionID);
+          return;
+        }
+        if (!closed)
+          return runtime.onEvent({ kind: "compaction", action: "started", directory, sessionID: event.sessionID });
       }));
       registrations.push(await ctx.command.transform((draft) => {
         registerOpenCode2LoopCommands(draft, { execute });
@@ -5335,8 +5490,9 @@ function inspectOpenCode2Context(ctx) {
 
 // src/source/opencode2/diagnostics.js
 init_state();
+init_process();
 import { promises as fs6 } from "fs";
-import path12 from "path";
+import path14 from "path";
 var OPENCODE_LOOP_V2_HELP_TEXT = [
   "OpenCode Loop V2 experimental help:",
   "/loop 0s --max-runs 2 <prompt>                  autonomous prompt loop",
@@ -5373,11 +5529,11 @@ function createOpenCode2DiagnosticsRuntime(options = {}) {
     if (!scope)
       return { handled: false, reason: "missing-scope" };
     const state = await readState2(scope.directory, scope.sessionID);
-    const text = `OpenCode loop state export:
+    const text3 = `OpenCode loop state export:
 \`\`\`json
 ${JSON.stringify(state, null, 2)}
 \`\`\``;
-    const request = { sessionID: scope.sessionID, text, noReply: true };
+    const request = { sessionID: scope.sessionID, text: text3, noReply: true };
     await options.prompt(request);
     return { handled: true, accepted: true, state, request };
   }
@@ -5394,7 +5550,7 @@ ${JSON.stringify(state, null, 2)}
     if (!scope)
       return { handled: false, reason: "missing-scope" };
     const state = await readState2(scope.directory, scope.sessionID);
-    const text = [
+    const text3 = [
       "OpenCode Loop V2 doctor:",
       "- plugin: bybrawe.opencode-loop.v2.experimental",
       `- project directory: ${scope.directory}`,
@@ -5406,7 +5562,7 @@ ${JSON.stringify(state, null, 2)}
       "- smoke test: /loop 0s --max-runs 1 continue the current task"
     ].join(`
 `);
-    const request = { sessionID: scope.sessionID, text, noReply: true };
+    const request = { sessionID: scope.sessionID, text: text3, noReply: true };
     await options.prompt(request);
     return { handled: true, accepted: true, state, request };
   }
@@ -5414,19 +5570,20 @@ ${JSON.stringify(state, null, 2)}
     const scope = scopeFrom(event);
     if (!scope)
       return { handled: false, reason: "missing-scope" };
-    let text = "No OpenCode 2 Loop log found.";
+    let text3 = "No OpenCode 2 Loop log found.";
     try {
-      if(typeof options.readFile!=="function") text=await readLoopLogTail(path12.join(stateDir(scope.directory),"loop.log"),80,line=>line.includes('"v2":true'));
+      if (typeof options.readFile !== "function")
+        text3 = await readLoopLogTail(path14.join(stateDir(scope.directory), "loop.log"), 80, (line) => line.includes('"v2":true'));
       else {
-      const raw = await readFile(path12.join(stateDir(scope.directory), "loop.log"), "utf8");
-      const lines = String(raw || "").trim().split(/\r?\n/).filter((line) => line.includes('"v2":true')).slice(-80);
-      if (lines.length)
-        text = lines.join(`
+        const raw = await readFile(path14.join(stateDir(scope.directory), "loop.log"), "utf8");
+        const lines = String(raw || "").trim().split(/\r?\n/).filter((line) => line.includes('"v2":true')).slice(-80);
+        if (lines.length)
+          text3 = lines.join(`
 `);
       }
     } catch {}
     const request = { sessionID: scope.sessionID, text: `OpenCode Loop V2 logs:
-${text}`, noReply: true };
+${text3}`, noReply: true };
     await options.prompt(request);
     return { handled: true, accepted: true, request };
   }
@@ -5468,45 +5625,45 @@ function createOpenCode2LogRuntime(options = {}) {
       return false;
     }
   }
-  async function record(event, result) {
-    if (!result?.handled)
+  async function record4(event, result2) {
+    if (!result2?.handled)
       return false;
     const scope = scopeFrom2(event);
     if (!scope)
       return false;
-    if (event?.kind === "session" && event?.action === "idle" && result.dispatched && result.job) {
+    if (event?.kind === "session" && event?.action === "idle" && result2.dispatched && result2.job) {
       return await append(scope, "run", {
-        job: jobName2(result.job),
-        kind: result.kind || "prompt",
-        runs: Number(result.job.runCount || 0)
+        job: jobName2(result2.job),
+        kind: result2.kind || "prompt",
+        runs: Number(result2.job.runCount || 0)
       });
     }
-    if (event?.kind !== "command" || event?.action !== "executed" || result.accepted !== true)
+    if (event?.kind !== "command" || event?.action !== "executed" || result2.accepted !== true)
       return false;
-    if (event.name === "loop" && result.job) {
-      return await append(scope, "add", { job: jobName2(result.job) });
+    if (event.name === "loop" && result2.job) {
+      return await append(scope, "add", { job: jobName2(result2.job) });
     }
     if (event.name === "loop-now") {
-      return await append(scope, "run-now", { target: result.target, count: Number(result.count || 0) });
+      return await append(scope, "run-now", { target: result2.target, count: Number(result2.count || 0) });
     }
     if (event.name === "loop-pause") {
-      return await append(scope, "pause", { target: result.target, count: Number(result.count || 0) });
+      return await append(scope, "pause", { target: result2.target, count: Number(result2.count || 0) });
     }
     if (event.name === "loop-resume") {
-      return await append(scope, "resume", { target: result.target, count: Number(result.count || 0) });
+      return await append(scope, "resume", { target: result2.target, count: Number(result2.count || 0) });
     }
     if (event.name === "loop-stop") {
-      return await append(scope, "stop", { target: result.target, count: Number(result.count || 0) });
+      return await append(scope, "stop", { target: result2.target, count: Number(result2.count || 0) });
     }
     if (event.name === "loop-remove") {
-      return await append(scope, "remove", { target: result.target, count: Number(result.count || 0) });
+      return await append(scope, "remove", { target: result2.target, count: Number(result2.count || 0) });
     }
     if (event.name === "loop-clear") {
-      return await append(scope, "clear", { target: result.target, count: Number(result.count || 0) });
+      return await append(scope, "clear", { target: result2.target, count: Number(result2.count || 0) });
     }
     return false;
   }
-  return Object.freeze({ record });
+  return Object.freeze({ record: record4 });
 }
 
 // src/source/opencode2/prompt-runtime.js
@@ -5586,7 +5743,7 @@ function scopeFrom3(event) {
 function runNowRequested(job) {
   return Number(job?.runNowRequestedAt || 0) > 0;
 }
-function dueAt2(job, current) {
+function dueAt(job, current) {
   if (runNowRequested(job))
     return current;
   const intervalMs = Math.max(0, Number(job?.intervalMs || 0));
@@ -5606,7 +5763,7 @@ function createOpenCode2PromptRuntime(options = {}) {
   if (typeof options.prompt !== "function")
     throw new TypeError("V2 prompt runtime requires prompt()");
   const supportsCommand = typeof options.command === "function";
-  const now = typeof options.now === "function" ? options.now : Date.now;
+  const now2 = typeof options.now === "function" ? options.now : Date.now;
   const setTimer = typeof options.setTimer === "function" ? options.setTimer : setTimeout;
   const clearTimer = typeof options.clearTimer === "function" ? options.clearTimer : clearTimeout;
   const onError = typeof options.onError === "function" ? options.onError : () => {};
@@ -5647,14 +5804,14 @@ function createOpenCode2PromptRuntime(options = {}) {
     if (disposed)
       return Promise.resolve({ handled: false, reason: "disposed" });
     const previous = queues.get(scope.key) || Promise.resolve();
-    const result = previous.catch(() => {
+    const result2 = previous.catch(() => {
       return;
     }).then(async () => {
       if (disposed)
         return { handled: false, reason: "disposed" };
       return await task();
     });
-    const tail = result.catch(() => {
+    const tail = result2.catch(() => {
       return;
     });
     queues.set(scope.key, tail);
@@ -5662,14 +5819,14 @@ function createOpenCode2PromptRuntime(options = {}) {
       if (queues.get(scope.key) === tail)
         queues.delete(scope.key);
     });
-    return result;
+    return result2;
   }
   async function scheduleScope(scope) {
     clearScopeTimer(scope.key);
     if (disposed)
       return;
     const state = await readState(scope.directory, scope.sessionID);
-    const current = now();
+    const current = now2();
     let earliest;
     for (const job of state.jobs || []) {
       if (!eligibleRuntimeJob(job))
@@ -5677,7 +5834,7 @@ function createOpenCode2PromptRuntime(options = {}) {
       const intervalMs = Math.max(0, Number(job?.intervalMs || 0));
       if (intervalMs === 0)
         continue;
-      const candidate = dueAt2(job, current);
+      const candidate = dueAt(job, current);
       if (candidate <= current)
         continue;
       if (!earliest || candidate < earliest)
@@ -5685,7 +5842,7 @@ function createOpenCode2PromptRuntime(options = {}) {
     }
     if (!earliest)
       return;
-    const delay = Math.max(0, earliest - current);
+    const delay2 = Math.max(0, earliest - current);
     const token = Symbol(scope.key);
     const handle = setTimer(() => {
       const pending = enqueueScope(scope, async () => {
@@ -5699,7 +5856,7 @@ function createOpenCode2PromptRuntime(options = {}) {
       });
       pending.catch(report);
       return pending;
-    }, delay);
+    }, delay2);
     handle?.unref?.();
     timers.set(scope.key, { handle, token, dueAt: earliest });
     return earliest;
@@ -5708,16 +5865,16 @@ function createOpenCode2PromptRuntime(options = {}) {
     const kind = actionKind(job?.action, job);
     if (kind === "command") {
       const [command, argumentsText] = commandParts(job.action);
-      const request = {
+      const request2 = {
         sessionID: scope.sessionID,
         command,
         arguments: argumentsText || undefined
       };
-      await options.command(request);
-      return { kind, request };
+      await options.command(request2);
+      return { kind, request: request2 };
     }
-    const text = promptText(job);
-    const request = { sessionID: scope.sessionID, text };
+    const text3 = promptText(job);
+    const request = { sessionID: scope.sessionID, text: text3 };
     if (requireBusyBeforeIdle)
       awaitingBusy.add(scope.key);
     try {
@@ -5726,12 +5883,12 @@ function createOpenCode2PromptRuntime(options = {}) {
       awaitingBusy.delete(scope.key);
       throw error;
     }
-    return { kind: "prompt", request, text };
+    return { kind: "prompt", request, text: text3 };
   }
   async function runDueAction(scope) {
     const state = await readState(scope.directory, scope.sessionID);
-    const current = now();
-    const due = (state.jobs || []).filter((candidate) => eligibleRuntimeJob(candidate) && dueAt2(candidate, current) <= current);
+    const current = now2();
+    const due = (state.jobs || []).filter((candidate) => eligibleRuntimeJob(candidate) && dueAt(candidate, current) <= current);
     const job = due.find(runNowRequested) || due[0];
     if (!job) {
       await scheduleScope(scope);
@@ -5760,8 +5917,8 @@ function createOpenCode2PromptRuntime(options = {}) {
       const blockers = unsupportedRuntimeJob(parsed.job, supportsCommand);
       if (blockers.length)
         return { handled: true, accepted: false, reason: "unsupported", blockers };
-      parsed.job.createdAt = new Date(now()).toISOString();
-      parsed.job.lastRunAt = parsed.job.immediate === false ? now() : 0;
+      parsed.job.createdAt = new Date(now2()).toISOString();
+      parsed.job.lastRunAt = parsed.job.immediate === false ? now2() : 0;
       parsed.job.name = jobName3(parsed.job);
       const state = await readState(scope.directory, scope.sessionID);
       const jobs = Array.isArray(state.jobs) ? state.jobs : [];
@@ -5781,7 +5938,7 @@ function createOpenCode2PromptRuntime(options = {}) {
     if (!scope)
       return { handled: false, reason: "missing-scope" };
     return await enqueueScope(scope, async () => {
-      const status = formatOpenCode2LoopStatus(await readState(scope.directory, scope.sessionID), now());
+      const status = formatOpenCode2LoopStatus(await readState(scope.directory, scope.sessionID), now2());
       const request = { sessionID: scope.sessionID, text: status.text, noReply: true };
       await options.prompt(request);
       return { handled: true, accepted: true, status, request };
@@ -5794,20 +5951,20 @@ function createOpenCode2PromptRuntime(options = {}) {
     return await enqueueScope(scope, async () => {
       const target = commandTarget(event);
       const state = await readState(scope.directory, scope.sessionID);
-      const requestedAt = Math.max(1, now());
-      let count = 0;
+      const requestedAt = Math.max(1, now2());
+      let count2 = 0;
       state.jobs = (state.jobs || []).map((job, index) => {
         if (!matchJob(job, target, index))
           return job;
         const resumed = { ...job, paused: false };
         if (!eligibleRuntimeJob(resumed))
           return job;
-        count += 1;
+        count2 += 1;
         return { ...resumed, runNowRequestedAt: requestedAt };
       });
       await writeState(scope.directory, scope.sessionID, state);
       await scheduleScope(scope);
-      return { handled: true, accepted: true, count, target, requestedAt: count ? requestedAt : undefined };
+      return { handled: true, accepted: true, count: count2, target, requestedAt: count2 ? requestedAt : undefined };
     });
   }
   async function updatePromptLoops(event, updater) {
@@ -5817,16 +5974,16 @@ function createOpenCode2PromptRuntime(options = {}) {
     return await enqueueScope(scope, async () => {
       const target = commandTarget(event);
       const state = await readState(scope.directory, scope.sessionID);
-      let count = 0;
+      let count2 = 0;
       state.jobs = (state.jobs || []).map((job, index) => {
         if (!matchJob(job, target, index))
           return job;
-        count += 1;
+        count2 += 1;
         return updater(job);
       });
       await writeState(scope.directory, scope.sessionID, state);
       await scheduleScope(scope);
-      return { handled: true, accepted: true, count, target };
+      return { handled: true, accepted: true, count: count2, target };
     });
   }
   async function stopPromptLoops(event, forcedTarget) {
@@ -5836,11 +5993,11 @@ function createOpenCode2PromptRuntime(options = {}) {
     return await enqueueScope(scope, async () => {
       const target = forcedTarget || commandTarget(event);
       if (target.toLowerCase() === "all") {
-        const state = await readState(scope.directory, scope.sessionID);
-        const count = (state.jobs || []).length;
+        const state2 = await readState(scope.directory, scope.sessionID);
+        const count2 = (state2.jobs || []).length;
         await removeState(scope.directory, scope.sessionID);
         await scheduleScope(scope);
-        return { handled: true, accepted: true, count, target };
+        return { handled: true, accepted: true, count: count2, target };
       }
       const state = await readState(scope.directory, scope.sessionID);
       const before = (state.jobs || []).length;
@@ -5956,14 +6113,14 @@ function createOpenCode2PromptRuntime(options = {}) {
 // src/source/opencode2/host-contract.js
 function normalizePrompt(input) {
   const sessionID = String(input?.sessionID || "").trim();
-  const text = String(input?.text || "");
+  const text3 = String(input?.text || "");
   if (!sessionID)
     throw new TypeError("prompt requires a session ID");
-  if (!text.trim())
+  if (!text3.trim())
     throw new TypeError("prompt requires text");
   return Object.freeze({
     sessionID,
-    text,
+    text: text3,
     agent: input?.agent,
     model: input?.model,
     noReply: input?.noReply === true
@@ -6158,8 +6315,8 @@ var OpenCodeLoopV2ExperimentalPlugin = {
             arguments: argumentsText,
             delivery
           });
-          const result = await onRuntimeEvent(commandEvent);
-          if (result?.handled && result?.accepted && ["loop", "loop-now", "loop-resume"].includes(name)) {
+          const result2 = await onRuntimeEvent(commandEvent);
+          if (result2?.handled && result2?.accepted && ["loop", "loop-now", "loop-resume"].includes(name)) {
             await onRuntimeEvent(Object.freeze({
               kind: "session",
               action: "idle",
@@ -6167,7 +6324,7 @@ var OpenCodeLoopV2ExperimentalPlugin = {
               directory: runtimeDirectory
             }));
           }
-          return result;
+          return result2;
         }
       });
     });
@@ -6221,9 +6378,9 @@ var OpenCodeLoopPluginModule = Object.freeze({
 });
 var server_default = OpenCodeLoopPluginModule;
 export {
-  OPENCODE_LOOP_PLUGIN_ID,
-  OpenCodeLoopPlugin,
-  OpenCodeLoopPluginModule,
+  server_default as default,
   experimental_default as OpenCodeLoopV2ExperimentalPlugin,
-  server_default as default
+  OpenCodeLoopPluginModule,
+  OpenCodeLoopPlugin,
+  OPENCODE_LOOP_PLUGIN_ID
 };

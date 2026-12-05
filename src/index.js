@@ -1,5 +1,3 @@
-import { constants as stateFsConstants } from "node:fs";
-import { createHash as goalLeaseHash } from "node:crypto";
 // @bun
 // src/source/legacy-v1.js
 import { tool } from "@opencode-ai/plugin/tool";
@@ -190,7 +188,8 @@ function parseLoopArgs(raw, defaults = {}) {
     watchTriggered: false,
     createdAt: new Date().toISOString(),
     enabled: true,
-    paused: false
+    paused: false,
+    resumeOnFailure: defaults.resumeOnFailure ?? false
   };
   let found;
   let value;
@@ -224,6 +223,9 @@ function parseLoopArgs(raw, defaults = {}) {
   [found, rest] = takeFlag(rest, "--pause-on-verify-fail");
   if (found)
     job.pauseOnVerifyFail = true;
+  [found, rest] = takeFlag(rest, "--resume-on-failure");
+  if (found)
+    job.resumeOnFailure = true;
   [found, rest] = takeFlag(rest, "--until-checklist-complete");
   if (found)
     job.untilChecklistComplete = true;
@@ -388,9 +390,9 @@ import path2 from "path";
 import { spawn } from "child_process";
 
 // src/source/core/state.js
+import { constants as stateFsConstants } from "fs";
 import { promises as fs } from "fs";
-import { randomUUID as stateLockRandomUUID } from "crypto";
-import os from "os";
+import { randomUUID as stateLockRandomUUID, createHash as goalLeaseHash } from "crypto";
 import path from "path";
 var STATE_DIR = ".opencode/opencode-loop";
 var STATE_IGNORE_FILE = ".gitignore";
@@ -458,212 +460,211 @@ async function assertStatePathSafe(directory, target) {
   }
 }
 function stateProcessLockOwner(prefix = "loop-lock") {
-  const token = stateLockRandomUUID()
+  const token = stateLockRandomUUID();
   return {
-    schemaVersion: 1, pid: process.pid, token, acquiredAt: Date.now(),
-    candidateName: `.${prefix}-${process.pid}-${token}.json`,
-  }
+    schemaVersion: 1,
+    pid: process.pid,
+    token,
+    acquiredAt: Date.now(),
+    candidateName: `.${prefix}-${process.pid}-${token}.json`
+  };
 }
-
 function stateProcessLockOwnerValid(owner, goalPeer = false) {
-  const prefixes=goalPeer?["lock-owner","cleanup-owner"]:["loop-lock"];
-  return owner?.schemaVersion === 1
-    && Number.isSafeInteger(owner.pid) && owner.pid > 0 && owner.pid <= 2147483647
-    && typeof owner.token === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(owner.token)
-    && Number.isFinite(owner.acquiredAt) && owner.acquiredAt > 0 && owner.acquiredAt <= 8.64e15
-    && prefixes.some(prefix=>owner.candidateName===`.${prefix}-${owner.pid}-${owner.token}.json`)
-    && path.basename(owner.candidateName) === owner.candidateName
+  const prefixes = goalPeer ? ["lock-owner", "cleanup-owner"] : ["loop-lock"];
+  return owner?.schemaVersion === 1 && Number.isSafeInteger(owner.pid) && owner.pid > 0 && owner.pid <= 2147483647 && typeof owner.token === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(owner.token) && Number.isFinite(owner.acquiredAt) && owner.acquiredAt > 0 && owner.acquiredAt <= 8640000000000000 && prefixes.some((prefix) => owner.candidateName === `.${prefix}-${owner.pid}-${owner.token}.json`) && path.basename(owner.candidateName) === owner.candidateName;
 }
-
 async function readStateProcessOwner(file, goalPeer = false) {
-  let raw
-  for (let attempt = 0; ; attempt++) {
+  let raw;
+  for (let attempt = 0;; attempt++) {
     try {
-      const info=await fs.lstat(file);
-      if (!info.isFile() || info.isSymbolicLink() || info.size>4096) throw stateLockError("invalid_owner",`invalid lock file at ${file}`);
+      const info = await fs.lstat(file);
+      if (!info.isFile() || info.isSymbolicLink() || info.size > 4096)
+        throw stateLockError("invalid_owner", `invalid lock file at ${file}`);
       raw = await fs.readFile(file, "utf8");
-      if (Buffer.byteLength(raw,"utf8")>4096) throw stateLockError("invalid_owner",`oversized lock metadata at ${file}`);
+      if (Buffer.byteLength(raw, "utf8") > 4096)
+        throw stateLockError("invalid_owner", `oversized lock metadata at ${file}`);
       break;
-    }
-    catch (error) {
-      if (error?.code === "ENOENT") return null
-      if (process.platform !== "win32" || !["EPERM", "EACCES", "EBUSY"].includes(error?.code) || attempt >= 5) throw error
-      await delay(10 * (attempt + 1))
+    } catch (error) {
+      if (error?.code === "ENOENT")
+        return null;
+      if (process.platform !== "win32" || !["EPERM", "EACCES", "EBUSY"].includes(error?.code) || attempt >= 5)
+        throw error;
+      await delay(10 * (attempt + 1));
     }
   }
-  // An exclusive-file fallback publishes an empty lock briefly before
-  // writing its owner. Allow a bounded read retry; stale empty locks still
-  // fail closed rather than being taken over.
   if (raw.length === 0) {
-    for (let attempt = 0; attempt < 8 && raw.length === 0; attempt++) {
-      await delay(10 * (attempt + 1))
+    for (let attempt = 0;attempt < 8 && raw.length === 0; attempt++) {
+      await delay(10 * (attempt + 1));
       try {
-        const info=await fs.lstat(file);
-        if (!info.isFile() || info.isSymbolicLink() || info.size>4096) throw stateLockError("invalid_owner",`invalid lock file at ${file}`);
-        raw=await fs.readFile(file,"utf8");
-        if (Buffer.byteLength(raw,"utf8")>4096) throw stateLockError("invalid_owner",`oversized lock metadata at ${file}`);
-      }
-      catch (error) {
-        if (error?.code === "ENOENT") return null
-        throw error
+        const info = await fs.lstat(file);
+        if (!info.isFile() || info.isSymbolicLink() || info.size > 4096)
+          throw stateLockError("invalid_owner", `invalid lock file at ${file}`);
+        raw = await fs.readFile(file, "utf8");
+        if (Buffer.byteLength(raw, "utf8") > 4096)
+          throw stateLockError("invalid_owner", `oversized lock metadata at ${file}`);
+      } catch (error) {
+        if (error?.code === "ENOENT")
+          return null;
+        throw error;
       }
     }
   }
-  let owner
-  try { owner = JSON.parse(raw) }
-  catch { throw stateLockError("invalid_owner", `corrupt lock metadata at ${file}`) }
-  if (!stateProcessLockOwnerValid(owner, goalPeer)) throw stateLockError("invalid_owner", `invalid lock metadata at ${file}`)
-  return owner
-}
-
-function stateProcessAlive(pid) {
-  if (pid === process.pid) return true
-  try { process.kill(pid, 0); return true }
-  catch (error) { return error?.code !== "ESRCH" }
-}
-
-async function removeStateProcessFile(file) {
-  for (let attempt = 0; ; attempt++) {
-    try { await fs.rm(file, { force: true }); return }
-    catch (error) {
-      if (process.platform !== "win32" || !["EPERM", "EACCES", "EBUSY"].includes(error?.code) || attempt >= 5) throw error
-      await delay(10 * (attempt + 1))
-    }
-  }
-}
-
-// Keep atomic hard links on capable volumes. FAT/exFAT and some remote volumes
-// reject them, so fall back to exclusive creation (O_EXCL) without overwriting
-// any existing live lock or stale-owner cleanup election.
-async function claimStateProcessLock(candidate, canonical) {
-  for (let attempt = 0; ; attempt++) {
-    try { await fs.link(candidate, canonical); return true }
-    catch (error) {
-      if (error?.code === "EEXIST") return false
-      if (["EISDIR", "ENOTSUP", "EOPNOTSUPP", "ENOSYS", "EPERM", "EACCES"].includes(error?.code)) {
-        const contents = await fs.readFile(candidate)
-        let handle
-        try { handle = await fs.open(canonical, "wx", 0o600) }
-        catch (failure) {
-          if (failure?.code === "EEXIST") return false
-          throw failure
-        }
-        try { await handle.writeFile(contents) }
-        catch (failure) {
-          await handle.close().catch(() => {})
-          await removeStateProcessFile(canonical).catch(() => {})
-          throw failure
-        }
-        await handle.close()
-        return true
-      }
-      if (process.platform !== "win32" || !["EPERM", "EACCES", "EBUSY"].includes(error?.code) || attempt >= 5) throw error
-      await delay(10 * (attempt + 1))
-    }
-  }
-}
-
-async function createStateLockCandidate(directory, owner, lockRoot = stateDir(directory)) {
-  const candidate = path.join(lockRoot, owner.candidateName)
-  await assertStatePathSafe(directory, candidate)
-  await fs.writeFile(candidate, `${JSON.stringify(owner)}\n`, { flag: "wx", mode: 0o600 })
-  return candidate
-}
-
-// A cleanup-election hard link prevents two processes from deleting a newer
-// lock while reclaiming a dead owner. Never reclaim a live or corrupt owner.
-async function recoverDeadStateProcessLock(directory, canonical, stale, depth = 0, goalPeer = false, lockRoot = stateDir(directory)) {
-  const cleanupFile = `${canonical}.cleanup`
-  const cleanupOwner = stateProcessLockOwner(goalPeer ? "cleanup-owner" : "loop-lock")
-  const cleanupCandidate = await createStateLockCandidate(directory, cleanupOwner, lockRoot)
-  let elected = false
+  let owner;
   try {
-    await assertStatePathSafe(directory, cleanupFile)
-    elected = await claimStateProcessLock(cleanupCandidate, cleanupFile)
-    if (!elected) {
-      // The previous cleanup winner may itself have crashed. Reclaim that
-      // dead election through another hard-linked, owner-verified election.
-      // Never blindly unlink the election path: a live winner may replace it.
-      const existing = await readStateProcessOwner(cleanupFile,goalPeer)
-      if (existing && !stateProcessAlive(existing.pid)) {
-        if (depth >= 6) throw stateLockError("recovery_depth", `too many orphaned cleanup elections for ${canonical}`)
-        await recoverDeadStateProcessLock(directory, cleanupFile, existing, depth + 1, goalPeer, lockRoot)
-      }
-      return false
+    owner = JSON.parse(raw);
+  } catch {
+    throw stateLockError("invalid_owner", `corrupt lock metadata at ${file}`);
+  }
+  if (!stateProcessLockOwnerValid(owner, goalPeer))
+    throw stateLockError("invalid_owner", `invalid lock metadata at ${file}`);
+  return owner;
+}
+function stateProcessAlive(pid) {
+  if (pid === process.pid)
+    return true;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error?.code !== "ESRCH";
+  }
+}
+async function removeStateProcessFile(file) {
+  for (let attempt = 0;; attempt++) {
+    try {
+      await fs.rm(file, { force: true });
+      return;
+    } catch (error) {
+      if (process.platform !== "win32" || !["EPERM", "EACCES", "EBUSY"].includes(error?.code) || attempt >= 5)
+        throw error;
+      await delay(10 * (attempt + 1));
     }
-    const current = await readStateProcessOwner(canonical,goalPeer)
-    if (!current || current.token !== stale.token || current.pid !== stale.pid || stateProcessAlive(current.pid)) return false
-    await assertStatePathSafe(directory, canonical)
-    await removeStateProcessFile(canonical)
-    const staleCandidate = path.join(lockRoot, current.candidateName)
-    await assertStatePathSafe(directory, staleCandidate)
-    await removeStateProcessFile(staleCandidate).catch(() => {})
-    return true
+  }
+}
+async function claimStateProcessLock(candidate, canonical) {
+  for (let attempt = 0;; attempt++) {
+    try {
+      await fs.link(candidate, canonical);
+      return true;
+    } catch (error) {
+      if (error?.code === "EEXIST")
+        return false;
+      if (["EISDIR", "ENOTSUP", "EOPNOTSUPP", "ENOSYS", "EPERM", "EACCES"].includes(error?.code)) {
+        const contents = await fs.readFile(candidate);
+        let handle;
+        try {
+          handle = await fs.open(canonical, "wx", 384);
+        } catch (failure) {
+          if (failure?.code === "EEXIST")
+            return false;
+          throw failure;
+        }
+        try {
+          await handle.writeFile(contents);
+        } catch (failure) {
+          await handle.close().catch(() => {});
+          await removeStateProcessFile(canonical).catch(() => {});
+          throw failure;
+        }
+        await handle.close();
+        return true;
+      }
+      if (process.platform !== "win32" || !["EPERM", "EACCES", "EBUSY"].includes(error?.code) || attempt >= 5)
+        throw error;
+      await delay(10 * (attempt + 1));
+    }
+  }
+}
+async function createStateLockCandidate(directory, owner, lockRoot = stateDir(directory)) {
+  const candidate = path.join(lockRoot, owner.candidateName);
+  await assertStatePathSafe(directory, candidate);
+  await fs.writeFile(candidate, `${JSON.stringify(owner)}
+`, { flag: "wx", mode: 384 });
+  return candidate;
+}
+async function recoverDeadStateProcessLock(directory, canonical, stale, depth = 0, goalPeer = false, lockRoot = stateDir(directory)) {
+  const cleanupFile = `${canonical}.cleanup`;
+  const cleanupOwner = stateProcessLockOwner(goalPeer ? "cleanup-owner" : "loop-lock");
+  const cleanupCandidate = await createStateLockCandidate(directory, cleanupOwner, lockRoot);
+  let elected = false;
+  try {
+    await assertStatePathSafe(directory, cleanupFile);
+    elected = await claimStateProcessLock(cleanupCandidate, cleanupFile);
+    if (!elected) {
+      const existing = await readStateProcessOwner(cleanupFile, goalPeer);
+      if (existing && !stateProcessAlive(existing.pid)) {
+        if (depth >= 6)
+          throw stateLockError("recovery_depth", `too many orphaned cleanup elections for ${canonical}`);
+        await recoverDeadStateProcessLock(directory, cleanupFile, existing, depth + 1, goalPeer, lockRoot);
+      }
+      return false;
+    }
+    const current = await readStateProcessOwner(canonical, goalPeer);
+    if (!current || current.token !== stale.token || current.pid !== stale.pid || stateProcessAlive(current.pid))
+      return false;
+    await assertStatePathSafe(directory, canonical);
+    await removeStateProcessFile(canonical);
+    const staleCandidate = path.join(lockRoot, current.candidateName);
+    await assertStatePathSafe(directory, staleCandidate);
+    await removeStateProcessFile(staleCandidate).catch(() => {});
+    return true;
   } finally {
     if (elected) {
-      const current = await readStateProcessOwner(cleanupFile,goalPeer).catch(() => null)
-      if (current?.token === cleanupOwner.token) await removeStateProcessFile(cleanupFile)
+      const current = await readStateProcessOwner(cleanupFile, goalPeer).catch(() => null);
+      if (current?.token === cleanupOwner.token)
+        await removeStateProcessFile(cleanupFile);
     }
-    await removeStateProcessFile(cleanupCandidate).catch(() => {})
+    await removeStateProcessFile(cleanupCandidate).catch(() => {});
   }
 }
-
 async function acquireStateProcessLock(directory, sessionID, goalPeer = false) {
-  // Use the exact existing Goal process lease protocol for V2 peer admission.
-  // The ordinary Loop shard lock stays independent. Always acquire Goal first
-  // and Loop second; Goal never waits for the Loop lock while reading its shard.
-  const targetDirectory = goalPeer ? path.join(directory,".opencode","goal-locks") : stateDir(directory)
-  await assertStatePathSafe(directory, targetDirectory)
-  if (goalPeer) await fs.mkdir(targetDirectory,{recursive:true})
-  else await ensureStateDir(directory)
-  await assertStatePathSafe(directory, targetDirectory)
-  const target = goalPeer ? path.join(targetDirectory,goalLeaseHash("sha256").update(sessionID).digest("hex").slice(0,32)) : statePath(directory, sessionID)
-  const canonical = `${target}.lock`
-  await assertStatePathSafe(directory, targetDirectory)
-  await assertStatePathSafe(directory, canonical)
-  const owner = stateProcessLockOwner(goalPeer ? "lock-owner" : "loop-lock")
-  const candidate = await createStateLockCandidate(directory, owner, targetDirectory)
-  const started = performance.now()
-  let acquired = false
+  const targetDirectory = goalPeer ? path.join(directory, ".opencode", "goal-locks") : stateDir(directory);
+  await assertStatePathSafe(directory, targetDirectory);
+  if (goalPeer)
+    await fs.mkdir(targetDirectory, { recursive: true });
+  else
+    await ensureStateDir(directory);
+  await assertStatePathSafe(directory, targetDirectory);
+  const target = goalPeer ? path.join(targetDirectory, goalLeaseHash("sha256").update(sessionID).digest("hex").slice(0, 32)) : statePath(directory, sessionID);
+  const canonical = `${target}.lock`;
+  await assertStatePathSafe(directory, targetDirectory);
+  await assertStatePathSafe(directory, canonical);
+  const owner = stateProcessLockOwner(goalPeer ? "lock-owner" : "loop-lock");
+  const candidate = await createStateLockCandidate(directory, owner, targetDirectory);
+  const started = performance.now();
+  let acquired = false;
   try {
     while (true) {
-      await assertStatePathSafe(directory, canonical)
+      await assertStatePathSafe(directory, canonical);
       if (await claimStateProcessLock(candidate, canonical)) {
-        acquired = true
-        break
+        acquired = true;
+        break;
       }
-      const current = await readStateProcessOwner(canonical,goalPeer)
-      if (current && !stateProcessAlive(current.pid)) await recoverDeadStateProcessLock(directory, canonical, current, 0, goalPeer, targetDirectory)
+      const current = await readStateProcessOwner(canonical, goalPeer);
+      if (current && !stateProcessAlive(current.pid))
+        await recoverDeadStateProcessLock(directory, canonical, current, 0, goalPeer, targetDirectory);
       if (performance.now() - started >= STATE_PROCESS_LOCK_TIMEOUT_MS) {
-        throw stateLockError("timeout", `session ${sessionID} remained locked for ${STATE_PROCESS_LOCK_TIMEOUT_MS}ms`)
+        throw stateLockError("timeout", `session ${sessionID} remained locked for ${STATE_PROCESS_LOCK_TIMEOUT_MS}ms`);
       }
-      await delay(STATE_PROCESS_LOCK_POLL_MS)
+      await delay(STATE_PROCESS_LOCK_POLL_MS);
     }
     return async () => {
-      const current = await readStateProcessOwner(canonical,goalPeer)
+      const current = await readStateProcessOwner(canonical, goalPeer);
       if (current?.token !== owner.token || current.pid !== owner.pid) {
-        throw stateLockError("lost", `session ${sessionID} lock ownership changed`)
+        throw stateLockError("lost", `session ${sessionID} lock ownership changed`);
       }
-      await assertStatePathSafe(directory, canonical)
-      await removeStateProcessFile(canonical)
-      await removeStateProcessFile(candidate)
-    }
+      await assertStatePathSafe(directory, canonical);
+      await removeStateProcessFile(canonical);
+      await removeStateProcessFile(candidate);
+    };
   } catch (error) {
-    if (acquired && (await readStateProcessOwner(canonical,goalPeer).catch(() => null))?.token === owner.token) {
-      await removeStateProcessFile(canonical).catch(() => {})
+    if (acquired && (await readStateProcessOwner(canonical, goalPeer).catch(() => null))?.token === owner.token) {
+      await removeStateProcessFile(canonical).catch(() => {});
     }
-    await removeStateProcessFile(candidate).catch(() => {})
-    throw error
+    await removeStateProcessFile(candidate).catch(() => {});
+    throw error;
   }
 }
-
-// Keep the cross-plugin lease only around the durable reservation commit,
-// never around host execution, RPC or user-configured pre/postrun commands.
-async function withGoalAdmissionLease(directory,sessionID,fn) {
-  const release=await acquireStateProcessLock(directory,sessionID,true)
-  try { return await fn() } finally { await release() }
-}
-
 function stateLockKey(directory, sessionID) {
   return `${path.resolve(directory)}:${safeID(sessionID)}`;
 }
@@ -693,93 +694,93 @@ async function withStateWriteLock(directory, sessionID, fn) {
   }
 }
 function assertStoredLoopJobs(jobs) {
-  if (!Array.isArray(jobs)) throw new SyntaxError("invalid Loop state schema: jobs must be an array");
-  const ids = new Set();
+  if (!Array.isArray(jobs))
+    throw new SyntaxError("invalid Loop state schema: jobs must be an array");
+  const ids = new Set;
   for (const job of jobs) {
-    if (!job || typeof job !== "object" || Array.isArray(job) ||
-        typeof job.id !== "string" || !job.id.trim() || ids.has(job.id)) {
+    if (!job || typeof job !== "object" || Array.isArray(job) || typeof job.id !== "string" || !job.id.trim() || ids.has(job.id)) {
       throw new SyntaxError("invalid or duplicate Loop job identity");
     }
     ids.add(job.id);
-    if (job.v2Run != null && (typeof job.v2Run !== "object" || Array.isArray(job.v2Run) ||
-        typeof job.v2Run.id !== "string" || !job.v2Run.id.trim())) {
+    if (job.v2Run != null && (typeof job.v2Run !== "object" || Array.isArray(job.v2Run) || typeof job.v2Run.id !== "string" || !job.v2Run.id.trim())) {
       throw new SyntaxError("invalid Loop admission identity");
     }
   }
   return jobs;
 }
-
-// Match the companion Goal reservation reader's existing 8 MB boundary.
-// Do not read unbounded data, follow an unexpected file identity, or repair
-// invalid UTF-8 by silently replacing bytes.
-const MAX_LOOP_SHARD_BYTES = 8_000_000;
-async function readLoopShardBytes(file, maximum=MAX_LOOP_SHARD_BYTES) {
-  const before=await fs.lstat(file);
-  if (!before.isFile() || before.isSymbolicLink() || before.size>maximum) {
-    throw stateLockError("invalid_shard","not a bounded regular state file: "+file);
+var MAX_LOOP_SHARD_BYTES = 8000000;
+async function readLoopShardBytes(file, maximum = MAX_LOOP_SHARD_BYTES) {
+  const before = await fs.lstat(file);
+  if (!before.isFile() || before.isSymbolicLink() || before.size > maximum) {
+    throw stateLockError("invalid_shard", "not a bounded regular state file: " + file);
   }
   let handle;
-  const same=info=>info.isFile()&&!info.isSymbolicLink()&&before.dev===info.dev&&before.ino===info.ino&&
-    before.size===info.size&&before.mtimeMs===info.mtimeMs&&before.ctimeMs===info.ctimeMs;
+  const same = (info) => info.isFile() && !info.isSymbolicLink() && before.dev === info.dev && before.ino === info.ino && before.size === info.size && before.mtimeMs === info.mtimeMs && before.ctimeMs === info.ctimeMs;
   try {
-    const flags=stateFsConstants.O_RDONLY | (process.platform==="win32" ? 0 : (stateFsConstants.O_NONBLOCK||0)|(stateFsConstants.O_NOFOLLOW||0));
-    handle=await fs.open(file,flags);
-    if(!same(await handle.stat()))throw stateLockError("invalid_shard","state file changed during open: "+file);
-    const chunks=[];
-    let offset=0;
-    while (offset<=before.size) {
-      const chunk=Buffer.allocUnsafe(Math.min(65536,before.size+1-offset));
-      const {bytesRead}=await handle.read(chunk,0,chunk.length,offset);
-      if (!bytesRead) break;
-      chunks.push(chunk.subarray(0,bytesRead));
-      offset+=bytesRead;
+    const flags = stateFsConstants.O_RDONLY | (process.platform === "win32" ? 0 : (stateFsConstants.O_NONBLOCK || 0) | (stateFsConstants.O_NOFOLLOW || 0));
+    handle = await fs.open(file, flags);
+    if (!same(await handle.stat()))
+      throw stateLockError("invalid_shard", "state file changed during open: " + file);
+    const chunks = [];
+    let offset = 0;
+    while (offset <= before.size) {
+      const chunk = Buffer.allocUnsafe(Math.min(65536, before.size + 1 - offset));
+      const { bytesRead } = await handle.read(chunk, 0, chunk.length, offset);
+      if (!bytesRead)
+        break;
+      chunks.push(chunk.subarray(0, bytesRead));
+      offset += bytesRead;
     }
-    if(offset!==before.size||!same(await handle.stat())||!same(await fs.lstat(file))) {
-      throw stateLockError("invalid_shard","state file changed during read: "+file);
+    if (offset !== before.size || !same(await handle.stat()) || !same(await fs.lstat(file))) {
+      throw stateLockError("invalid_shard", "state file changed during read: " + file);
     }
-    return Buffer.concat(chunks,offset);
-  } catch(error) {
-    // Disappearance after observation is not an initially absent shard.
-    if(error?.code==="ENOENT")throw stateLockError("invalid_shard","state file disappeared during read: "+file);
+    return Buffer.concat(chunks, offset);
+  } catch (error) {
+    if (error?.code === "ENOENT")
+      throw stateLockError("invalid_shard", "state file disappeared during read: " + file);
     throw error;
-  } finally { if(handle)await handle.close(); }
+  } finally {
+    if (handle)
+      await handle.close();
+  }
 }
-
 async function readStateFile(directory, sessionID, { backupCorrupt = true } = {}) {
   const target = statePath(directory, sessionID);
   await assertStatePathSafe(directory, target);
   let invalidBytes;
   const attempts = 5;
-  for (let attempt=0;attempt<attempts;attempt++) {
+  for (let attempt = 0;attempt < attempts; attempt++) {
     let bytes;
     try {
-      bytes=await readLoopShardBytes(target);
+      bytes = await readLoopShardBytes(target);
       let decoded;
-      try { decoded=new TextDecoder("utf-8",{fatal:true}).decode(bytes); }
-      catch { throw new SyntaxError("invalid Loop state UTF-8"); }
-      const parsed=JSON.parse(decoded);
-      if (!parsed || typeof parsed!=="object" || !Array.isArray(parsed.jobs)) {
+      try {
+        decoded = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+      } catch {
+        throw new SyntaxError("invalid Loop state UTF-8");
+      }
+      const parsed = JSON.parse(decoded);
+      if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.jobs)) {
         throw new SyntaxError("invalid Loop state schema: jobs must be an array");
       }
-      return {version:4,jobs:assertStoredLoopJobs(parsed.jobs)};
+      return { version: 4, jobs: assertStoredLoopJobs(parsed.jobs) };
     } catch (error) {
-      if (error?.code==="ENOENT") return {version:4,jobs:[]};
-      invalidBytes=error instanceof SyntaxError?bytes:undefined;
-      const transient=error instanceof SyntaxError || isRetriableStateWriteError(error);
-      if (!transient || attempt===attempts-1) break;
-      await delay(25*(attempt+1));
+      if (error?.code === "ENOENT")
+        return { version: 4, jobs: [] };
+      invalidBytes = error instanceof SyntaxError ? bytes : undefined;
+      const transient = error instanceof SyntaxError || isRetriableStateWriteError(error);
+      if (!transient || attempt === attempts - 1)
+        break;
+      await delay(25 * (attempt + 1));
     }
   }
-  // Preserve exactly the invalid bytes once per distinct content. A scheduler
-  // repeatedly observing the same corrupt shard cannot fill the disk with copies.
-  // Unreadable, oversized or non-regular files are left untouched.
   if (backupCorrupt && invalidBytes) {
     try {
       await ensureStateDir(directory);
-      const digest=goalLeaseHash("sha256").update(invalidBytes).digest("hex");
-      const backup=target+".corrupt-"+digest;
-      await assertStatePathSafe(directory,backup);
-      await fs.writeFile(backup,invalidBytes,{flag:"wx",mode:0o600});
+      const digest = goalLeaseHash("sha256").update(invalidBytes).digest("hex");
+      const backup = target + ".corrupt-" + digest;
+      await assertStatePathSafe(directory, backup);
+      await fs.writeFile(backup, invalidBytes, { flag: "wx", mode: 384 });
     } catch {}
   }
   throw new Error(`OpenCode Loop state at ${target} could not be read; refusing to replace persisted jobs.`);
@@ -805,37 +806,43 @@ async function writeFileAtomically(target, contents, options = {}) {
   const encoding = options.encoding || "utf8";
   const requested = Number(options.attempts);
   const attempts = Number.isSafeInteger(requested) && requested > 0 ? Math.min(requested, 20) : 8;
-  // Keep the staging file on the same filesystem as the live shard. Never
-  // truncate a reservation file in response to EXDEV or Windows locks.
   const temp = path.join(path.dirname(target), `.loop-write-${process.pid}-${stateLockRandomUUID()}.tmp`);
   let handle;
   let created = false;
   try {
-    handle = await fs.open(temp, "wx", 0o600);
+    handle = await fs.open(temp, "wx", 384);
     created = true;
     await handle.writeFile(contents, { encoding });
     await handle.sync();
     await handle.close();
     handle = undefined;
-    for (let attempt = 0; attempt < attempts; attempt++) {
+    for (let attempt = 0;attempt < attempts; attempt++) {
       try {
         await fs.rename(temp, target);
-        // Rename already committed; directory fsync is best-effort only.
-        if (process.platform!=="win32") {
-          try { const dir=await fs.open(path.dirname(target),"r"); try { await dir.sync(); } finally { await dir.close(); } } catch {}
+        if (process.platform !== "win32") {
+          try {
+            const dir = await fs.open(path.dirname(target), "r");
+            try {
+              await dir.sync();
+            } finally {
+              await dir.close();
+            }
+          } catch {}
         }
         return;
       } catch (error) {
-        if (!isRetriableStateWriteError(error) || attempt === attempts - 1) throw error;
+        if (!isRetriableStateWriteError(error) || attempt === attempts - 1)
+          throw error;
         await delay(Math.min(200, 25 * (attempt + 1)));
       }
     }
   } finally {
-    if (handle) await handle.close().catch(() => {});
-    if (created) await fs.rm(temp, { force: true }).catch(() => {});
+    if (handle)
+      await handle.close().catch(() => {});
+    if (created)
+      await fs.rm(temp, { force: true }).catch(() => {});
   }
 }
-
 function stateValuesEqual(left, right) {
   if (Object.is(left, right))
     return true;
@@ -904,51 +911,45 @@ async function writeState(directory, sessionID, state, { admission, expectedRese
     await assertStatePathSafe(directory, target);
     const current = await readStateFile(directory, sessionID);
     const baseline = state?.[STATE_BASELINE];
-    // User commands use a precise compare-and-swap, rather than reporting
-    // success when a merge silently ignores a conflicting field change.
     if (expectedJobs !== undefined || replaceName !== undefined || newJobID !== undefined) {
-      if (!Array.isArray(baseline)) return false;
+      if (!Array.isArray(baseline))
+        return false;
       for (const id of expectedJobs || []) {
-        const before=baseline.find(job=>job.id===id);
-        const live=current.jobs.find(job=>job.id===id);
-        if (!before || !live || !stateValuesEqual(before,live)) return false;
+        const before = baseline.find((job) => job.id === id);
+        const live = current.jobs.find((job) => job.id === id);
+        if (!before || !live || !stateValuesEqual(before, live))
+          return false;
       }
       if (replaceName !== undefined) {
-        const named=rows=>rows.filter(job=>(job.name||"default")===replaceName);
-        if (!stateValuesEqual(named(baseline),named(current.jobs)) ||
-            named(current.jobs).some(job=>job.v2Run)) return false;
+        const named = (rows) => rows.filter((job) => (job.name || "default") === replaceName);
+        if (!stateValuesEqual(named(baseline), named(current.jobs)) || named(current.jobs).some((job) => job.v2Run))
+          return false;
       }
-      if (newJobID!==undefined && (baseline.some(job=>job.id===newJobID) ||
-          current.jobs.some(job=>job.id===newJobID))) return false;
+      if (newJobID !== undefined && (baseline.some((job) => job.id === newJobID) || current.jobs.some((job) => job.id === newJobID)))
+        return false;
     }
-    // The preflight checkpoint is a compare-and-swap on this reserved job.
-    // Never persist preparation results over a concurrent pause/edit/stop.
     if (expectedReservation) {
-      const before = baseline?.filter(job => job?.id === expectedReservation.jobID) || [];
-      const live = current.jobs.filter(job => job?.id === expectedReservation.jobID);
-      if (before.length !== 1 || live.length !== 1 ||
-          live[0].v2Run?.id !== expectedReservation.runID ||
-          !stateValuesEqual(before[0], live[0])) return false;
+      const before = baseline?.filter((job) => job?.id === expectedReservation.jobID) || [];
+      const live = current.jobs.filter((job) => job?.id === expectedReservation.jobID);
+      if (before.length !== 1 || live.length !== 1 || live[0].v2Run?.id !== expectedReservation.runID || !stateValuesEqual(before[0], live[0]))
+        return false;
     }
     if (admission) {
-      // Claim the durable session reservation inside the existing process lock.
-      // Ordinary merge semantics alone can silently discard a competing marker.
-      const matches = (rows) => (rows || []).filter(job => job?.id === admission.jobID);
+      const matches = (rows) => (rows || []).filter((job) => job?.id === admission.jobID);
       const before = matches(baseline), live = matches(current.jobs), intended = matches(state.jobs);
-      if (!Array.isArray(baseline) || before.length !== 1 || live.length !== 1 || intended.length !== 1
-        || (current.jobs || []).some(job => job?.v2Run)
-        || !stateValuesEqual(before[0], live[0])
-        || intended[0].v2Run?.id !== admission.runID) return false;
+      if (!Array.isArray(baseline) || before.length !== 1 || live.length !== 1 || intended.length !== 1 || (current.jobs || []).some((job) => job?.v2Run) || !stateValuesEqual(before[0], live[0]) || intended[0].v2Run?.id !== admission.runID)
+        return false;
     }
     let jobs = structuredClone(state.jobs || []);
     if (Array.isArray(baseline)) {
       jobs = mergeStateJobs(baseline, jobs, current.jobs || []);
     }
-    if (admission && (jobs.filter(job => job?.v2Run).length !== 1 ||
-      !jobs.some(job => job?.id === admission.jobID && job.v2Run?.id === admission.runID))) return false;
+    if (admission && (jobs.filter((job) => job?.v2Run).length !== 1 || !jobs.some((job) => job?.id === admission.jobID && job.v2Run?.id === admission.runID)))
+      return false;
     assertStoredLoopJobs(jobs);
     const payload = JSON.stringify({ version: 4, jobs }, null, 2);
-    if (Buffer.byteLength(payload,"utf8")>MAX_LOOP_SHARD_BYTES) throw new Error("Loop state exceeds 8 MB; existing state was not replaced.");
+    if (Buffer.byteLength(payload, "utf8") > MAX_LOOP_SHARD_BYTES)
+      throw new Error("Loop state exceeds 8 MB; existing state was not replaced.");
     await writeFileAtomically(target, payload);
     state.jobs = structuredClone(jobs);
     if (Array.isArray(baseline))
@@ -977,161 +978,149 @@ async function appendLoopLog(directory, line, extra = {}) {
 `);
   } catch {}
 }
-async function readSmallTextFile(filePath, maxBytes = 120_000) {
-  if(!Number.isSafeInteger(maxBytes)||maxBytes<0) return "";
+async function readSmallTextFile(filePath, maxBytes = 120000) {
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 0)
+    return "";
   let handle;
   try {
-    const info=await fs2.stat(filePath);
-    if(!info.isFile()||info.size>maxBytes)return "";
-    handle=await fs2.open(filePath,"r");
-    const opened=await handle.stat();
-    if(!opened.isFile()||opened.size>maxBytes||opened.dev!==info.dev||opened.ino!==info.ino)return "";
-    const bytes=Buffer.alloc(Math.min(maxBytes+1,opened.size+1));
-    let offset=0;
-    while(offset<bytes.length) {
-      const {bytesRead}=await handle.read(bytes,offset,bytes.length-offset,offset);
-      if(!bytesRead)break;
-      offset+=bytesRead;
+    const info = await fs2.stat(filePath);
+    if (!info.isFile() || info.size > maxBytes)
+      return "";
+    handle = await fs2.open(filePath, "r");
+    const opened = await handle.stat();
+    if (!opened.isFile() || opened.size > maxBytes || opened.dev !== info.dev || opened.ino !== info.ino)
+      return "";
+    const bytes = Buffer.alloc(Math.min(maxBytes + 1, opened.size + 1));
+    let offset = 0;
+    while (offset < bytes.length) {
+      const { bytesRead } = await handle.read(bytes, offset, bytes.length - offset, offset);
+      if (!bytesRead)
+        break;
+      offset += bytesRead;
     }
-    if(offset!==opened.size || (await handle.stat()).size!==opened.size) return "";
-    return bytes.subarray(0,offset).toString("utf8");
-  } catch {return "";}
-  finally {if(handle)await handle.close().catch(()=>{});}
-}
-
-// A long-running Loop log is not an empty log once it exceeds the read limit.
-// Read a fixed tail window, discard incomplete JSONL records and cap the
-// display separately so a diagnostic cannot inject megabytes into a session.
-async function readLoopLogTail(filePath, lineLimit=60, filter=()=>true) {
-  let handle;
-  try {
-    const before=await fs2.lstat(filePath);
-    if (!before.isFile() || before.isSymbolicLink()) return "Loop log unavailable: not a regular file.";
-    handle=await fs2.open(filePath,"r");
-    const info=await handle.stat();
-    if (!info.isFile() || info.dev!==before.dev || info.ino!==before.ino) return "Loop log changed during open; retry.";
-    const start=Math.max(0,info.size-2_000_000);
-    const bytes=Buffer.alloc(info.size-start);
-    let offset=0;
-    while(offset<bytes.length) {
-      const {bytesRead}=await handle.read(bytes,offset,bytes.length-offset,start+offset);
-      if(!bytesRead)break;
-      offset+=bytesRead;
-    }
-    if(offset!==bytes.length) return "Loop log changed during reading; retry.";
-    const raw=bytes.toString("utf8");
-    let lines=raw.split(/\r?\n/);
-    if(start>0) lines.shift();
-    if(!raw.endsWith("\n")) lines.pop();
-    lines=lines.filter(line=>line.trim()&&filter(line)).slice(-lineLimit);
-    const kept=[];
-    let length=0;
-    for(let i=lines.length-1;i>=0;i--) {
-      const line=lines[i];
-      if(length+line.length+1>64_000) break;
-      kept.unshift(line);
-      length+=line.length+1;
-    }
-    if(!kept.length) return lines.length?"Latest Loop log record exceeds display limit.":start>0?"No complete matching records in the last 2 MB of Loop log.":"No Loop log entries.";
-    return (kept.length<lines.length?"[Older log records omitted]\n":"")+kept.join("\n");
-  } catch(error) {
-    return error?.code==="ENOENT"?"No Loop log found.":"Loop log unavailable; inspect the log file.";
-  } finally {if(handle)await handle.close().catch(()=>{});}
-}
-
-// A noisy command must not allocate an unbounded buffer in the host.
-// Preserve complete output up to 16 MiB per stream; a truncated result
-// cannot be used as successful verification or a complete Git patch.
-// Own a separate process group on POSIX. Shell close alone does not prove
-// that the configured command's descendants have stopped.
-function stopLoopChildTree(child) {
-  const pid = child.pid;
-  if (!Number.isSafeInteger(pid) || pid <= 0) return Promise.resolve();
-  const fallback = () => { try { child.kill("SIGKILL"); } catch {} };
-  if (process.platform !== "win32") {
-    let uncertain;
-    try { process.kill(-pid, "SIGTERM"); }
-    catch (error) {
-      if (error?.code === "ESRCH") return Promise.resolve();
-      uncertain = true;
-      try { child.kill("SIGTERM"); } catch {}
-    }
-    return new Promise(resolve => {
-      // Do not cancel escalation when the parent exits first.
-      setTimeout(() => {
-        try { process.kill(-pid, "SIGKILL"); }
-        catch (error) {
-          if (error?.code !== "ESRCH") { uncertain = true; fallback(); }
-        }
-        resolve(uncertain ? "Loop process-group cleanup could not be confirmed." : undefined);
-      }, 1000);
-    });
+    if (offset !== opened.size || (await handle.stat()).size !== opened.size)
+      return "";
+    return bytes.subarray(0, offset).toString("utf8");
+  } catch {
+    return "";
+  } finally {
+    if (handle)
+      await handle.close().catch(() => {});
   }
-  // Match the native shell host's bounded Windows tree cleanup. A failed
-  // taskkill is not proof that all descendants exited.
-  return new Promise(resolve => {
-    let killer, watchdog, finished = false;
-    const finish = confirmed => {
-      if (finished) return;
-      finished = true;
-      clearTimeout(watchdog);
-      if (!confirmed) fallback();
-      setTimeout(() => resolve(confirmed ? undefined : "Loop process-tree cleanup could not be confirmed."), 300);
-    };
-    try {
-      killer = spawn("taskkill", ["/PID", String(pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" });
-      watchdog = setTimeout(() => {
-        try { killer.kill(); } catch {}
-        finish(false);
-      }, 5000);
-      killer.once("error", () => finish(false));
-      killer.once("close", code => finish(code === 0));
-    } catch { finish(false); }
-  });
 }
-
-async function collectLoopChild(command,args,cwd,timeoutMs,shell) {
+async function readLoopLogTail(filePath, lineLimit = 60, filter = () => true) {
+  let handle;
+  try {
+    const before = await fs2.lstat(filePath);
+    if (!before.isFile() || before.isSymbolicLink())
+      return "Loop log unavailable: not a regular file.";
+    handle = await fs2.open(filePath, "r");
+    const info = await handle.stat();
+    if (!info.isFile() || info.dev !== before.dev || info.ino !== before.ino)
+      return "Loop log changed during open; retry.";
+    const start = Math.max(0, info.size - 2000000);
+    const bytes = Buffer.alloc(info.size - start);
+    let offset = 0;
+    while (offset < bytes.length) {
+      const { bytesRead } = await handle.read(bytes, offset, bytes.length - offset, start + offset);
+      if (!bytesRead)
+        break;
+      offset += bytesRead;
+    }
+    if (offset !== bytes.length)
+      return "Loop log changed during reading; retry.";
+    const raw = bytes.toString("utf8");
+    let lines = raw.split(/\r?\n/);
+    if (start > 0)
+      lines.shift();
+    if (!raw.endsWith(`
+`))
+      lines.pop();
+    lines = lines.filter((line) => line.trim() && filter(line)).slice(-lineLimit);
+    const kept = [];
+    let length = 0;
+    for (let i = lines.length - 1;i >= 0; i--) {
+      const line = lines[i];
+      if (length + line.length + 1 > 64000)
+        break;
+      kept.unshift(line);
+      length += line.length + 1;
+    }
+    if (!kept.length)
+      return lines.length ? "Latest Loop log record exceeds display limit." : start > 0 ? "No complete matching records in the last 2 MB of Loop log." : "No Loop log entries.";
+    return (kept.length < lines.length ? `[Older log records omitted]
+` : "") + kept.join(`
+`);
+  } catch (error) {
+    return error?.code === "ENOENT" ? "No Loop log found." : "Loop log unavailable; inspect the log file.";
+  } finally {
+    if (handle)
+      await handle.close().catch(() => {});
+  }
+}
+async function collectLoopChild(command, args, cwd, timeoutMs, shell) {
   return await new Promise((resolve) => {
-    const child = spawn(command,args,{cwd,shell,windowsHide:true,detached:process.platform!=="win32",stdio:["ignore","pipe","pipe"]});
-    const limit=16*1024*1024;
-    const stdout=[],stderr=[];
-    let outBytes=0,errBytes=0,timedOut=false,outputTruncated=false,spawnError;
-    let termination;
-    const capture=(chunks,data,used)=>{
-      const bytes=Buffer.isBuffer(data)?data:Buffer.from(data);
-      const remaining=Math.max(0,limit-used);
-      if(bytes.length>remaining)outputTruncated=true;
-      if(remaining)chunks.push(bytes.length>remaining?Buffer.from(bytes.subarray(0,remaining)):bytes);
-      return used+Math.min(remaining,bytes.length);
+    const child = spawn(command, args, { cwd, shell, windowsHide: true });
+    const limit = 16 * 1024 * 1024;
+    const stdout = [], stderr = [];
+    let outBytes = 0, errBytes = 0, timedOut = false, outputTruncated = false, spawnError;
+    let escalation;
+    const capture = (chunks, data, used) => {
+      const bytes = Buffer.isBuffer(data) ? data : Buffer.from(data);
+      const remaining = Math.max(0, limit - used);
+      if (bytes.length > remaining)
+        outputTruncated = true;
+      if (remaining)
+        chunks.push(bytes.length > remaining ? Buffer.from(bytes.subarray(0, remaining)) : bytes);
+      return used + Math.min(remaining, bytes.length);
     };
-    const timeout=Number.isFinite(timeoutMs)&&timeoutMs>0?Math.min(timeoutMs,2147483647):120000;
-    const timer=setTimeout(()=>{
-      timedOut=true;
-      termination=stopLoopChildTree(child);
-    },timeout);
-    child.stdout?.on("data",data=>{outBytes=capture(stdout,data,outBytes);});
-    child.stderr?.on("data",data=>{errBytes=capture(stderr,data,errBytes);});
-    child.on("error",error=>{spawnError=String(error);});
-    child.once("close",async code=>{
+    const timeout = Number.isFinite(timeoutMs) && timeoutMs > 0 ? Math.min(timeoutMs, 2147483647) : 120000;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try {
+        child.kill("SIGTERM");
+      } catch {}
+      escalation = setTimeout(() => {
+        try {
+          child.kill("SIGKILL");
+        } catch {}
+      }, 2000);
+    }, timeout);
+    child.stdout?.on("data", (data) => {
+      outBytes = capture(stdout, data, outBytes);
+    });
+    child.stderr?.on("data", (data) => {
+      errBytes = capture(stderr, data, errBytes);
+    });
+    child.on("error", (error) => {
+      spawnError = String(error);
+    });
+    child.once("close", (code) => {
       clearTimeout(timer);
-      // The timeout remains failed evidence even if the shell exits 0.
-      const cleanupDiagnostic=await termination;
-      const diagnostics=[Buffer.concat(stderr).toString("utf8"),spawnError,cleanupDiagnostic,
-        outputTruncated?"Loop output exceeded the 16 MiB per-stream capture limit.":undefined,
-        timedOut?"Loop child process exceeded its timeout.":undefined].filter(Boolean).join("\n");
-      resolve({code:timedOut?124:outputTruncated?125:spawnError?-1:(code??-1),
-        stdout:Buffer.concat(stdout).toString("utf8"),stderr:diagnostics,timedOut,outputTruncated});
+      clearTimeout(escalation);
+      const diagnostics = [
+        Buffer.concat(stderr).toString("utf8"),
+        spawnError,
+        outputTruncated ? "Loop output exceeded the 16 MiB per-stream capture limit." : undefined,
+        timedOut ? "Loop child process exceeded its timeout." : undefined
+      ].filter(Boolean).join(`
+`);
+      resolve({
+        code: timedOut ? 124 : outputTruncated ? 125 : spawnError ? -1 : code ?? -1,
+        stdout: Buffer.concat(stdout).toString("utf8"),
+        stderr: diagnostics,
+        timedOut,
+        outputTruncated
+      });
     });
   });
 }
-
-async function runProcess(command,args,cwd,timeoutMs=60000) {
-  return collectLoopChild(command,args,cwd,timeoutMs,false);
+async function runProcess(command, args, cwd, timeoutMs = 60000) {
+  return collectLoopChild(command, args, cwd, timeoutMs, false);
 }
-async function runShellCommand(command,cwd,timeoutMs=120000) {
-  return collectLoopChild(command,[],cwd,timeoutMs,true);
+async function runShellCommand(command, cwd, timeoutMs = 120000) {
+  return collectLoopChild(command, [], cwd, timeoutMs, true);
 }
-
 async function notifyJob(directory, job, reason) {
   if (!job.notifyCommand)
     return;
@@ -1402,9 +1391,9 @@ function loopOwnedUserMessageGuardActive(sessionID, messageID) {
   const entry = loopOwnedUserMessageGuards.get(sessionID);
   if (!entry || typeof entry !== "object")
     return false;
-  for (const [id, expiresAt] of entry.messageIDs.entries())
+  for (const [id2, expiresAt] of entry.messageIDs.entries())
     if (expiresAt < now())
-      entry.messageIDs.delete(id);
+      entry.messageIDs.delete(id2);
   const id = typeof messageID === "string" ? messageID : "";
   if (id && entry.messageIDs.has(id))
     return true;
@@ -2134,8 +2123,8 @@ function createGoalCommandHandlers(options = {}) {
   const addLoop = requireFunction2(options.addLoop, "addLoop");
   const scheduleDueWork = requireFunction2(options.scheduleDueWork, "scheduleDueWork");
   const scheduleIdleWork = requireFunction2(options.scheduleIdleWork, "scheduleIdleWork");
-  const toast = requireFunction2(options.toast, "toast");
-  const say = requireFunction2(options.say, "say");
+  const toast2 = requireFunction2(options.toast, "toast");
+  const say2 = requireFunction2(options.say, "say");
   const readState2 = typeof options.readState === "function" ? options.readState : readState;
   const writeState2 = typeof options.writeState === "function" ? options.writeState : writeState;
   const setGoalComplete2 = typeof options.setGoalComplete === "function" ? options.setGoalComplete : setGoalComplete;
@@ -2152,8 +2141,8 @@ function createGoalCommandHandlers(options = {}) {
       const rejected = job.goalCompletionRejectedReason ? " | completion-rejected" : "";
       return `${index + 1}. ${job.id}${job.name ? ` (${job.name})` : ""}: ${status} | turns=${job.runCount || 0} | objective=${String(job.action || job.goalFile || "").slice(0, 220)}${checks}${acceptance}${progress}${noProgress}${rejected}`;
     }) : ["No experimental goal jobs."];
-    await toast(client, goals.length ? `${goals.length} experimental goal(s).` : "No experimental goal jobs.", goals.length ? "info" : "warning");
-    await say(client, sessionID, `OpenCode Loop experimental goal status:
+    await toast2(client, goals.length ? `${goals.length} experimental goal(s).` : "No experimental goal jobs.", goals.length ? "info" : "warning");
+    await say2(client, sessionID, `OpenCode Loop experimental goal status:
 ` + lines.join(`
 `));
   }
@@ -2164,7 +2153,7 @@ function createGoalCommandHandlers(options = {}) {
     state.jobs = (state.jobs || []).map((job, index) => isGoalJob(job) && matchJob(job, target, index) ? (count++, { ...job, paused: true }) : job);
     await writeState2(directory, sessionID, state);
     await scheduleDueWork(directory, client, sessionID);
-    await toast(client, `Paused ${count} experimental goal(s).`, count ? "success" : "warning");
+    await toast2(client, `Paused ${count} experimental goal(s).`, count ? "success" : "warning");
   }
   async function resumeGoal(directory, client, sessionID, args) {
     const target = String(args || "").trim() || "goal";
@@ -2177,7 +2166,7 @@ function createGoalCommandHandlers(options = {}) {
       return { ...job, paused: false, enabled: true, goalStatus: job.goalStatus === "blocked" ? "active" : job.goalStatus || "active", lastRunAt: 0, noProgressCount: 0, goalNoProgressReason: "", goalInterruptedReason: "" };
     });
     await writeState2(directory, sessionID, state);
-    await toast(client, `Resumed ${count} experimental goal(s).`, count ? "success" : "warning");
+    await toast2(client, `Resumed ${count} experimental goal(s).`, count ? "success" : "warning");
     if (count) {
       await scheduleDueWork(directory, client, sessionID);
       scheduleIdleWork(directory, client, sessionID);
@@ -2190,15 +2179,15 @@ function createGoalCommandHandlers(options = {}) {
     state.jobs = (state.jobs || []).filter((job, index) => !isGoalJob(job) || target && !matchJob(job, target, index));
     await writeState2(directory, sessionID, state);
     await scheduleDueWork(directory, client, sessionID);
-    await toast(client, `Cleared ${before - state.jobs.length} experimental goal(s).`, before !== state.jobs.length ? "success" : "warning");
+    await toast2(client, `Cleared ${before - state.jobs.length} experimental goal(s).`, before !== state.jobs.length ? "success" : "warning");
   }
   async function completeGoalCommand(directory, client, sessionID, args) {
     const result = await setGoalComplete2(directory, sessionID, { summary: String(args || "").trim() || "Goal manually marked complete.", evidence: "Marked complete by /loop-goal-done.", manual: true });
-    await toast(client, result.message, result.ok ? "success" : "warning");
+    await toast2(client, result.message, result.ok ? "success" : "warning");
   }
   async function blockGoalCommand(directory, client, sessionID, args) {
     const result = await setGoalBlocked2(directory, sessionID, { reason: String(args || "").trim() || "Goal manually marked blocked.", needed: "User input or manual intervention." });
-    await toast(client, result.message, "warning");
+    await toast2(client, result.message, "warning");
   }
   async function addGoal(directory, client, sessionID, args) {
     const text = String(args || "").trim();
@@ -2230,7 +2219,7 @@ function createGoalCommandHandlers(options = {}) {
 }
 
 // src/source/opencode/loop-commands.js
-import { promises as fs6 } from "fs";
+import { promises as fs5 } from "fs";
 import path7 from "path";
 
 // src/source/core/progress.js
@@ -2262,24 +2251,26 @@ Describe the current project goal here.
 `;
 
 // src/source/runtime/companion-goal.js
-import { promises as fs4 } from "fs";
+import { createHash } from "crypto";
 import path5 from "path";
 async function findDedicatedGoalForSession(directory, sessionID) {
-  if (!directory || !sessionID) return undefined;
-  const shard=goalLeaseHash("sha256").update(sessionID).digest("hex").slice(0,32);
-  const file=path5.join(directory,".opencode","goals",shard+".json");
+  if (!directory || !sessionID)
+    return;
+  const shard = createHash("sha256").update(sessionID).digest("hex").slice(0, 32);
+  const file = path5.join(directory, ".opencode", "goals", shard + ".json");
   try {
-    await assertStatePathSafe(directory,file);
-    const bytes=await readLoopShardBytes(file,16*1024*1024);
-    await assertStatePathSafe(directory,file);
-    const goal=JSON.parse(new TextDecoder("utf-8",{fatal:true}).decode(bytes));
-    if(goal?.schemaVersion!==1||goal.sessionID!==sessionID||typeof goal.id!=="string"||!goal.id.trim()||typeof goal.status!=="string") {
-      return {sessionID,id:"unverified",status:"unknown"};
+    await assertStatePathSafe(directory, file);
+    const bytes = await readLoopShardBytes(file, 16 * 1024 * 1024);
+    await assertStatePathSafe(directory, file);
+    const goal = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+    if (goal?.schemaVersion !== 1 || goal.sessionID !== sessionID || typeof goal.id !== "string" || !goal.id.trim() || typeof goal.status !== "string") {
+      return { sessionID, id: "unverified", status: "unknown" };
     }
     return goal;
-  } catch(error) {
-    if(error?.code==="ENOENT")return undefined;
-    return {sessionID,id:"unverified",status:"unknown"};
+  } catch (error) {
+    if (error?.code === "ENOENT")
+      return;
+    return { sessionID, id: "unverified", status: "unknown" };
   }
 }
 function dedicatedGoalOwnsContinuation(goal) {
@@ -2294,7 +2285,7 @@ function dedicatedGoalSummary(goal) {
 }
 
 // src/source/runtime/loop-diagnostics.js
-import { promises as fs5 } from "fs";
+import { promises as fs4 } from "fs";
 import path6 from "path";
 
 // src/source/runtime/schedule-policy.js
@@ -2399,8 +2390,8 @@ async function listPersistedLoopSessions(directory, currentSessionID) {
   const root = stateDir(directory);
   let names;
   try {
-    await assertStatePathSafe(directory,root);
-    names = await fs5.readdir(root);
+    await assertStatePathSafe(directory, root);
+    names = await fs4.readdir(root);
   } catch (error) {
     if (error?.code === "ENOENT")
       return [];
@@ -2412,12 +2403,13 @@ async function listPersistedLoopSessions(directory, currentSessionID) {
       continue;
     const sessionID = name.slice(0, -5);
     try {
-      const file=path6.join(root,name);
-      await assertStatePathSafe(directory,file);
-      const bytes=await readLoopShardBytes(file);
-      const parsed=JSON.parse(new TextDecoder("utf-8",{fatal:true}).decode(bytes));
-      if(!parsed||!Array.isArray(parsed.jobs))throw new Error("invalid Loop shard");
-      const jobs=parsed.jobs;
+      const file = path6.join(root, name);
+      await assertStatePathSafe(directory, file);
+      const bytes = await readLoopShardBytes(file);
+      const parsed = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+      if (!parsed || !Array.isArray(parsed.jobs))
+        throw new Error("invalid Loop shard");
+      const jobs = parsed.jobs;
       const enabled = jobs.filter((job) => job?.enabled !== false && !job?.paused).length;
       const neverRan = jobs.filter((job) => Number(job?.runCount || 0) === 0).length;
       sessions.push({
@@ -2447,16 +2439,16 @@ function createLoopCommandHandlers(options = {}) {
   const stopWatchdog = requireFunction3(options.stopWatchdog, "stopWatchdog");
   const scheduleDueWork = requireFunction3(options.scheduleDueWork, "scheduleDueWork");
   const maybeRunDueJobs = requireFunction3(options.maybeRunDueJobs, "maybeRunDueJobs");
-  const toast = requireFunction3(options.toast, "toast");
-  const say = requireFunction3(options.say, "say");
+  const toast2 = requireFunction3(options.toast, "toast");
+  const say2 = requireFunction3(options.say, "say");
   const now2 = typeof options.now === "function" ? options.now : now;
   const readState2 = typeof options.readState === "function" ? options.readState : readState;
   const writeState2 = typeof options.writeState === "function" ? options.writeState : writeState;
   const removeState2 = typeof options.removeState === "function" ? options.removeState : removeState;
   const pathExists2 = typeof options.pathExists === "function" ? options.pathExists : pathExists;
   const appendLoopLog2 = typeof options.appendLoopLog === "function" ? options.appendLoopLog : appendLoopLog;
-  const readFile = typeof options.readFile === "function" ? options.readFile : (...args) => fs6.readFile(...args);
-  const writeFile = typeof options.writeFile === "function" ? options.writeFile : (...args) => fs6.writeFile(...args);
+  const readFile = typeof options.readFile === "function" ? options.readFile : (...args) => fs5.readFile(...args);
+  const writeFile = typeof options.writeFile === "function" ? options.writeFile : (...args) => fs5.writeFile(...args);
   const listPersistedLoopSessions2 = typeof options.listPersistedLoopSessions === "function" ? options.listPersistedLoopSessions : listPersistedLoopSessions;
   const findDedicatedGoalForSession2 = typeof options.findDedicatedGoalForSession === "function" ? options.findDedicatedGoalForSession : findDedicatedGoalForSession;
   const runtimeVersion = options.runtimeVersion || process.version;
@@ -2468,7 +2460,7 @@ function createLoopCommandHandlers(options = {}) {
       clearActiveRun(sessionID);
       cancelDueWork(sessionID);
       stopWatchdog(sessionID);
-      await toast(client, "All loops stopped for this session.", "success");
+      await toast2(client, "All loops stopped for this session.", "success");
       return;
     }
     const state = await readState2(directory, sessionID);
@@ -2476,7 +2468,7 @@ function createLoopCommandHandlers(options = {}) {
     state.jobs = state.jobs.filter((job, index) => !matchJob(job, target, index));
     await writeState2(directory, sessionID, state);
     await scheduleDueWork(directory, client, sessionID);
-    await toast(client, `Stopped ${before - state.jobs.length} loop(s).`, "success");
+    await toast2(client, `Stopped ${before - state.jobs.length} loop(s).`, "success");
   }
   async function updateJobState(directory, client, sessionID, args, updater, message) {
     const target = String(args || "").trim() || "all";
@@ -2485,7 +2477,7 @@ function createLoopCommandHandlers(options = {}) {
     state.jobs = (state.jobs || []).map((job, index) => matchJob(job, target, index) ? (count++, updater(job)) : job);
     await writeState2(directory, sessionID, state);
     await scheduleDueWork(directory, client, sessionID);
-    await toast(client, `${message}: ${count} loop(s).`, count ? "success" : "warning");
+    await toast2(client, `${message}: ${count} loop(s).`, count ? "success" : "warning");
   }
   async function statusLoop(directory, client, sessionID) {
     const state = await readState2(directory, sessionID);
@@ -2496,21 +2488,22 @@ function createLoopCommandHandlers(options = {}) {
       const flags = [isGoalJob(job) ? `goal:${goalStatusText(job)}` : undefined, job.paused ? "paused" : "active", Number(job.runNowRequestedAt || 0) > 0 ? "run-now" : undefined, job.safe ? "safe" : undefined, job.askNever ? "ask-never" : undefined, job.noOverlap ? "no-overlap" : undefined, job.checkpointOnly ? "checkpoint-only" : undefined, job.gitCheckpoint ? "git-checkpoint" : undefined].filter(Boolean).join(",");
       return `${index + 1}. ${job.id}${job.name ? ` (${job.name})` : ""}: ${jobLabel(job)} | schedule=${scheduling.schedule} | state=${scheduling.state} | runs=${job.runCount || 0} | failures=${job.failureCount || 0} | ${flags}`;
     }) : ["No active loop jobs."];
-    await toast(client, jobs.length ? `${jobs.length} loop job(s).` : "No active loop jobs.", jobs.length ? "info" : "warning");
-    await say(client, sessionID, `OpenCode loop status:
+    await toast2(client, jobs.length ? `${jobs.length} loop job(s).` : "No active loop jobs.", jobs.length ? "info" : "warning");
+    await say2(client, sessionID, `OpenCode loop status:
 ` + lines.join(`
 `));
   }
   async function logsLoop(directory, client, sessionID) {
     let text = "No loop log found.";
     try {
-      text = typeof options.readFile==="function" ? (await readFile(path7.join(stateDir(directory), "loop.log"), "utf8")).trim().split(/\r?\n/).slice(-80).join("\n") || text : await readLoopLogTail(path7.join(stateDir(directory),"loop.log"),80);
+      text = typeof options.readFile === "function" ? (await readFile(path7.join(stateDir(directory), "loop.log"), "utf8")).trim().split(/\r?\n/).slice(-80).join(`
+`) || text : await readLoopLogTail(path7.join(stateDir(directory), "loop.log"), 80);
     } catch {}
-    await say(client, sessionID, `OpenCode loop logs:
+    await say2(client, sessionID, `OpenCode loop logs:
 ` + text);
   }
   async function helpLoop(client, sessionID) {
-    await say(client, sessionID, [
+    await say2(client, sessionID, [
       "OpenCode Loop help:",
       "/loop continue the project                           auto-continue forever whenever the session becomes idle",
       "/loop idle continue the project                      explicit form of the same idle loop",
@@ -2544,7 +2537,7 @@ function createLoopCommandHandlers(options = {}) {
       count += 1;
     }
     await writeState2(directory, sessionID, state);
-    await toast(client, `Marked ${count} loop job(s) due now.`, count ? "success" : "warning");
+    await toast2(client, `Marked ${count} loop job(s) due now.`, count ? "success" : "warning");
     if (count)
       await scheduleDueWork(directory, client, sessionID);
   }
@@ -2574,23 +2567,23 @@ function createLoopCommandHandlers(options = {}) {
     }
     if (otherSessions.length > 8)
       lines.push(`- ... ${otherSessions.length - 8} more persisted session(s)`);
-    await say(client, sessionID, lines.join(`
+    await say2(client, sessionID, lines.join(`
 `));
   }
   async function initLoop(directory, client, sessionID, args) {
     const target = String(args || "").trim() || "progress.md";
     const full = path7.resolve(directory, target);
     if (await pathExists2(full)) {
-      await toast(client, `${target} already exists.`, "warning");
+      await toast2(client, `${target} already exists.`, "warning");
       return;
     }
     await writeFile(full, DEFAULT_PROGRESS_MD, "utf8");
-    await toast(client, `Created ${target}.`, "success");
+    await toast2(client, `Created ${target}.`, "success");
     await appendLoopLog2(directory, "init", { sessionID, file: target });
   }
   async function exportLoop(directory, client, sessionID) {
     const state = await readState2(directory, sessionID);
-    await say(client, sessionID, "OpenCode loop state export:\n```json\n" + JSON.stringify(state, null, 2) + "\n```");
+    await say2(client, sessionID, "OpenCode loop state export:\n```json\n" + JSON.stringify(state, null, 2) + "\n```");
   }
   return {
     stopLoop,
@@ -2700,8 +2693,8 @@ function createLoopRegistration(options = {}) {
   const snapshotPaths = requireFunction4(options.snapshotPaths, "snapshotPaths");
   const scheduleDueWork = requireFunction4(options.scheduleDueWork, "scheduleDueWork");
   const scheduleIdleWork = requireFunction4(options.scheduleIdleWork, "scheduleIdleWork");
-  const toast = requireFunction4(options.toast, "toast");
-  const say = requireFunction4(options.say, "say");
+  const toast2 = requireFunction4(options.toast, "toast");
+  const say2 = requireFunction4(options.say, "say");
   const parseLoopArgs2 = typeof options.parseLoopArgs === "function" ? options.parseLoopArgs : parseLoopArgs;
   const normalizeLoopScheduleArgs2 = typeof options.normalizeLoopScheduleArgs === "function" ? options.normalizeLoopScheduleArgs : normalizeLoopScheduleArgs;
   const readState2 = typeof options.readState === "function" ? options.readState : readState;
@@ -2715,12 +2708,12 @@ function createLoopRegistration(options = {}) {
   async function addLoop(directory, client, sessionID, args, defaults = {}) {
     const normalized = normalizeLoopScheduleArgs2(args, defaults);
     if (!normalized.ok) {
-      await toast(client, normalized.error, "warning");
+      await toast2(client, normalized.error, "warning");
       return;
     }
     const parsed = parseLoopArgs2(normalized.args, normalized.defaults);
     if (!parsed.ok) {
-      await toast(client, parsed.error, "warning");
+      await toast2(client, parsed.error, "warning");
       return;
     }
     parsed.job.scheduleMode = normalized.scheduleMode;
@@ -2749,13 +2742,13 @@ function createLoopRegistration(options = {}) {
           job: parsed.job.name || parsed.job.id,
           goal: dedicatedGoal.id
         });
-        await toast(client, "Prompt loop not added: dedicated /goal already owns continuation in this session. Pause/finish the Goal, use another session, or pass --allow-goal-overlap intentionally.", "warning");
+        await toast2(client, "Prompt loop not added: dedicated /goal already owns continuation in this session. Pause/finish the Goal, use another session, or pass --allow-goal-overlap intentionally.", "warning");
         return;
       }
     }
     if (parsed.job.dryRun) {
-      await toast(client, `Loop dry run: ${jobLabel(parsed.job)}`, "info");
-      await say(client, sessionID, "OpenCode loop dry run:\n```json\n" + JSON.stringify(parsed.job, null, 2) + "\n```");
+      await toast2(client, `Loop dry run: ${jobLabel(parsed.job)}`, "info");
+      await say2(client, sessionID, "OpenCode loop dry run:\n```json\n" + JSON.stringify(parsed.job, null, 2) + "\n```");
       return;
     }
     const state = await readState2(directory, sessionID);
@@ -2779,7 +2772,7 @@ function createLoopRegistration(options = {}) {
     await scheduleDueWork(directory, client, sessionID);
     if (parsed.job.immediate)
       scheduleIdleWork(directory, client, sessionID);
-    await toast(client, `${replaced ? "Loop replaced" : "Loop added"}: ${jobLabel(parsed.job)}`, "success");
+    await toast2(client, `${replaced ? "Loop replaced" : "Loop added"}: ${jobLabel(parsed.job)}`, "success");
     await appendLoopLog2(directory, replaced ? "replace" : "add", {
       sessionID,
       job: parsed.job.name || parsed.job.id,
@@ -2906,19 +2899,19 @@ function clearSessionActivity(sessionID) {
 // src/source/runtime/scheduler-diagnostics.js
 var DEFAULT_DEFERRAL_LOG_THROTTLE_MS = 30000;
 function createSchedulerDiagnostics(options = {}) {
-  const now = typeof options.now === "function" ? options.now : Date.now;
-  const appendLoopLog = typeof options.appendLoopLog === "function" ? options.appendLoopLog : async () => {};
+  const now2 = typeof options.now === "function" ? options.now : Date.now;
+  const appendLoopLog2 = typeof options.appendLoopLog === "function" ? options.appendLoopLog : async () => {};
   const configured = Number(options.throttleMs);
   const throttleMs = Number.isFinite(configured) && configured >= 0 ? configured : DEFAULT_DEFERRAL_LOG_THROTTLE_MS;
   const lastLogged = new Map;
   async function logDeferral(directory, sessionID, reason, extra = {}) {
     const key = `${sessionID || "unknown"}:${reason || "deferred"}:${extra.source || "runtime"}`;
-    const current = now();
+    const current = now2();
     const previous = Number(lastLogged.get(key) || 0);
     if (previous > 0 && current - previous < throttleMs)
       return false;
     lastLogged.set(key, current);
-    await appendLoopLog(directory, "deferred", {
+    await appendLoopLog2(directory, "deferred", {
       sessionID,
       reason,
       ...extra
@@ -2964,7 +2957,7 @@ function createSchedulerRuntime(options = {}) {
     if (options.appendLoopLog)
       await options.appendLoopLog(directory, event, extra);
   };
-  const toast = async (client, message, level) => {
+  const toast2 = async (client, message, level) => {
     if (options.toast)
       await options.toast(client, message, level);
   };
@@ -3028,7 +3021,7 @@ function createSchedulerRuntime(options = {}) {
         }
         await options.maybeRunDueJobs?.(directory, client, sessionID);
       }).catch((error) => {
-        toast(client, `Loop idle handler failed: ${errorMessage(error)}`, "error").catch(() => {});
+        toast2(client, `Loop idle handler failed: ${errorMessage(error)}`, "error").catch(() => {});
         appendLog(directory, "idle-error", { sessionID, error: errorMessage(error) }).catch(() => {});
       });
     }, idleDebounceMs);
@@ -3040,13 +3033,13 @@ function createSchedulerRuntime(options = {}) {
     const timer = setIntervalFn(() => {
       Promise.resolve().then(async () => {
         const state = await readStateFn(directory, sessionID);
-        const delay = nextDueDelay(state, clock());
+        const delay2 = nextDueDelay(state, clock());
         const hasJobs = (state.jobs || []).some((job) => job.enabled !== false && !job.paused && (!isGoalJob(job) || !["completed", "blocked", "cleared"].includes(job.goalStatus)));
-        if (!hasJobs || !Number.isFinite(delay)) {
+        if (!hasJobs || !Number.isFinite(delay2)) {
           stopWatchdog(sessionID);
           return;
         }
-        if (delay <= 0)
+        if (delay2 <= 0)
           await options.maybeRunDueJobs?.(directory, client, sessionID);
         else
           await scheduleDueWork(directory, client, sessionID);
@@ -3063,10 +3056,10 @@ function createSchedulerRuntime(options = {}) {
   async function scheduleDueWork(directory, client, sessionID, minDelayMs = 0) {
     cancelDueWork(sessionID);
     const state = await readStateFn(directory, sessionID);
-    const delay = nextDueDelay(state, clock());
-    if (!Number.isFinite(delay))
+    const delay2 = nextDueDelay(state, clock());
+    if (!Number.isFinite(delay2))
       return;
-    const wait = Math.min(Math.max(delay, minDelayMs, minDueTimerMs), maxDueTimerMs);
+    const wait = Math.min(Math.max(delay2, minDelayMs, minDueTimerMs), maxDueTimerMs);
     const timer = setTimeoutFn(() => {
       dueTimers.delete(sessionID);
       Promise.resolve().then(async () => {
@@ -3083,7 +3076,7 @@ function createSchedulerRuntime(options = {}) {
         }
         await options.maybeRunDueJobs?.(directory, client, sessionID);
       }).catch((error) => {
-        toast(client, `Loop due timer failed: ${errorMessage(error)}`, "error").catch(() => {});
+        toast2(client, `Loop due timer failed: ${errorMessage(error)}`, "error").catch(() => {});
         appendLog(directory, "due-timer-error", { sessionID, error: errorMessage(error) }).catch(() => {});
       });
     }, wait);
@@ -3122,9 +3115,9 @@ function requireFunction5(value, name) {
   return value;
 }
 function createGoalExecutionPolicy(options = {}) {
-  const runShellCommand = requireFunction5(options.runShellCommand, "runShellCommand");
+  const runShellCommand2 = requireFunction5(options.runShellCommand, "runShellCommand");
   const dangerousShell = requireFunction5(options.dangerousShell, "dangerousShell");
-  const toast = requireFunction5(options.toast, "toast");
+  const toast2 = requireFunction5(options.toast, "toast");
   const now2 = typeof options.now === "function" ? options.now : now;
   const appendLoopLog2 = typeof options.appendLoopLog === "function" ? options.appendLoopLog : appendLoopLog;
   async function applyGoalNoProgressGuard(directory, client, sessionID, job, beforeJob) {
@@ -3145,7 +3138,7 @@ function createGoalExecutionPolicy(options = {}) {
       job.paused = true;
       job.goalNoProgressPausedAt = now2();
       job.goalNoProgressReason = `Paused after ${job.noProgressCount} turn(s) without recorded progress. Resume with /loop-goal-resume after adjusting the goal or evidence.`;
-      await toast(client, job.goalNoProgressReason, "warning");
+      await toast2(client, job.goalNoProgressReason, "warning");
       await appendLoopLog2(directory, "goal-no-progress-paused", { sessionID, job: job.name || job.id, count: job.noProgressCount, limit });
     }
     return job;
@@ -3159,7 +3152,7 @@ function createGoalExecutionPolicy(options = {}) {
         results.push({ command, code: -1, output: "Blocked dangerous command in safe mode." });
         continue;
       }
-      const result = await runShellCommand(command, directory, job.timeoutMs || 300000);
+      const result = await runShellCommand2(command, directory, job.timeoutMs || 300000);
       results.push({ command, code: result.code, output: (result.stdout + `
 ` + result.stderr).slice(0, 1200) });
     }
@@ -3169,7 +3162,7 @@ function createGoalExecutionPolicy(options = {}) {
     if (allPassed) {
       job.goalChecksPassedAt = now2();
       job.failureCount = 0;
-      await toast(client, "Goal checks passed.", "success");
+      await toast2(client, "Goal checks passed.", "success");
       if (job.goalCompleteWhenChecksPass) {
         job.goalStatus = "completed";
         job.enabled = false;
@@ -3187,7 +3180,7 @@ exit=${item.code}
 ${item.output}`).join(`
 
 `).slice(0, 4000);
-      await toast(client, "Goal checks still failing; goal will continue on next idle turn.", "warning");
+      await toast2(client, "Goal checks still failing; goal will continue on next idle turn.", "warning");
     }
     await appendLoopLog2(directory, "goal-checks", { sessionID, job: job.name || job.id, results: results.map((item) => ({ command: item.command, code: item.code })) });
     return job;
@@ -3196,7 +3189,7 @@ ${item.output}`).join(`
 }
 
 // src/source/runtime/job-workspace.js
-import { promises as fs7 } from "fs";
+import { promises as fs6 } from "fs";
 import path8 from "path";
 var MAX_SCAN_FILES = 200;
 var MAX_SCAN_BYTES = 2000000;
@@ -3222,7 +3215,7 @@ function dangerousShell(command) {
   ].some((pattern) => pattern.test(text));
 }
 function createJobWorkspaceRuntime(options = {}) {
-  const toast = requireFunction6(options.toast, "toast");
+  const toast2 = requireFunction6(options.toast, "toast");
   const runProcess2 = typeof options.runProcess === "function" ? options.runProcess : runProcess;
   const appendLoopLog2 = typeof options.appendLoopLog === "function" ? options.appendLoopLog : appendLoopLog;
   const readSmallTextFile2 = typeof options.readSmallTextFile === "function" ? options.readSmallTextFile : readSmallTextFile;
@@ -3268,18 +3261,19 @@ ${text.trim().slice(0, 20000)}`);
       result = await runProcess2("git", ["switch", "-c", branch], directory, 30_000)
       if (!await isCurrent()) return job
     }
-    job.branchDone = successful(result)
-    if (job.branchDone) delete job.branchUnavailable
-    else job.branchUnavailable = true
-    await toast(client, job.branchDone ? `Loop branch active: ${branch}` : `Could not switch/create branch: ${branch}`, job.branchDone ? "success" : "warning")
-    await appendLoopLog2(directory, "branch", { sessionID, branch, code: result.code })
-    return job
+    let result = await runProcess2("git", ["switch", branch], directory, 30000);
+    if (result.code !== 0)
+      result = await runProcess2("git", ["switch", "-c", branch], directory, 30000);
+    job.branchDone = result.code === 0;
+    await toast2(client, result.code === 0 ? `Loop branch active: ${branch}` : `Could not switch/create branch: ${branch}`, result.code === 0 ? "success" : "warning");
+    await appendLoopLog2(directory, "branch", { sessionID, branch, code: result.code });
+    return job;
   }
   async function snapshotPaths(directory, files) {
     const snapshot = {};
     for (const file of files || []) {
       try {
-        const stat = await fs7.stat(path8.resolve(directory, file));
+        const stat = await fs6.stat(path8.resolve(directory, file));
         snapshot[file] = `${stat.mtimeMs}:${stat.size}`;
       } catch {
         snapshot[file] = "missing";
@@ -3299,10 +3293,10 @@ ${text.trim().slice(0, 20000)}`);
   }
   async function fileContains(filePath, needle) {
     try {
-      const stat = await fs7.stat(filePath);
+      const stat = await fs6.stat(filePath);
       if (!stat.isFile() || stat.size > MAX_SCAN_BYTES)
         return false;
-      return (await fs7.readFile(filePath, "utf8")).includes(needle);
+      return (await fs6.readFile(filePath, "utf8")).includes(needle);
     } catch {
       return false;
     }
@@ -3324,7 +3318,7 @@ ${text.trim().slice(0, 20000)}`);
         return false;
       let entries;
       try {
-        entries = await fs7.readdir(current, { withFileTypes: true });
+        entries = await fs6.readdir(current, { withFileTypes: true });
       } catch {
         return false;
       }
@@ -3350,56 +3344,76 @@ ${text.trim().slice(0, 20000)}`);
     return await walk(directory);
   }
   async function createCheckpoint(directory, sessionID, job, client, isCurrent = () => true) {
-    if (!job.checkpointOnly && !job.gitCheckpoint) return "not-requested";
-    // Keep the existing opt-in checkpoint scope, but never report success
-    // for a failed git operation or start another phase after ownership changes.
+    if (!job.checkpointOnly && !job.gitCheckpoint)
+      return "not-requested";
     const fail = async (phase, code) => {
       job.lastCheckpointError = phase + " (exit " + code + ")";
-      await appendLoopLog(directory,"checkpoint-failed",{sessionID,jobID:job.id,phase,code}).catch(()=>{});
-      await toast(client,"Loop checkpoint failed: "+phase,"warning");
+      await appendLoopLog2(directory, "checkpoint-failed", { sessionID, jobID: job.id, phase, code }).catch(() => {});
+      await toast2(client, "Loop checkpoint failed: " + phase, "warning");
       return "failed";
     };
     const valid = async () => Boolean(await isCurrent());
-    if (!await valid()) return "review";
-    const inRepo = await runProcess2("git",["rev-parse","--is-inside-work-tree"],directory,10000);
-    if (!await valid()) return "review";
-    if (inRepo.code!==0) return fail("repository",inRepo.code);
-    const status = await runProcess2("git",["status","--short"],directory,30000);
-    if (!await valid()) return "review";
-    if (status.code!==0) return fail("status",status.code);
-    if (!status.stdout.trim()) { delete job.lastCheckpointError; return "clean"; }
-    const diff = await runProcess2("git",["diff","--binary"],directory,120000);
-    if (!await valid()) return "review";
-    if (diff.code!==0) return fail("diff",diff.code);
-    const staged = await runProcess2("git",["diff","--cached","--binary"],directory,120000);
-    if (!await valid()) return "review";
-    if (staged.code!==0) return fail("staged-diff",staged.code);
-    const timestamp = new Date().toISOString().replace(/[:.]/g,"-");
-    const checkpointDir = path8.join(stateDir(directory),"checkpoints",safeID(sessionID));
+    if (!await valid())
+      return "review";
+    const inRepo = await runProcess2("git", ["rev-parse", "--is-inside-work-tree"], directory, 1e4);
+    if (!await valid())
+      return "review";
+    if (inRepo.code !== 0)
+      return fail("repository", inRepo.code);
+    const status = await runProcess2("git", ["status", "--short"], directory, 30000);
+    if (!await valid())
+      return "review";
+    if (status.code !== 0)
+      return fail("status", status.code);
+    if (!status.stdout.trim()) {
+      delete job.lastCheckpointError;
+      return "clean";
+    }
+    const diff = await runProcess2("git", ["diff", "--binary"], directory, 120000);
+    if (!await valid())
+      return "review";
+    if (diff.code !== 0)
+      return fail("diff", diff.code);
+    const staged = await runProcess2("git", ["diff", "--cached", "--binary"], directory, 120000);
+    if (!await valid())
+      return "review";
+    if (staged.code !== 0)
+      return fail("staged-diff", staged.code);
+    const timestamp = new Date().toISOString().replace(/[:.]/g, "-");
+    const checkpointDir = path8.join(stateDir(directory), "checkpoints", safeID(sessionID));
     await ensureStateDir(directory);
     await ensureDir(checkpointDir);
-    if (!await valid()) return "review";
-    const prefix = timestamp+"-"+safeID(job.name||job.id)+"-"+Math.random().toString(36).slice(2,10);
+    if (!await valid())
+      return "review";
+    const prefix = timestamp + "-" + safeID(job.name || job.id) + "-" + Math.random().toString(36).slice(2, 10);
     try {
-      await fs7.writeFile(path8.join(checkpointDir,prefix+".status.txt"),status.stdout+status.stderr,{flag:"wx",mode:0o600});
-      if (!await valid()) return "review";
-      await fs7.writeFile(path8.join(checkpointDir,prefix+".patch"),diff.stdout+"\n"+staged.stdout,{flag:"wx",mode:0o600});
-    } catch(error) { return fail("write",String(error?.code||"unknown")); }
-    if (!await valid()) return "review";
+      await fs6.writeFile(path8.join(checkpointDir, prefix + ".status.txt"), status.stdout + status.stderr, { flag: "wx", mode: 384 });
+      if (!await valid())
+        return "review";
+      await fs6.writeFile(path8.join(checkpointDir, prefix + ".patch"), diff.stdout + `
+` + staged.stdout, { flag: "wx", mode: 384 });
+    } catch (error) {
+      return fail("write", String(error?.code || "unknown"));
+    }
+    if (!await valid())
+      return "review";
     if (job.gitCheckpoint) {
-      const added=await runProcess2("git",["add","-A"],directory,120000);
-      if (!await valid()) return "review";
-      if (added.code!==0) return fail("add",added.code);
-      const committed=await runProcess2("git",["commit","-m","chore: opencode loop checkpoint "+timestamp],directory,120000);
-      if (!await valid()) return "review";
-      if (committed.code!==0) return fail("commit",committed.code);
+      const added = await runProcess2("git", ["add", "-A"], directory, 120000);
+      if (!await valid())
+        return "review";
+      if (added.code !== 0)
+        return fail("add", added.code);
+      const committed = await runProcess2("git", ["commit", "-m", "chore: opencode loop checkpoint " + timestamp], directory, 120000);
+      if (!await valid())
+        return "review";
+      if (committed.code !== 0)
+        return fail("commit", committed.code);
     }
     delete job.lastCheckpointError;
-    job.lastCheckpointAt=Date.now();
-    await toast(client,"Loop checkpoint saved: "+prefix,"success");
+    job.lastCheckpointAt = Date.now();
+    await toast2(client, "Loop checkpoint saved: " + prefix, "success");
     return "saved";
   }
-
   return {
     buildPrompt,
     ensureBranch,
@@ -3512,17 +3526,17 @@ function createSessionStatusRuntime(options = {}) {
     }
     return attempted ? { type: "unknown", source: "sdk-error" } : undefined;
   }
-  async function canFinalizeActiveRun(directory, client, sessionID, active, options = {}) {
+  async function canFinalizeActiveRun(directory, client, sessionID, active, options2 = {}) {
     if (hasActiveToolCalls(sessionID) || hasBusyDescendant(sessionID))
       return false;
-    if (!options.requireIdle && !options.forceStale) {
-      const completion = await activeRunCompletionFromMessages2(directory, client, sessionID, active);
-      return completion !== "incomplete";
+    if (!options2.requireIdle && !options2.forceStale) {
+      const completion2 = await activeRunCompletionFromMessages2(directory, client, sessionID, active);
+      return completion2 !== "incomplete";
     }
-    const completion = options.forceStale ? await activeRunCompletionFromMessages2(directory, client, sessionID, active) : undefined;
+    const completion = options2.forceStale ? await activeRunCompletionFromMessages2(directory, client, sessionID, active) : undefined;
     if (settledAssistantCompletion(completion))
       return true;
-    if (!options.requireIdle)
+    if (!options2.requireIdle)
       return completion === "unknown" && staleActiveRun(sessionID);
     const cached = sessionStatuses.get(sessionID);
     const seenAt = sessionStatusSeenAt.get(sessionID) || 0;
@@ -3534,11 +3548,11 @@ function createSessionStatusRuntime(options = {}) {
       return true;
     }
     if (live?.type) {
-      if (live.type === "busy" && options.forceStale && completion === "unknown" && staleActiveRun(sessionID))
+      if (live.type === "busy" && options2.forceStale && completion === "unknown" && staleActiveRun(sessionID))
         return true;
       return false;
     }
-    if (options.forceStale && completion === "unknown" && staleActiveRun(sessionID))
+    if (options2.forceStale && completion === "unknown" && staleActiveRun(sessionID))
       return true;
     return cachedIdleAfterRun;
   }
@@ -3561,7 +3575,7 @@ function createSessionStatusRuntime(options = {}) {
     });
     return true;
   }
-  async function sessionStatusType(client, sessionID, directory, options = {}) {
+  async function sessionStatusType(client, sessionID, directory, options2 = {}) {
     if (hasActiveToolCalls(sessionID) || hasBusyDescendant(sessionID)) {
       markSessionStatus(sessionID, "busy");
       return "busy";
@@ -3581,7 +3595,7 @@ function createSessionStatusRuntime(options = {}) {
     if (live?.type) {
       if (await recoverCompletedTailWithoutActiveRun(directory, client, sessionID, live.type, seenAt))
         return "idle";
-      if ((live.type === "busy" || live.type === "retry") && options.recoverStaleActive !== false) {
+      if ((live.type === "busy" || live.type === "retry") && options2.recoverStaleActive !== false) {
         const active = activeRuns.get(sessionID);
         if (active) {
           const completion = await activeRunCompletionFromMessages2(directory, client, sessionID, active);
@@ -3610,8 +3624,8 @@ function createSessionStatusRuntime(options = {}) {
     markSessionStatus(sessionID, fallback);
     return fallback;
   }
-  async function sessionIsIdle(client, sessionID, directory, options = {}) {
-    return await sessionStatusType(client, sessionID, directory, options) === "idle";
+  async function sessionIsIdle(client, sessionID, directory, options2 = {}) {
+    return await sessionStatusType(client, sessionID, directory, options2) === "idle";
   }
   return {
     markSessionStatus,
@@ -3797,8 +3811,8 @@ function createActionDispatcher(options = {}) {
       const shellBody = { command, agent };
       if (model)
         shellBody.model = model;
-      const dispatch = fireSdk2(client, "session.shell", client.session.shell.bind(client.session), { path: { id: sessionID }, body: shellBody }, { path: { sessionID }, body: shellBody }, { sessionID, ...shellBody });
-      return { startsAssistantTurn: true, dispatch };
+      const dispatch2 = fireSdk2(client, "session.shell", client.session.shell.bind(client.session), { path: { id: sessionID }, body: shellBody }, { path: { sessionID }, body: shellBody }, { sessionID, ...shellBody });
+      return { startsAssistantTurn: true, dispatch: dispatch2 };
     }
     const prompt = await buildPrompt(directory, job);
     const prefix = kind === "goal" ? "EXPERIMENTAL GOAL MODE CONTINUATION. Continue pursuing the active goal. Do not explain the /loop-goal command. Use the goal tools only when progress/completion/block state is real." : "AUTONOMOUS OPENCODE LOOP ITERATION. Continue the configured task now. Do not explain the /loop command. Do not search for documentation about this plugin. Do not create scheduler files. Do not ask questions. Make reasonable assumptions and work directly.";
@@ -3858,8 +3872,8 @@ async function applyTerminalContinuationGuard(directory, client, sessionID, job,
     job.waitingUserCount = (job.waitingUserCount || 0) + 1;
     job.lastWaitingUserAt = Date.now();
     job.lastWaitingUserSummary = text.slice(0, 1000);
-    const threshold = Math.max(2, Number(options.waitingUserThreshold) || 2);
-    const waitingUserPausedNow = job.waitingUserCount >= threshold && !job.paused;
+    const threshold2 = Math.max(2, Number(options.waitingUserThreshold) || 2);
+    const waitingUserPausedNow = job.waitingUserCount >= threshold2 && !job.paused;
     if (waitingUserPausedNow) {
       job.paused = true;
       job.lastFailureReason = "waiting_user";
@@ -3890,9 +3904,9 @@ async function applyTerminalContinuationGuard(directory, client, sessionID, job,
 }
 
 // src/source/runtime/checklist-completion.js
-import { promises as fs8, constants } from "fs";
+import { promises as fs7 } from "fs";
 import path9 from "path";
-import { createHash } from "crypto";
+import { createHash as createHash2 } from "crypto";
 var MAX_CHECKLIST_BYTES = 256000;
 var EXCLUDED_PROJECT_DIRS = new Set([".opencode", ".git", "node_modules"]);
 function unavailable(reason) {
@@ -3984,39 +3998,46 @@ async function inspectTaskChecklist(directory, progressFile) {
   if (parts.some((part) => EXCLUDED_PROJECT_DIRS.has(part.toLowerCase())))
     return unavailable("control-plane-path");
   try {
-    // Check every component before and after the bounded byte snapshot.
-    const observe=async()=>{
-      const rootInfo=await fs8.lstat(root);
-      if(!rootInfo.isDirectory()||rootInfo.isSymbolicLink())throw new Error("unsafe-project-root");
-      const entries=[rootInfo];
-      let current=root;
-      for(const [index,part] of parts.entries()){
-        current=path9.join(current,part);
-        const info=await fs8.lstat(current);
-        if(info.isSymbolicLink())throw new Error("symlink-path");
-        if(index<parts.length-1&&!info.isDirectory())throw new Error("invalid-parent");
-        if(index===parts.length-1){
-          if(!info.isFile())throw new Error("not-regular-file");
-          if(info.size>MAX_CHECKLIST_BYTES)throw new Error("file-too-large");
+    const observe = async () => {
+      const rootInfo = await fs7.lstat(root);
+      if (!rootInfo.isDirectory() || rootInfo.isSymbolicLink())
+        throw new Error("unsafe-project-root");
+      const entries = [rootInfo];
+      let current = root;
+      for (const [index, part] of parts.entries()) {
+        current = path9.join(current, part);
+        const info = await fs7.lstat(current);
+        if (info.isSymbolicLink())
+          throw new Error("symlink-path");
+        if (index < parts.length - 1 && !info.isDirectory())
+          throw new Error("invalid-parent");
+        if (index === parts.length - 1) {
+          if (!info.isFile())
+            throw new Error("not-regular-file");
+          if (info.size > MAX_CHECKLIST_BYTES)
+            throw new Error("file-too-large");
         }
         entries.push(info);
       }
       return entries;
     };
-    const before=await observe();
-    const bytes=await readLoopShardBytes(target,MAX_CHECKLIST_BYTES);
-    const after=await observe();
-    if(before.length!==after.length||before.some((info,index)=>{
-      const next=after[index];
-      return !next||info.dev!==next.dev||info.ino!==next.ino||
-        (index===before.length-1&&(info.size!==next.size||info.mtimeMs!==next.mtimeMs||info.ctimeMs!==next.ctimeMs||bytes.length!==next.size));
-    }))return unavailable("file-changed-during-read");
+    const before = await observe();
+    const bytes = await readLoopShardBytes(target, MAX_CHECKLIST_BYTES);
+    const after = await observe();
+    if (before.length !== after.length || before.some((info, index) => {
+      const next = after[index];
+      return !next || info.dev !== next.dev || info.ino !== next.ino || index === before.length - 1 && (info.size !== next.size || info.mtimeMs !== next.mtimeMs || info.ctimeMs !== next.ctimeMs || bytes.length !== next.size);
+    }))
+      return unavailable("file-changed-during-read");
     let content;
-    try{content=new TextDecoder("utf-8",{fatal:true,ignoreBOM:true}).decode(bytes);}
-    catch{return unavailable("invalid-utf8");}
-    return {...summarizeTaskChecklist(content),digest:createHash("sha256").update(bytes).digest("hex")};
+    try {
+      content = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+    } catch {
+      return unavailable("invalid-utf8");
+    }
+    return { ...summarizeTaskChecklist(content), digest: createHash2("sha256").update(bytes).digest("hex") };
   } catch (error) {
-    return unavailable(["unsafe-project-root","symlink-path","invalid-parent","not-regular-file","file-too-large"].includes(error?.message)?error.message:error?.code==="ENOENT"?"file-missing":error?.code==="ELOOP"?"symlink-path":"file-unreadable");
+    return unavailable(["unsafe-project-root", "symlink-path", "invalid-parent", "not-regular-file", "file-too-large"].includes(error?.message) ? error.message : error?.code === "ENOENT" ? "file-missing" : error?.code === "ELOOP" ? "symlink-path" : "file-unreadable");
   }
 }
 
@@ -4469,7 +4490,7 @@ function createLoopExecutor(options = {}) {
     toast: toast2,
     dangerousShell: dangerousShell2
   });
-  const dueJobs = admissionRuntime.dueJobs;
+  const dueJobs2 = admissionRuntime.dueJobs;
   function clearActiveRun(sessionID) {
     const active = activeRuns.get(sessionID);
     if (active?.timer)
@@ -4742,7 +4763,7 @@ function createLoopExecutor(options = {}) {
           candidate.watchTriggered = true;
         }
       }
-      const due = dueJobs(state, Boolean(runOptions.force));
+      const due = dueJobs2(state, Boolean(runOptions.force));
       if (!due.length) {
         await writeState2(directory, sessionID, state);
         await reschedule();
@@ -4871,7 +4892,7 @@ function createLoopExecutor(options = {}) {
     }
   }
   return {
-    dueJobs,
+    dueJobs: dueJobs2,
     clearActiveRun,
     disposeSession,
     recoverActiveDispatchFailure,
@@ -5366,8 +5387,8 @@ var DEFAULT_SESSION_STALE_MS = 12 * 60 * 60 * 1000;
 function sessionKey(sessionID) {
   return String(sessionID || "").trim();
 }
-function createSessionRegistry({ now = Date.now, staleAfterMs = DEFAULT_SESSION_STALE_MS } = {}) {
-  if (typeof now !== "function")
+function createSessionRegistry({ now: now2 = Date.now, staleAfterMs = DEFAULT_SESSION_STALE_MS } = {}) {
+  if (typeof now2 !== "function")
     throw new TypeError("session registry requires a clock function");
   if (!Number.isFinite(staleAfterMs) || staleAfterMs < 0)
     throw new TypeError("session registry requires a non-negative staleAfterMs");
@@ -5376,7 +5397,7 @@ function createSessionRegistry({ now = Date.now, staleAfterMs = DEFAULT_SESSION_
     const key = sessionKey(sessionID);
     if (!key)
       throw new TypeError("session registry requires a session ID");
-    const seenAt = Number(now());
+    const seenAt = Number(now2());
     if (!Number.isFinite(seenAt))
       throw new TypeError("session registry clock must return a finite number");
     const entry = Object.freeze({ sessionID: key, runtime, seenAt });
@@ -5395,7 +5416,7 @@ function createSessionRegistry({ now = Date.now, staleAfterMs = DEFAULT_SESSION_
       return false;
     return sessions.delete(key);
   }
-  function pruneStale(at = now()) {
+  function pruneStale(at = now2()) {
     const timestamp = Number(at);
     if (!Number.isFinite(timestamp))
       throw new TypeError("session registry prune time must be finite");
@@ -5479,7 +5500,7 @@ function createRuntimeScope() {
 }
 
 // src/source/runtime/timers.js
-function createOwnedTimer(scope, callback, delay, repeat, api, ref) {
+function createOwnedTimer(scope, callback, delay2, repeat, api, ref) {
   if (!scope?.isActive?.())
     return;
   let active = true;
@@ -5494,7 +5515,7 @@ function createOwnedTimer(scope, callback, delay, repeat, api, ref) {
     }
     callback(...args);
   });
-  handle = repeat ? api.setInterval(invoke, delay) : api.setTimeout(invoke, delay);
+  handle = repeat ? api.setInterval(invoke, delay2) : api.setTimeout(invoke, delay2);
   release = scope.track(() => {
     if (repeat)
       api.clearInterval(handle);
@@ -5520,11 +5541,11 @@ function createOwnedTimer(scope, callback, delay, repeat, api, ref) {
 }
 function createRuntimeTimers(scope, api = globalThis) {
   return Object.freeze({
-    timeout(callback, delay, options = {}) {
-      return createOwnedTimer(scope, callback, delay, false, api, options.ref !== false);
+    timeout(callback, delay2, options = {}) {
+      return createOwnedTimer(scope, callback, delay2, false, api, options.ref !== false);
     },
-    interval(callback, delay, options = {}) {
-      return createOwnedTimer(scope, callback, delay, true, api, options.ref !== false);
+    interval(callback, delay2, options = {}) {
+      return createOwnedTimer(scope, callback, delay2, true, api, options.ref !== false);
     }
   });
 }
@@ -5549,14 +5570,14 @@ function validateRuntime(runtime, sessionID) {
   return runtime;
 }
 function createSessionRuntimeManager({
-  now = Date.now,
+  now: now2 = Date.now,
   staleAfterMs = DEFAULT_SESSION_STALE_MS,
   timerAPI = globalThis,
   runtimeFactory = defaultRuntimeFactory
 } = {}) {
   if (typeof runtimeFactory !== "function")
     throw new TypeError("session runtime manager requires a runtime factory");
-  const registry = createSessionRegistry({ now, staleAfterMs });
+  const registry = createSessionRegistry({ now: now2, staleAfterMs });
   let disposed = false;
   function observeExternal(sessionID) {
     if (disposed)
@@ -5586,7 +5607,7 @@ function createSessionRuntimeManager({
     current.runtime.dispose(reason);
     return true;
   }
-  function pruneStale(at = now()) {
+  function pruneStale(at = now2()) {
     const before = new Map(registry.entries().map((entry) => [entry.sessionID, entry.runtime]));
     const removed = registry.pruneStale(at);
     const errors = [];
@@ -5787,12 +5808,12 @@ function scopedClient(client) {
   });
 }
 function scheduleLegacyCleanup(dispose, isCurrentGeneration) {
-  for (const delay of [0, 25, 100, 500, 2000, 1e4, 30000]) {
+  for (const delay2 of [0, 25, 100, 500, 2000, 1e4, 30000]) {
     const timer = setTimeout(() => {
       if (!isCurrentGeneration())
         return;
       Promise.resolve(dispose()).catch(() => {});
-    }, delay);
+    }, delay2);
     timer.unref?.();
   }
 }
@@ -5829,6 +5850,6 @@ var OpenCodeLoopPlugin2 = async (input = {}) => {
 };
 var v1_default = OpenCodeLoopPlugin2;
 export {
-  OpenCodeLoopPlugin2 as OpenCodeLoopPlugin,
-  v1_default as default
+  v1_default as default,
+  OpenCodeLoopPlugin2 as OpenCodeLoopPlugin
 };

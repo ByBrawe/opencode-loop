@@ -340,6 +340,24 @@ export function createNativeLoopRuntime(options = {}) {
     await note(scope,"delivery-checkpoint-conflict",{jobID:run.jobID,runID:run.id});
   }
 
+  async function resumeFailedActive(scope, run, reason) {
+    if (reason !== "session.execution.failed" || !run?.delivered || run.foreground) return undefined
+    const state = await read(scope)
+    const job = (state.jobs || []).find((entry) => entry.id === run.jobID)
+    if (job?.resumeOnFailure !== true || job.paused) return undefined
+    const failureCount = (job.failureCount || 0) + 1
+    if (job.maxFailures > 0 && failureCount >= job.maxFailures) return undefined
+
+    clear(scope, "deadline")
+    job.failureCount = failureCount
+    if (job.v2Run?.id === run.id) delete job.v2Run
+    if (eligible(job)) job.runNowRequestedAt = Math.max(1, now())
+    await save(scope, state)
+    if (scope.active === run) delete scope.active
+    await note(scope, "failure-resume", { jobID: run.jobID, failureCount })
+    return advance(scope)
+  }
+
   async function cancelPending(scope, state) {
     const run = scope.active;
     if (eventStreamLost || !run || run.delivered || !["prompt","command"].includes(run.kind) ||
@@ -1123,6 +1141,8 @@ export function createNativeLoopRuntime(options = {}) {
           await schedule(scope)
           return result({ reason: "unowned-session-error" })
         }
+        const resumed = event.kind === "session" ? await resumeFailedActive(scope, run, reason) : undefined
+        if (resumed) return resumed
         const paused = await pauseActive(scope, reason, true, sameBoundary);
         if (paused.reason==="pause-conflict") return paused
         // A session error is not proof of an independent shell/compaction terminal.
