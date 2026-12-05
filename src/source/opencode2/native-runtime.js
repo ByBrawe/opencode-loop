@@ -1066,8 +1066,19 @@ export function createNativeLoopRuntime(options = {}) {
           if (!owned) {
             // An unrelated summary error does not prove the foreground
             // execution has ended. Wait for its actual terminal boundary.
-            if (scope.compaction && (!event.inputID || !scope.compaction.inputID || event.inputID===scope.compaction.inputID)) {
-              scope.compaction.ended=true;
+            const boundary=scope.compaction;
+            if (boundary && (!event.inputID || !boundary.inputID || event.inputID===boundary.inputID)) {
+              boundary.ended=true;
+              // Execution success may arrive before the unrelated summary
+              // failure. Consume both observations in either order, but
+              // require an exact compaction identity for this early release.
+              // finish() still requires the active run's own completion
+              // evidence; never mark an unrelated manual compact finished.
+              if (boundary.terminal && event.inputID && boundary.inputID===event.inputID && sameBoundary()) {
+                delete scope.compaction;
+                scope.busy=false;
+                return scope.active ? finish(scope) : advance(scope);
+              }
             }
             return result({reason:"unowned-compaction-failed"});
           }
