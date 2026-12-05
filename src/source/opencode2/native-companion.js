@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto"
-import { lstat, readFile } from "node:fs/promises"
+import { lstat } from "node:fs/promises"
+import { readSmallTextFile } from "../core/process.js"
 import path from "node:path"
 
 // Read-only interoperation with Goal's session-sharded store. An unreadable or
@@ -33,9 +34,13 @@ async function readGoalShardReservation(directory, sessionID) {
     for (const [index, part] of parts.entries()) {
       file = path.join(file, part)
       const info = await lstat(file)
-      if (info.isSymbolicLink() || (index < 2 ? !info.isDirectory() : !info.isFile() || info.size > 8_000_000)) return true
+      if (info.isSymbolicLink() || (index < 2 ? !info.isDirectory() : !info.isFile() || info.size > 16*1024*1024)) return true
     }
-    const goal = JSON.parse(await readFile(file, "utf8"))
+    // Match GoalX's current storage limit. An unreadable, replaced or
+    // malformed record is unknown ownership, never an available session.
+    const raw=await readSmallTextFile(file,16*1024*1024);
+    if(!raw) return true;
+    const goal = JSON.parse(raw);
     if (goal?.schemaVersion !== 1 || goal?.sessionID !== sessionID || (typeof goal?.id !== "string" || !goal.id.trim())) return true
     return !["completed", "cleared"].includes(goal.status)
   } catch (error) {

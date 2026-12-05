@@ -4,7 +4,7 @@ import { DEFAULT_PROGRESS_MD } from "../core/progress.js"
 import { now as defaultNow } from "../core/args.js"
 import { jobLabel, matchJob, isGoalJob, goalStatusText } from "../core/jobs.js"
 import { stateDir, pathExists as defaultPathExists, readState as defaultReadState, writeState as defaultWriteState, removeState as defaultRemoveState } from "../core/state.js"
-import { appendLoopLog as defaultAppendLoopLog } from "../core/process.js"
+import { appendLoopLog as defaultAppendLoopLog, readLoopLogTail } from "../core/process.js"
 import { dedicatedGoalSummary, findDedicatedGoalForSession as defaultFindDedicatedGoalForSession } from "../runtime/companion-goal.js"
 import { describeJobScheduling, listPersistedLoopSessions as defaultListPersistedLoopSessions } from "../runtime/loop-diagnostics.js"
 
@@ -78,7 +78,7 @@ export function createLoopCommandHandlers(options = {}) {
 
   async function logsLoop(directory, client, sessionID) {
     let text = "No loop log found."
-    try { text = (await readFile(path.join(stateDir(directory), "loop.log"), "utf8")).trim().split(/\r?\n/).slice(-80).join("\n") || text } catch {}
+    try { text = typeof options.readFile==="function" ? (await readFile(path.join(stateDir(directory), "loop.log"), "utf8")).trim().split(/\r?\n/).slice(-80).join("\n") || text : await readLoopLogTail(path.join(stateDir(directory),"loop.log"),80) } catch {}
     await say(client, sessionID, "OpenCode loop logs:\n" + text)
   }
 

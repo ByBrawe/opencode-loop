@@ -1134,16 +1134,68 @@ async function appendLoopLog(directory, line, extra = {}) {
 `);
   } catch {}
 }
-async function readSmallTextFile(filePath, maxBytes = 120000) {
+async function readSmallTextFile(filePath, maxBytes = 120_000) {
+  if(!Number.isSafeInteger(maxBytes)||maxBytes<0) return "";
+  let handle;
   try {
-    const stat = await fs2.stat(filePath);
-    if (!stat.isFile() || stat.size > maxBytes)
-      return "";
-    return await fs2.readFile(filePath, "utf8");
-  } catch {
-    return "";
-  }
+    const info=await fs2.stat(filePath);
+    if(!info.isFile()||info.size>maxBytes)return "";
+    handle=await fs2.open(filePath,"r");
+    const opened=await handle.stat();
+    if(!opened.isFile()||opened.size>maxBytes||opened.dev!==info.dev||opened.ino!==info.ino)return "";
+    const bytes=Buffer.alloc(Math.min(maxBytes+1,opened.size+1));
+    let offset=0;
+    while(offset<bytes.length) {
+      const {bytesRead}=await handle.read(bytes,offset,bytes.length-offset,offset);
+      if(!bytesRead)break;
+      offset+=bytesRead;
+    }
+    if(offset!==opened.size || (await handle.stat()).size!==opened.size) return "";
+    return bytes.subarray(0,offset).toString("utf8");
+  } catch {return "";}
+  finally {if(handle)await handle.close().catch(()=>{});}
 }
+
+// A long-running Loop log is not an empty log once it exceeds the read limit.
+// Read a fixed tail window, discard incomplete JSONL records and cap the
+// display separately so a diagnostic cannot inject megabytes into a session.
+async function readLoopLogTail(filePath, lineLimit=60, filter=()=>true) {
+  let handle;
+  try {
+    const before=await fs2.lstat(filePath);
+    if (!before.isFile() || before.isSymbolicLink()) return "Loop log unavailable: not a regular file.";
+    handle=await fs2.open(filePath,"r");
+    const info=await handle.stat();
+    if (!info.isFile() || info.dev!==before.dev || info.ino!==before.ino) return "Loop log changed during open; retry.";
+    const start=Math.max(0,info.size-2_000_000);
+    const bytes=Buffer.alloc(info.size-start);
+    let offset=0;
+    while(offset<bytes.length) {
+      const {bytesRead}=await handle.read(bytes,offset,bytes.length-offset,start+offset);
+      if(!bytesRead)break;
+      offset+=bytesRead;
+    }
+    if(offset!==bytes.length) return "Loop log changed during reading; retry.";
+    const raw=bytes.toString("utf8");
+    let lines=raw.split(/\r?\n/);
+    if(start>0) lines.shift();
+    if(!raw.endsWith("\n")) lines.pop();
+    lines=lines.filter(line=>line.trim()&&filter(line)).slice(-lineLimit);
+    const kept=[];
+    let length=0;
+    for(let i=lines.length-1;i>=0;i--) {
+      const line=lines[i];
+      if(length+line.length+1>64_000) break;
+      kept.unshift(line);
+      length+=line.length+1;
+    }
+    if(!kept.length) return lines.length?"Latest Loop log record exceeds display limit.":start>0?"No complete matching records in the last 2 MB of Loop log.":"No Loop log entries.";
+    return (kept.length<lines.length?"[Older log records omitted]\n":"")+kept.join("\n");
+  } catch(error) {
+    return error?.code==="ENOENT"?"No Loop log found.":"Loop log unavailable; inspect the log file.";
+  } finally {if(handle)await handle.close().catch(()=>{});}
+}
+
 // A noisy command must not allocate an unbounded buffer in the host.
 // Preserve complete output up to 16 MiB per stream; a truncated result
 // cannot be used as successful verification or a complete Git patch.
@@ -1731,10 +1783,14 @@ async function readGoalShardReservation(directory, sessionID) {
     for (const [index, part] of parts.entries()) {
       file = path2.join(file, part);
       const info = await lstat(file);
-      if (info.isSymbolicLink() || (index < 2 ? !info.isDirectory() : !info.isFile() || info.size > 8e6))
+      if (info.isSymbolicLink() || (index < 2 ? !info.isDirectory() : !info.isFile() || info.size > 16*1024*1024))
         return true;
     }
-    const goal = JSON.parse(await readFile(file, "utf8"));
+    // Match GoalX's current storage limit. An unreadable, replaced or
+    // malformed record is unknown ownership, never an available session.
+    const raw=await readSmallTextFile(file,16*1024*1024);
+    if(!raw) return true;
+    const goal = JSON.parse(raw);
     if (goal?.schemaVersion !== 1 || goal?.sessionID !== sessionID || (typeof goal?.id !== "string" || !goal.id.trim()))
       return true;
     return !["completed", "cleared"].includes(goal.status);
@@ -5009,9 +5065,7 @@ var OpenCodeLoopNativePlugin = Object.freeze({
         return { handled: true, accepted: true, ...output };
       }
       if (["loop-help", "loop-doctor", "loop-logs"].includes(name)) {
-        const text = name === "loop-logs" ? (await readSmallTextFile(path11.join(stateDir(directory), "loop.log"), 2000000)).split(`
-`).slice(-60).join(`
-`) || "No Loop log entries." : name === "loop-doctor" ? `Native OpenCode Loop
+        const text = name === "loop-logs" ? await readLoopLogTail(path11.join(stateDir(directory),"loop.log"),60) : name === "loop-doctor" ? `Native OpenCode Loop
 Host: ${ctx.app?.version || "unknown"}
 Directory: ${directory}
 Prompt hooks: enabled
@@ -5195,11 +5249,14 @@ ${JSON.stringify(state, null, 2)}
       return { handled: false, reason: "missing-scope" };
     let text = "No OpenCode 2 Loop log found.";
     try {
+      if(typeof options.readFile!=="function") text=await readLoopLogTail(path12.join(stateDir(scope.directory),"loop.log"),80,line=>line.includes('"v2":true'));
+      else {
       const raw = await readFile(path12.join(stateDir(scope.directory), "loop.log"), "utf8");
       const lines = String(raw || "").trim().split(/\r?\n/).filter((line) => line.includes('"v2":true')).slice(-80);
       if (lines.length)
         text = lines.join(`
 `);
+      }
     } catch {}
     const request = { sessionID: scope.sessionID, text: `OpenCode Loop V2 logs:
 ${text}`, noReply: true };

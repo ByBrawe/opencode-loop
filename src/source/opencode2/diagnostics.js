@@ -1,6 +1,7 @@
 import { promises as fs } from "node:fs"
 import path from "node:path"
 import { readState as defaultReadState, stateDir } from "../core/state.js"
+import { readLoopLogTail } from "../core/process.js"
 
 export const OPENCODE_LOOP_V2_HELP_TEXT = [
   "OpenCode Loop V2 experimental help:",
@@ -76,6 +77,8 @@ export function createOpenCode2DiagnosticsRuntime(options = {}) {
     if (!scope) return { handled: false, reason: "missing-scope" }
     let text = "No OpenCode 2 Loop log found."
     try {
+      if(typeof options.readFile!=="function") text=await readLoopLogTail(path.join(stateDir(scope.directory),"loop.log"),80,line=>line.includes('"v2":true'));
+      else {
       const raw = await readFile(path.join(stateDir(scope.directory), "loop.log"), "utf8")
       const lines = String(raw || "")
         .trim()
@@ -83,6 +86,7 @@ export function createOpenCode2DiagnosticsRuntime(options = {}) {
         .filter((line) => line.includes('"v2":true'))
         .slice(-80)
       if (lines.length) text = lines.join("\n")
+      }
     } catch {}
     const request = { sessionID: scope.sessionID, text: `OpenCode Loop V2 logs:\n${text}`, noReply: true }
     await options.prompt(request)

@@ -6,7 +6,7 @@ import { nativeOpenCodeGoalReservesSession, byBraweGoalPluginInstalled } from ".
 import { createOpenCode2EventBridge } from "./event-bridge.js"
 import { registerOpenCode2LoopCommands, OPENCODE_LOOP_V2_PRESET_NAMES, commandArguments } from "./commands.js"
 import { registerLoopStatusRpc } from "./status-rpc.js"
-import { readSmallTextFile, appendLoopLog } from "../core/process.js"
+import { readLoopLogTail, appendLoopLog } from "../core/process.js"
 import { stateDir } from "../core/state.js"
 import { initializeProgressFile } from "../core/progress.js"
 
@@ -137,7 +137,7 @@ export const OpenCodeLoopNativePlugin = Object.freeze({
       }
       if (["loop-help", "loop-doctor", "loop-logs"].includes(name)) {
         const text = name === "loop-logs"
-          ? (await readSmallTextFile(path.join(stateDir(directory), "loop.log"), 2_000_000)).split("\n").slice(-60).join("\n") || "No Loop log entries."
+          ? await readLoopLogTail(path.join(stateDir(directory), "loop.log"),60)
           : name === "loop-doctor"
             ? `Native OpenCode Loop\nHost: ${ctx.app?.version || "unknown"}\nDirectory: ${directory}\nPrompt hooks: enabled\nCompaction ownership: native host\nDelivery: durable queue\nScheduled timers: ${runtime.scheduledCount()}\nEvent stream: ${runtime.eventStreamAvailable() ? "connected" : "unavailable; reload OpenCode"}\nSidebar RPC: ${statusRpcState}\nUse /loop-status for paused/admitted job state.`
             : HELP

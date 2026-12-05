@@ -969,16 +969,68 @@ async function appendLoopLog(directory, line, extra = {}) {
 `);
   } catch {}
 }
-async function readSmallTextFile(filePath, maxBytes = 120000) {
+async function readSmallTextFile(filePath, maxBytes = 120_000) {
+  if(!Number.isSafeInteger(maxBytes)||maxBytes<0) return "";
+  let handle;
   try {
-    const stat = await fs2.stat(filePath);
-    if (!stat.isFile() || stat.size > maxBytes)
-      return "";
-    return await fs2.readFile(filePath, "utf8");
-  } catch {
-    return "";
-  }
+    const info=await fs2.stat(filePath);
+    if(!info.isFile()||info.size>maxBytes)return "";
+    handle=await fs2.open(filePath,"r");
+    const opened=await handle.stat();
+    if(!opened.isFile()||opened.size>maxBytes||opened.dev!==info.dev||opened.ino!==info.ino)return "";
+    const bytes=Buffer.alloc(Math.min(maxBytes+1,opened.size+1));
+    let offset=0;
+    while(offset<bytes.length) {
+      const {bytesRead}=await handle.read(bytes,offset,bytes.length-offset,offset);
+      if(!bytesRead)break;
+      offset+=bytesRead;
+    }
+    if(offset!==opened.size || (await handle.stat()).size!==opened.size) return "";
+    return bytes.subarray(0,offset).toString("utf8");
+  } catch {return "";}
+  finally {if(handle)await handle.close().catch(()=>{});}
 }
+
+// A long-running Loop log is not an empty log once it exceeds the read limit.
+// Read a fixed tail window, discard incomplete JSONL records and cap the
+// display separately so a diagnostic cannot inject megabytes into a session.
+async function readLoopLogTail(filePath, lineLimit=60, filter=()=>true) {
+  let handle;
+  try {
+    const before=await fs2.lstat(filePath);
+    if (!before.isFile() || before.isSymbolicLink()) return "Loop log unavailable: not a regular file.";
+    handle=await fs2.open(filePath,"r");
+    const info=await handle.stat();
+    if (!info.isFile() || info.dev!==before.dev || info.ino!==before.ino) return "Loop log changed during open; retry.";
+    const start=Math.max(0,info.size-2_000_000);
+    const bytes=Buffer.alloc(info.size-start);
+    let offset=0;
+    while(offset<bytes.length) {
+      const {bytesRead}=await handle.read(bytes,offset,bytes.length-offset,start+offset);
+      if(!bytesRead)break;
+      offset+=bytesRead;
+    }
+    if(offset!==bytes.length) return "Loop log changed during reading; retry.";
+    const raw=bytes.toString("utf8");
+    let lines=raw.split(/\r?\n/);
+    if(start>0) lines.shift();
+    if(!raw.endsWith("\n")) lines.pop();
+    lines=lines.filter(line=>line.trim()&&filter(line)).slice(-lineLimit);
+    const kept=[];
+    let length=0;
+    for(let i=lines.length-1;i>=0;i--) {
+      const line=lines[i];
+      if(length+line.length+1>64_000) break;
+      kept.unshift(line);
+      length+=line.length+1;
+    }
+    if(!kept.length) return lines.length?"Latest Loop log record exceeds display limit.":start>0?"No complete matching records in the last 2 MB of Loop log.":"No Loop log entries.";
+    return (kept.length<lines.length?"[Older log records omitted]\n":"")+kept.join("\n");
+  } catch(error) {
+    return error?.code==="ENOENT"?"No Loop log found.":"Loop log unavailable; inspect the log file.";
+  } finally {if(handle)await handle.close().catch(()=>{});}
+}
+
 // A noisy command must not allocate an unbounded buffer in the host.
 // Preserve complete output up to 16 MiB per stream; a truncated result
 // cannot be used as successful verification or a complete Git patch.
@@ -2399,8 +2451,7 @@ function createLoopCommandHandlers(options = {}) {
   async function logsLoop(directory, client, sessionID) {
     let text = "No loop log found.";
     try {
-      text = (await readFile(path7.join(stateDir(directory), "loop.log"), "utf8")).trim().split(/\r?\n/).slice(-80).join(`
-`) || text;
+      text = typeof options.readFile==="function" ? (await readFile(path7.join(stateDir(directory), "loop.log"), "utf8")).trim().split(/\r?\n/).slice(-80).join("\n") || text : await readLoopLogTail(path7.join(stateDir(directory),"loop.log"),80);
     } catch {}
     await say(client, sessionID, `OpenCode loop logs:
 ` + text);
