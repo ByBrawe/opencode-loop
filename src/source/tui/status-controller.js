@@ -11,14 +11,31 @@ export function createLoopStatusController(options) {
   let closed = false
   let dirty = false
   let timer
+  let expedited = false
   let active
 
   const clearTimer = () => {
     clearTimeout(timer)
     timer = undefined
+    expedited = false
   }
   const show = (text) => {
     if (!closed) options.publish(text)
+  }
+
+  function schedule(urgent = false) {
+    if (closed || !selected) return
+    if (timer !== undefined) {
+      if (!urgent || expedited) return
+      clearTimer()
+    }
+    expedited = urgent
+    timer = setTimeout(() => {
+      timer = undefined
+      expedited = false
+      void refresh()
+    }, urgent ? 100 : pollMs)
+    timer.unref?.()
   }
 
   function refresh() {
@@ -71,11 +88,7 @@ export function createLoopStatusController(options) {
         if (rejectAbort) abort.signal.removeEventListener("abort", rejectAbort)
         if (active?.version === generation) active = undefined
         if (!closed && generation === version) {
-          timer = setTimeout(() => {
-            timer = undefined
-            void refresh()
-          }, dirty ? 100 : pollMs)
-          timer.unref?.()
+          schedule(dirty)
           dirty = false
         }
       }
@@ -122,13 +135,19 @@ export function createLoopStatusController(options) {
       dirty = true
       return
     }
-    if (!timer) {
-      timer = setTimeout(() => {
-        timer = undefined
-        void refresh()
-      }, 100)
-      timer.unref?.()
-    }
+    schedule(true)
+  }
+
+  // A reconnect can reuse the same session/location but change the server.
+  // Reject old replies immediately; coalesce reconnect bursts into one read.
+  function reconnect() {
+    if (closed || !selected) return
+    version++
+    active?.abort.abort()
+    active = undefined
+    dirty = false
+    show("OpenCode Loop\nLoading server status...")
+    schedule(true)
   }
 
   function dispose() {
@@ -141,5 +160,5 @@ export function createLoopStatusController(options) {
     selected = undefined
   }
 
-  return { select, refresh, invalidate, dispose }
+  return { select, refresh, invalidate, reconnect, dispose }
 }

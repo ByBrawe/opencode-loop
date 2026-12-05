@@ -35,7 +35,7 @@ export function setupNativeLoopTui(context) {
 
       const stop = context.data.listen(({ details }) => {
         if (details.type === "server.connected") {
-          controller.invalidate()
+          controller.reconnect()
           return
         }
         const sessionID =
