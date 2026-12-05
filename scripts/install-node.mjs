@@ -166,7 +166,11 @@ function parseJsonc(input) {
 
 function isPackageSpec(value) {
   if (Array.isArray(value)) value = value[0]
-  const spec = String(typeof value === "object" && value !== null ? value.package || "" : value || "").trim()
+  if (typeof value === "object" && value !== null) value = value.package
+  if (typeof value !== "string") return false
+  // Disabled native entries still belong to Loop. Explicit install enables
+  // and pins them; uninstall removes either form without touching companions.
+  const spec = value.trim().replace(/^-/, "")
   return spec === packageName || spec.startsWith(`${packageName}@`)
 }
 
@@ -325,6 +329,8 @@ function formatPluginArray(values, indent, eol) {
 }
 
 function rewriteExistingPluginArray(source, nextPlugins, key = "plugin") {
+  // Avoid dropping JSONC comments when the registration array is unchanged.
+  if (isDeepStrictEqual(parseJsonc(source)[key], nextPlugins)) return source
   const property = findRootProperty(source, key)
   if (!property) return source
   const eol = source.includes("\r\n") ? "\r\n" : "\n"
