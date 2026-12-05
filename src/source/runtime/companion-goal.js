@@ -1,32 +1,27 @@
-import { promises as fs } from "node:fs"
+import { createHash } from "node:crypto"
+import { readLoopShardBytes, assertStatePathSafe } from "../core/state.js"
 import path from "node:path"
 
-function goalRoot(directory) {
-  return path.join(directory, ".opencode", "goals")
-}
-
 export async function findDedicatedGoalForSession(directory, sessionID) {
-  if (!directory || !sessionID) return undefined
-  let names
+  if (!directory || !sessionID) return undefined;
+  const shard=createHash("sha256").update(sessionID).digest("hex").slice(0,32);
+  const file=path.join(directory,".opencode","goals",shard+".json");
   try {
-    names = await fs.readdir(goalRoot(directory))
-  } catch (error) {
-    if (error?.code === "ENOENT") return undefined
-    return undefined
+    await assertStatePathSafe(directory,file);
+    const bytes=await readLoopShardBytes(file,16*1024*1024);
+    await assertStatePathSafe(directory,file);
+    const goal=JSON.parse(new TextDecoder("utf-8",{fatal:true}).decode(bytes));
+    if(goal?.schemaVersion!==1||goal.sessionID!==sessionID||typeof goal.id!=="string"||!goal.id.trim()||typeof goal.status!=="string") {
+      return {sessionID,id:"unverified",status:"unknown"};
+    }
+    return goal;
+  } catch(error) {
+    if(error?.code==="ENOENT")return undefined;
+    return {sessionID,id:"unverified",status:"unknown"};
   }
-
-  for (const name of names) {
-    if (!name.endsWith(".json")) continue
-    try {
-      const value = JSON.parse(await fs.readFile(path.join(goalRoot(directory), name), "utf8"))
-      if (value?.sessionID === sessionID) return value
-    } catch {}
-  }
-  return undefined
 }
-
 export function dedicatedGoalOwnsContinuation(goal) {
-  return goal?.status === "active"
+  return goal?.status === "active" || goal?.status === "unknown";
 }
 
 export function dedicatedGoalSummary(goal) {

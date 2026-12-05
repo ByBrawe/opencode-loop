@@ -712,29 +712,35 @@ function assertStoredLoopJobs(jobs) {
 // Do not read unbounded data, follow an unexpected file identity, or repair
 // invalid UTF-8 by silently replacing bytes.
 const MAX_LOOP_SHARD_BYTES = 8_000_000;
-async function readLoopShardBytes(file) {
+async function readLoopShardBytes(file, maximum=MAX_LOOP_SHARD_BYTES) {
   const before=await fs.lstat(file);
-  if (!before.isFile() || before.isSymbolicLink() || before.size>MAX_LOOP_SHARD_BYTES) {
+  if (!before.isFile() || before.isSymbolicLink() || before.size>maximum) {
     throw stateLockError("invalid_shard","not a bounded regular state file: "+file);
   }
-  const handle=await fs.open(file,"r");
+  let handle;
+  const same=info=>info.isFile()&&!info.isSymbolicLink()&&before.dev===info.dev&&before.ino===info.ino&&
+    before.size===info.size&&before.mtimeMs===info.mtimeMs&&before.ctimeMs===info.ctimeMs;
   try {
-    const opened=await handle.stat();
-    if (!opened.isFile() || opened.size>MAX_LOOP_SHARD_BYTES || before.dev!==opened.dev || before.ino!==opened.ino) {
-      throw stateLockError("invalid_shard","state file changed during open: "+file);
-    }
+    handle=await fs.open(file,"r");
+    if(!same(await handle.stat()))throw stateLockError("invalid_shard","state file changed during open: "+file);
     const chunks=[];
     let offset=0;
-    while (offset<=MAX_LOOP_SHARD_BYTES) {
-      const chunk=Buffer.allocUnsafe(Math.min(65536,MAX_LOOP_SHARD_BYTES+1-offset));
+    while (offset<=before.size) {
+      const chunk=Buffer.allocUnsafe(Math.min(65536,before.size+1-offset));
       const {bytesRead}=await handle.read(chunk,0,chunk.length,offset);
       if (!bytesRead) break;
       chunks.push(chunk.subarray(0,bytesRead));
       offset+=bytesRead;
     }
-    if (offset>MAX_LOOP_SHARD_BYTES) throw stateLockError("invalid_shard","state file exceeds limit: "+file);
+    if(offset!==before.size||!same(await handle.stat())||!same(await fs.lstat(file))) {
+      throw stateLockError("invalid_shard","state file changed during read: "+file);
+    }
     return Buffer.concat(chunks,offset);
-  } finally { await handle.close(); }
+  } catch(error) {
+    // Disappearance after observation is not an initially absent shard.
+    if(error?.code==="ENOENT")throw stateLockError("invalid_shard","state file disappeared during read: "+file);
+    throw error;
+  } finally { if(handle)await handle.close(); }
 }
 
 async function readStateFile(directory, sessionID, { backupCorrupt = true } = {}) {
@@ -2209,33 +2215,26 @@ Describe the current project goal here.
 // src/source/runtime/companion-goal.js
 import { promises as fs4 } from "fs";
 import path5 from "path";
-function goalRoot(directory) {
-  return path5.join(directory, ".opencode", "goals");
-}
 async function findDedicatedGoalForSession(directory, sessionID) {
-  if (!directory || !sessionID)
-    return;
-  let names;
+  if (!directory || !sessionID) return undefined;
+  const shard=goalLeaseHash("sha256").update(sessionID).digest("hex").slice(0,32);
+  const file=path5.join(directory,".opencode","goals",shard+".json");
   try {
-    names = await fs4.readdir(goalRoot(directory));
-  } catch (error) {
-    if (error?.code === "ENOENT")
-      return;
-    return;
+    await assertStatePathSafe(directory,file);
+    const bytes=await readLoopShardBytes(file,16*1024*1024);
+    await assertStatePathSafe(directory,file);
+    const goal=JSON.parse(new TextDecoder("utf-8",{fatal:true}).decode(bytes));
+    if(goal?.schemaVersion!==1||goal.sessionID!==sessionID||typeof goal.id!=="string"||!goal.id.trim()||typeof goal.status!=="string") {
+      return {sessionID,id:"unverified",status:"unknown"};
+    }
+    return goal;
+  } catch(error) {
+    if(error?.code==="ENOENT")return undefined;
+    return {sessionID,id:"unverified",status:"unknown"};
   }
-  for (const name of names) {
-    if (!name.endsWith(".json"))
-      continue;
-    try {
-      const value = JSON.parse(await fs4.readFile(path5.join(goalRoot(directory), name), "utf8"));
-      if (value?.sessionID === sessionID)
-        return value;
-    } catch {}
-  }
-  return;
 }
 function dedicatedGoalOwnsContinuation(goal) {
-  return goal?.status === "active";
+  return goal?.status === "active" || goal?.status === "unknown";
 }
 function dedicatedGoalSummary(goal) {
   if (!goal)
@@ -2351,6 +2350,7 @@ async function listPersistedLoopSessions(directory, currentSessionID) {
   const root = stateDir(directory);
   let names;
   try {
+    await assertStatePathSafe(directory,root);
     names = await fs5.readdir(root);
   } catch (error) {
     if (error?.code === "ENOENT")
@@ -2363,8 +2363,12 @@ async function listPersistedLoopSessions(directory, currentSessionID) {
       continue;
     const sessionID = name.slice(0, -5);
     try {
-      const parsed = JSON.parse(await fs5.readFile(path6.join(root, name), "utf8"));
-      const jobs = Array.isArray(parsed?.jobs) ? parsed.jobs : [];
+      const file=path6.join(root,name);
+      await assertStatePathSafe(directory,file);
+      const bytes=await readLoopShardBytes(file);
+      const parsed=JSON.parse(new TextDecoder("utf-8",{fatal:true}).decode(bytes));
+      if(!parsed||!Array.isArray(parsed.jobs))throw new Error("invalid Loop shard");
+      const jobs=parsed.jobs;
       const enabled = jobs.filter((job) => job?.enabled !== false && !job?.paused).length;
       const neverRan = jobs.filter((job) => Number(job?.runCount || 0) === 0).length;
       sessions.push({

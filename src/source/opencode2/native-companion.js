@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto"
 import { lstat } from "node:fs/promises"
-import { readSmallTextFile } from "../core/process.js"
+import { readLoopShardBytes, assertStatePathSafe } from "../core/state.js"
 import path from "node:path"
 
 // Read-only interoperation with Goal's session-sharded store. An unreadable or
@@ -29,7 +29,8 @@ async function readGoalShardReservation(directory, sessionID) {
   const shard = createHash("sha256").update(sessionID).digest("hex").slice(0, 32)
   const root = path.resolve(directory)
   const parts = [".opencode", "goals", `${shard}.json`]
-  let file = root
+  let file = root;
+  let observedShard=false;
   try {
     for (const [index, part] of parts.entries()) {
       file = path.join(file, part)
@@ -38,13 +39,14 @@ async function readGoalShardReservation(directory, sessionID) {
     }
     // Match GoalX's current storage limit. An unreadable, replaced or
     // malformed record is unknown ownership, never an available session.
-    const raw=await readSmallTextFile(file,16*1024*1024);
-    if(!raw) return true;
-    const goal = JSON.parse(raw);
+    observedShard=true;
+    const bytes=await readLoopShardBytes(file,16*1024*1024);
+    await assertStatePathSafe(directory,file);
+    const goal=JSON.parse(new TextDecoder("utf-8",{fatal:true}).decode(bytes));
     if (goal?.schemaVersion !== 1 || goal?.sessionID !== sessionID || (typeof goal?.id !== "string" || !goal.id.trim())) return true
     return !["completed", "cleared"].includes(goal.status)
   } catch (error) {
-    return error?.code !== "ENOENT"
+    return observedShard || error?.code !== "ENOENT";
   }
 }
 

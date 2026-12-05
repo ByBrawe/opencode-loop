@@ -864,29 +864,35 @@ function assertStoredLoopJobs(jobs) {
 // Do not read unbounded data, follow an unexpected file identity, or repair
 // invalid UTF-8 by silently replacing bytes.
 const MAX_LOOP_SHARD_BYTES = 8_000_000;
-async function readLoopShardBytes(file) {
+async function readLoopShardBytes(file, maximum=MAX_LOOP_SHARD_BYTES) {
   const before=await fs.lstat(file);
-  if (!before.isFile() || before.isSymbolicLink() || before.size>MAX_LOOP_SHARD_BYTES) {
+  if (!before.isFile() || before.isSymbolicLink() || before.size>maximum) {
     throw stateLockError("invalid_shard","not a bounded regular state file: "+file);
   }
-  const handle=await fs.open(file,"r");
+  let handle;
+  const same=info=>info.isFile()&&!info.isSymbolicLink()&&before.dev===info.dev&&before.ino===info.ino&&
+    before.size===info.size&&before.mtimeMs===info.mtimeMs&&before.ctimeMs===info.ctimeMs;
   try {
-    const opened=await handle.stat();
-    if (!opened.isFile() || opened.size>MAX_LOOP_SHARD_BYTES || before.dev!==opened.dev || before.ino!==opened.ino) {
-      throw stateLockError("invalid_shard","state file changed during open: "+file);
-    }
+    handle=await fs.open(file,"r");
+    if(!same(await handle.stat()))throw stateLockError("invalid_shard","state file changed during open: "+file);
     const chunks=[];
     let offset=0;
-    while (offset<=MAX_LOOP_SHARD_BYTES) {
-      const chunk=Buffer.allocUnsafe(Math.min(65536,MAX_LOOP_SHARD_BYTES+1-offset));
+    while (offset<=before.size) {
+      const chunk=Buffer.allocUnsafe(Math.min(65536,before.size+1-offset));
       const {bytesRead}=await handle.read(chunk,0,chunk.length,offset);
       if (!bytesRead) break;
       chunks.push(chunk.subarray(0,bytesRead));
       offset+=bytesRead;
     }
-    if (offset>MAX_LOOP_SHARD_BYTES) throw stateLockError("invalid_shard","state file exceeds limit: "+file);
+    if(offset!==before.size||!same(await handle.stat())||!same(await fs.lstat(file))) {
+      throw stateLockError("invalid_shard","state file changed during read: "+file);
+    }
     return Buffer.concat(chunks,offset);
-  } finally { await handle.close(); }
+  } catch(error) {
+    // Disappearance after observation is not an initially absent shard.
+    if(error?.code==="ENOENT")throw stateLockError("invalid_shard","state file disappeared during read: "+file);
+    throw error;
+  } finally { if(handle)await handle.close(); }
 }
 
 async function readStateFile(directory, sessionID, { backupCorrupt = true } = {}) {
@@ -1792,6 +1798,7 @@ async function readGoalShardReservation(directory, sessionID) {
   const root = path2.resolve(directory);
   const parts = [".opencode", "goals", `${shard}.json`];
   let file = root;
+  let observedShard=false;
   try {
     for (const [index, part] of parts.entries()) {
       file = path2.join(file, part);
@@ -1801,14 +1808,15 @@ async function readGoalShardReservation(directory, sessionID) {
     }
     // Match GoalX's current storage limit. An unreadable, replaced or
     // malformed record is unknown ownership, never an available session.
-    const raw=await readSmallTextFile(file,16*1024*1024);
-    if(!raw) return true;
-    const goal = JSON.parse(raw);
+    observedShard=true;
+    const bytes=await readLoopShardBytes(file,16*1024*1024);
+    await assertStatePathSafe(directory,file);
+    const goal=JSON.parse(new TextDecoder("utf-8",{fatal:true}).decode(bytes));
     if (goal?.schemaVersion !== 1 || goal?.sessionID !== sessionID || (typeof goal?.id !== "string" || !goal.id.trim()))
       return true;
     return !["completed", "cleared"].includes(goal.status);
   } catch (error) {
-    return error?.code !== "ENOENT";
+    return observedShard || error?.code !== "ENOENT";
   }
 }
 var nativeGoalRPC = Object.freeze({
