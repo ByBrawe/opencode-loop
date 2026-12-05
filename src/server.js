@@ -1,3 +1,4 @@
+import { constants as stateFsConstants } from "node:fs";
 import { hostname as loopOwnerHostname } from "node:os";
 import { createHash as goalLeaseHash } from "node:crypto";
 // @bun
@@ -873,7 +874,8 @@ async function readLoopShardBytes(file, maximum=MAX_LOOP_SHARD_BYTES) {
   const same=info=>info.isFile()&&!info.isSymbolicLink()&&before.dev===info.dev&&before.ino===info.ino&&
     before.size===info.size&&before.mtimeMs===info.mtimeMs&&before.ctimeMs===info.ctimeMs;
   try {
-    handle=await fs.open(file,"r");
+    const flags=stateFsConstants.O_RDONLY | (process.platform==="win32" ? 0 : (stateFsConstants.O_NONBLOCK||0)|(stateFsConstants.O_NOFOLLOW||0));
+    handle=await fs.open(file,flags);
     if(!same(await handle.stat()))throw stateLockError("invalid_shard","state file changed during open: "+file);
     const chunks=[];
     let offset=0;
@@ -2245,38 +2247,39 @@ async function inspectTaskChecklist(directory, progressFile) {
   if (parts.some((part) => EXCLUDED_PROJECT_DIRS.has(part.toLowerCase())))
     return unavailable("control-plane-path");
   try {
-    const rootInfo = await fs4.lstat(root);
-    if (!rootInfo.isDirectory() || rootInfo.isSymbolicLink())
-      return unavailable("unsafe-project-root");
-    let current = root;
-    for (let index = 0;index < parts.length; index++) {
-      current = path7.join(current, parts[index]);
-      const info = await fs4.lstat(current);
-      if (info.isSymbolicLink())
-        return unavailable("symlink-path");
-      if (index < parts.length - 1 && !info.isDirectory())
-        return unavailable("invalid-parent");
-      if (index === parts.length - 1 && (!info.isFile() || info.size > MAX_CHECKLIST_BYTES)) {
-        return unavailable(!info.isFile() ? "not-regular-file" : "file-too-large");
+    // Check every component before and after the bounded byte snapshot.
+    const observe=async()=>{
+      const rootInfo=await fs4.lstat(root);
+      if(!rootInfo.isDirectory()||rootInfo.isSymbolicLink())throw new Error("unsafe-project-root");
+      const entries=[rootInfo];
+      let current=root;
+      for(const [index,part] of parts.entries()){
+        current=path7.join(current,part);
+        const info=await fs4.lstat(current);
+        if(info.isSymbolicLink())throw new Error("symlink-path");
+        if(index<parts.length-1&&!info.isDirectory())throw new Error("invalid-parent");
+        if(index===parts.length-1){
+          if(!info.isFile())throw new Error("not-regular-file");
+          if(info.size>MAX_CHECKLIST_BYTES)throw new Error("file-too-large");
+        }
+        entries.push(info);
       }
-    }
-    const handle = await fs4.open(target, constants.O_RDONLY | (constants.O_NOFOLLOW || 0));
-    try {
-      const info = await handle.stat();
-      if (!info.isFile() || info.size > MAX_CHECKLIST_BYTES) {
-        return unavailable(!info.isFile() ? "not-regular-file" : "file-too-large");
-      }
-      const content = await handle.readFile({ encoding: "utf8" });
-      const after = await fs4.lstat(target);
-      if (!after.isFile() || after.isSymbolicLink() || after.dev !== info.dev || after.ino !== info.ino) {
-        return unavailable("file-changed-during-read");
-      }
-      return { ...summarizeTaskChecklist(content), digest: createHash2("sha256").update(content).digest("hex") };
-    } finally {
-      await handle.close();
-    }
+      return entries;
+    };
+    const before=await observe();
+    const bytes=await readLoopShardBytes(target,MAX_CHECKLIST_BYTES);
+    const after=await observe();
+    if(before.length!==after.length||before.some((info,index)=>{
+      const next=after[index];
+      return !next||info.dev!==next.dev||info.ino!==next.ino||
+        (index===before.length-1&&(info.size!==next.size||info.mtimeMs!==next.mtimeMs||info.ctimeMs!==next.ctimeMs||bytes.length!==next.size));
+    }))return unavailable("file-changed-during-read");
+    let content;
+    try{content=new TextDecoder("utf-8",{fatal:true,ignoreBOM:true}).decode(bytes);}
+    catch{return unavailable("invalid-utf8");}
+    return {...summarizeTaskChecklist(content),digest:createHash2("sha256").update(bytes).digest("hex")};
   } catch (error) {
-    return unavailable(error?.code === "ENOENT" ? "file-missing" : error?.code === "ELOOP" ? "symlink-path" : "file-unreadable");
+    return unavailable(["unsafe-project-root","symlink-path","invalid-parent","not-regular-file","file-too-large"].includes(error?.message)?error.message:error?.code==="ENOENT"?"file-missing":error?.code==="ELOOP"?"symlink-path":"file-unreadable");
   }
 }
 

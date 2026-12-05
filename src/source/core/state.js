@@ -1,3 +1,4 @@
+import { constants as stateFsConstants } from "node:fs";
 import { promises as fs } from "node:fs"
 import { randomUUID as stateLockRandomUUID, createHash as goalLeaseHash } from "node:crypto"
 import path from "node:path"
@@ -318,7 +319,8 @@ export async function readLoopShardBytes(file, maximum=MAX_LOOP_SHARD_BYTES) {
   const same=info=>info.isFile()&&!info.isSymbolicLink()&&before.dev===info.dev&&before.ino===info.ino&&
     before.size===info.size&&before.mtimeMs===info.mtimeMs&&before.ctimeMs===info.ctimeMs;
   try {
-    handle=await fs.open(file,"r");
+    const flags=stateFsConstants.O_RDONLY | (process.platform==="win32" ? 0 : (stateFsConstants.O_NONBLOCK||0)|(stateFsConstants.O_NOFOLLOW||0));
+    handle=await fs.open(file,flags);
     if(!same(await handle.stat()))throw stateLockError("invalid_shard","state file changed during open: "+file);
     const chunks=[];
     let offset=0;
