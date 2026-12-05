@@ -4982,8 +4982,13 @@ async function initializeProgressFile(directory, argumentsText = "") {
   const parent = await fs5.realpath(path10.dirname(file));
   if (!inside(root, parent))
     throw new Error("Progress file must remain inside the project; symlink escape refused");
+  const resolvedFile = path10.join(parent, path10.basename(file));
+  const resolvedRelative = path10.relative(root, resolvedFile);
+  if ([".git", ".opencode"].includes(resolvedRelative.split(path10.sep)[0].toLowerCase())) {
+    throw new Error("Progress file cannot replace a control-plane path");
+  }
   try {
-    await fs5.writeFile(file, DEFAULT_PROGRESS_MD, { encoding: "utf8", flag: "wx" });
+    await fs5.writeFile(resolvedFile, DEFAULT_PROGRESS_MD, { encoding: "utf8", flag: "wx" });
     return { created: true, file: relative };
   } catch (error) {
     if (error?.code === "EEXIST")

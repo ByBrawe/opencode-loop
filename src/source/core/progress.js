@@ -46,10 +46,15 @@ export async function initializeProgressFile(directory, argumentsText = "") {
   }
   const parent = await fs.realpath(path.dirname(file))
   if (!inside(root, parent)) throw new Error("Progress file must remain inside the project; symlink escape refused")
+  const resolvedFile = path.join(parent, path.basename(file))
+  const resolvedRelative = path.relative(root, resolvedFile)
+  if ([".git", ".opencode"].includes(resolvedRelative.split(path.sep)[0].toLowerCase())) {
+    throw new Error("Progress file cannot replace a control-plane path")
+  }
   try {
     // Exclusive creation closes the exists-then-write race and never follows
     // an existing target symlink. Existing parent directories are required.
-    await fs.writeFile(file, DEFAULT_PROGRESS_MD, { encoding: "utf8", flag: "wx" })
+    await fs.writeFile(resolvedFile, DEFAULT_PROGRESS_MD, { encoding: "utf8", flag: "wx" })
     return { created: true, file: relative }
   } catch (error) {
     if (error?.code === "EEXIST") return { created: false, file: relative }
