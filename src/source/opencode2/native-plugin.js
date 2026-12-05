@@ -48,9 +48,11 @@ export const OpenCodeLoopNativePlugin = Object.freeze({
     }
     const directory = String(ctx.location?.directory || "").trim()
     if (!directory) throw new Error("Native OpenCode Loop requires a project directory")
+    const lifecycleAbort = new AbortController();
     const ownsSession = createNativeSessionLocationGuard({
       directory, workspaceID: ctx.location?.workspaceID,
       getSession: (input) => ctx.session.get(input),
+      signals: [lifecycleAbort.signal],
     })
     const registrations = []
     // The sidebar is a read-only optional *view* of scheduler-owned state.
@@ -71,7 +73,6 @@ export const OpenCodeLoopNativePlugin = Object.freeze({
     if (statusRpcState === "registered") {
       await appendLoopLog(directory, "v2-status-rpc-ready", { host: ctx.app?.version || "unknown" }).catch(() => {})
     }
-    const lifecycleAbort = new AbortController()
     const prompt = (request) => ctx.session.prompt({ ...request, delivery: request.delivery || "queue", metadata: { ...request.metadata, opencode_loop_v2: true } })
     const shellHost = createNativeShellHost({
       directory,

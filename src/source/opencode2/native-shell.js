@@ -4,8 +4,9 @@ import { randomUUID } from "node:crypto"
 // User-configured host commands, not model tools. No OpenCode session is aborted.
 export function createNativeShellHost({ directory, onTerminal, onError = () => {} } = {}) {
   if (!directory || typeof onTerminal !== "function") throw new TypeError("Native shell requires directory and onTerminal")
-  const tasks = new Set()
-  let disposed = false
+  const tasks = new Set();
+  let uncertainTermination = false;
+  let disposed = false;
   let disposal
   const report = (error) => { try { onError(error) } catch {} }
   const tail = (text, data) => (text + String(data)).slice(-64_000)
@@ -25,6 +26,7 @@ export function createNativeShellHost({ directory, onTerminal, onError = () => {
           clearTimeout(timer);
           if (!confirmed) {
             task.terminationUncertain = true;
+            uncertainTermination = true;
             if (error) report(error);
             try { if (!task.settled) task.child.kill(); } catch {}
           }
@@ -45,7 +47,13 @@ export function createNativeShellHost({ directory, onTerminal, onError = () => {
         // shell's close event is not proof that its process group has stopped.
         // Keep escalation alive and await it before publishing a terminal.
         setTimeout(() => {
-          try { process.kill(-pid, "SIGKILL") } catch {}
+          try { process.kill(-pid, "SIGKILL") } catch (error) {
+            if (error?.code !== "ESRCH") {
+              task.terminationUncertain = true;
+              uncertainTermination = true;
+              report(error);
+            }
+          }
           resolve()
         }, 1000)
       }
@@ -81,7 +89,13 @@ export function createNativeShellHost({ directory, onTerminal, onError = () => {
       // A close after a failed spawn with no PID proves no child ran.
       // Do not suppress that exact terminal, but never invent one for an
       // unconfirmed process-tree termination.
-      if (!task.terminationUncertain && (!task.spawnError || !child.pid)) Promise.resolve().then(() => onTerminal(event)).catch(report)
+      if (task.terminationUncertain || (task.spawnError && child.pid)) {
+        uncertainTermination = true;
+        // An observed close is not confirmed process-tree exit.
+        Promise.resolve().then(() => onTerminal({...event, action:"uncertain"})).catch(report);
+      } else {
+        Promise.resolve().then(() => onTerminal(event)).catch(report);
+      }
     })
     return new Promise((resolve, reject) => {
       child.once("spawn", () => resolve({ id: shellID, status: "running" }))
@@ -96,7 +110,9 @@ export function createNativeShellHost({ directory, onTerminal, onError = () => {
     for (const task of active) { task.cancelled = true; terminate(task) }
     let timer;
     disposal = Promise.race([
-      Promise.allSettled(active.map((task) => task.closed)).then(() => undefined),
+      Promise.allSettled(active.map((task) => task.closed)).then(() => {
+        if (uncertainTermination || active.some(task=>task.terminationUncertain)) throw new Error("Native shell cleanup could not confirm process-tree exit; reservations retained");
+      }),
       new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("Native shell cleanup incomplete; unresolved reservations retained")), 10000); }),
     ]).finally(() => clearTimeout(timer));
     return disposal

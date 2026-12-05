@@ -27,12 +27,12 @@ export async function readNativeSessionWithin(getSession, sessionID, signals = [
   }
 }
 
-export function createNativeSessionLocationGuard({ directory, workspaceID, getSession }) {
+export function createNativeSessionLocationGuard({ directory, workspaceID, getSession, signals = [] }) {
   const expected = path.resolve(directory)
   return async (sessionID) => {
     if (typeof sessionID !== 'string' || !sessionID || typeof getSession !== 'function') return false
     try {
-      const session = await readNativeSessionWithin(getSession, sessionID)
+      const session = await readNativeSessionWithin(getSession, sessionID, signals)
       if (session?.id !== sessionID || typeof session.location?.directory !== 'string' || !path.isAbsolute(session.location.directory)) return false
       if (path.relative(expected, path.resolve(session.location.directory)) !== '') return false
       return (session.location.workspaceID ?? '') === (workspaceID ?? '')

@@ -1043,6 +1043,10 @@ export function createNativeLoopRuntime(options = {}) {
         }
         return result()
       }
+      if (event.kind === "shell" && event.action === "uncertain" && scope.active?.kind === "shell" && event.shellID && scope.active.shellID === event.shellID) {
+        const run=scope.active;
+        return pauseActive(scope,"shell-termination-uncertain",true,()=>!eventStreamLost && current(scope) && scope.active===run);
+      }
       if (event.kind === "shell" && event.action === "ended" && scope.active?.kind === "shell" && event.shellID && scope.active.shellID === event.shellID) {
         scope.active.shellFinished = true
         // A local shell terminal is not the terminal of a foreground model turn.

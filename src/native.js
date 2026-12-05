@@ -1594,13 +1594,13 @@ async function readNativeSessionWithin(getSession, sessionID, signals = []) {
   }
 }
 
-function createNativeSessionLocationGuard({ directory, workspaceID, getSession }) {
+function createNativeSessionLocationGuard({ directory, workspaceID, getSession, signals = [] }) {
   const expected = path.resolve(directory);
   return async (sessionID) => {
     if (typeof sessionID !== "string" || !sessionID || typeof getSession !== "function")
       return false;
     try {
-      const session = await readNativeSessionWithin(getSession, sessionID);
+      const session = await readNativeSessionWithin(getSession, sessionID, signals);
       if (session?.id !== sessionID || typeof session.location?.directory !== "string" || !path.isAbsolute(session.location.directory))
         return false;
       if (path.relative(expected, path.resolve(session.location.directory)) !== "")
@@ -1618,7 +1618,8 @@ import { randomUUID } from "crypto";
 function createNativeShellHost({ directory, onTerminal, onError = () => {} } = {}) {
   if (!directory || typeof onTerminal !== "function")
     throw new TypeError("Native shell requires directory and onTerminal");
-  const tasks = new Set;
+  const tasks = new Set();
+  let uncertainTermination = false;
   let disposed = false;
   let disposal;
   const report = (error) => {
@@ -1644,6 +1645,7 @@ function createNativeShellHost({ directory, onTerminal, onError = () => {} } = {
           clearTimeout(timer);
           if (!confirmed) {
             task.terminationUncertain = true;
+            uncertainTermination = true;
             if (error) report(error);
             try { if (!task.settled) task.child.kill(); } catch {}
           }
@@ -1667,9 +1669,13 @@ function createNativeShellHost({ directory, onTerminal, onError = () => {} } = {
           } catch {}
         }
         setTimeout(() => {
-          try {
-            process.kill(-pid, "SIGKILL");
-          } catch {}
+          try { process.kill(-pid, "SIGKILL") } catch (error) {
+            if (error?.code !== "ESRCH") {
+              task.terminationUncertain = true;
+              uncertainTermination = true;
+              report(error);
+            }
+          }
           resolve();
         }, 1000);
       }
@@ -1717,8 +1723,13 @@ function createNativeShellHost({ directory, onTerminal, onError = () => {} } = {
         stderr: task.stderr
       };
       task.resolve(event);
-      if (!task.terminationUncertain && (!task.spawnError || !child.pid))
+      if (task.terminationUncertain || (task.spawnError && child.pid)) {
+        uncertainTermination = true;
+        // An observed close is not confirmed process-tree exit.
+        Promise.resolve().then(() => onTerminal({...event, action:"uncertain"})).catch(report);
+      } else {
         Promise.resolve().then(() => onTerminal(event)).catch(report);
+      }
     });
     return new Promise((resolve, reject) => {
       child.once("spawn", () => resolve({ id: shellID, status: "running" }));
@@ -1739,7 +1750,9 @@ function createNativeShellHost({ directory, onTerminal, onError = () => {} } = {
     }
     let timer;
     disposal = Promise.race([
-      Promise.allSettled(active.map((task) => task.closed)).then(() => undefined),
+      Promise.allSettled(active.map((task) => task.closed)).then(() => {
+        if (uncertainTermination || active.some(task=>task.terminationUncertain)) throw new Error("Native shell cleanup could not confirm process-tree exit; reservations retained");
+      }),
       new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("Native shell cleanup incomplete; unresolved reservations retained")), 10000); }),
     ]).finally(() => clearTimeout(timer));
     return disposal;
@@ -3479,6 +3492,10 @@ function createNativeLoopRuntime(options = {}) {
         }
         return result();
       }
+      if (event.kind === "shell" && event.action === "uncertain" && scope.active?.kind === "shell" && event.shellID && scope.active.shellID === event.shellID) {
+        const run=scope.active;
+        return pauseActive(scope,"shell-termination-uncertain",true,()=>!eventStreamLost && current(scope) && scope.active===run);
+      }
       if (event.kind === "shell" && event.action === "ended" && scope.active?.kind === "shell" && event.shellID && scope.active.shellID === event.shellID) {
         scope.active.shellFinished = true;
         if (event.status !== "exited" || event.code !== 0) {
@@ -4168,7 +4185,7 @@ function createOpenCode2EventBridge({
 
     const runtime = event.sessionID ? runtimeManager.observeExternal(event.sessionID) : undefined
     const observed=await onEvent(event, runtime)
-    if (stopped) return undefined
+    if (stopped || observed === false) return undefined
     // A rejected or foreign event must not poison the location cache.
     if (event.sessionID && event.directory && observed !== false) sessionDirectories.set(event.sessionID,event.directory)
 
@@ -4178,7 +4195,7 @@ function createOpenCode2EventBridge({
     }
 
     if (event.kind === "server" && event.action === "disposed") {
-      stopped = true
+      loseStream()
       sessionDirectories.clear()
       disposeManager("server-disposed")
     }
@@ -4965,10 +4982,12 @@ var OpenCodeLoopNativePlugin = Object.freeze({
     const directory = String(ctx.location?.directory || "").trim();
     if (!directory)
       throw new Error("Native OpenCode Loop requires a project directory");
+    const lifecycleAbort = new AbortController();
     const ownsSession = createNativeSessionLocationGuard({
       directory,
       workspaceID: ctx.location?.workspaceID,
-      getSession: (input) => ctx.session.get(input)
+      getSession: (input) => ctx.session.get(input),
+      signals: [lifecycleAbort.signal],
     });
     const registrations = [];
     let runtime;
@@ -4987,7 +5006,6 @@ var OpenCodeLoopNativePlugin = Object.freeze({
     if (statusRpcState === "registered") {
       await appendLoopLog(directory, "v2-status-rpc-ready", { host: ctx.app?.version || "unknown" }).catch(() => {});
     }
-    const lifecycleAbort = new AbortController;
     const prompt = (request) => ctx.session.prompt({ ...request, delivery: request.delivery || "queue", metadata: { ...request.metadata, opencode_loop_v2: true } });
     const shellHost = createNativeShellHost({
       directory,
