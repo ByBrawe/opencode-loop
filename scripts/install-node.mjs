@@ -4,6 +4,7 @@ import { copyFile, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promi
 import { homedir } from "node:os"
 import { dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
+import { readInstallerConfig, assertInstallerConfigUnchanged, writeInstallerConfig } from "./installer-config-io.mjs"
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)))
 const config = process.env.OPENCODE_CONFIG_DIR || join(homedir(), ".config", "opencode")
@@ -369,7 +370,8 @@ async function configurePackagePlugin() {
   for (const name of configCandidates) {
     const target = join(config, name)
     try {
-      const source = await readFile(target, "utf8")
+      const snapshot = await readInstallerConfig(target)
+      const { source } = snapshot
       const parsed = parseJsonc(source)
       for (const key of ["plugin", "plugins"]) {
         if (parsed[key] !== undefined && !Array.isArray(parsed[key])) throw new Error(`OpenCode config '${key}' must be an array`)
@@ -423,7 +425,7 @@ async function configurePackagePlugin() {
       }
 
       parseJsonc(updated)
-      plans.push({ target, source, updated })
+      plans.push({ target, source, updated, snapshot })
     } catch (error) {
       if (error?.code !== "ENOENT") throw new Error(`Could not inspect ${target}: ${error.message}`)
     }
@@ -449,7 +451,7 @@ async function configurePackagePlugin() {
         $schema: "https://opencode.ai/config.json",
         plugins: [packageSpec],
       }, null, 2) + "\n"
-      plans.push({ target, source: "", updated })
+      plans.push({ target, source: "", updated, snapshot: undefined })
     }
     configured = true
   }
@@ -457,7 +459,8 @@ async function configurePackagePlugin() {
   // Validate every candidate before writing any config. Malformed later files
   // must not leave an earlier file migrated and the plugin half-installed.
   for (const plan of plans) parseJsonc(plan.updated)
-  for (const plan of plans) if (plan.source !== plan.updated) await writeFile(plan.target, plan.updated, "utf8")
+  for (const plan of plans) await assertInstallerConfigUnchanged(plan.target, plan.snapshot)
+  for (const plan of plans) if (plan.source !== plan.updated) await writeInstallerConfig(plan.target, plan.updated, plan.snapshot)
   return { configured, updatedFiles: plans.filter((plan) => plan.source !== plan.updated).map((plan) => plan.target) }
 }
 
@@ -496,7 +499,8 @@ async function uninstall() {
   const plans = []
   for (const target of uninstallCandidates()) {
     try {
-      const source = await readFile(target, "utf8")
+      const snapshot = await readInstallerConfig(target)
+      const { source } = snapshot
       const parsed = parseJsonc(source)
       let updated = source
       for (const key of ["plugin", "plugins"]) {
@@ -504,10 +508,14 @@ async function uninstall() {
         const entries = parsed[key] || []
         if (entries.some(isPackageSpec)) updated = rewriteExistingPluginArray(updated, entries.filter((entry) => !isPackageSpec(entry)), key)
       }
-      plans.push({ target, source, updated })
+      plans.push({ target, source, updated, snapshot })
     } catch (error) { if (error?.code !== "ENOENT") throw new Error(`Could not inspect ${target}: ${error.message}`) }
   }
-  for (const plan of plans) if (plan.updated !== plan.source) await writeFile(plan.target, plan.updated, "utf8")
+  for (const plan of plans) {
+    parseJsonc(plan.updated)
+    await assertInstallerConfigUnchanged(plan.target, plan.snapshot)
+  }
+  for (const plan of plans) if (plan.updated !== plan.source) await writeInstallerConfig(plan.target, plan.updated, plan.snapshot)
   await rm(join(pluginDir, "opencode-loop.ts"), { force: true })
   await rm(join(pluginDir, "opencode-loop.js"), { force: true })
   await rm(nativePluginDir, { recursive: true, force: true })
