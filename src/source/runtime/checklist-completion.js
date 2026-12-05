@@ -16,8 +16,24 @@ export function summarizeTaskChecklist(markdown) {
   let fence = null
   let comment = false
 
-  for (const original of String(markdown || "").replace(/^\uFEFF/, "").split(/\r?\n/)) {
-    // Only project tasks count, never examples in HTML comments or fenced code.
+  for (const original of String(markdown || "").replace(/^\uFEFF/, "").split(/\r\n|\n|\r/)) {
+    // Fenced content is literal: HTML comments inside examples cannot affect
+    // subsequent project tasks. Quoted examples likewise have no comment state.
+    const raw = original.trimStart()
+    const rawMarker = raw.match(/^(\x60{3,}|~{3,})(.*)$/)
+    const rawFence = original.length - raw.length <= 3 && rawMarker
+    if (fence) {
+      if (rawFence && rawFence[1][0] === fence.marker && rawFence[1].length >= fence.length && !rawFence[2].trim()) fence = null
+      continue
+    }
+    if (!comment) {
+      if (/^\s*>/.test(original)) continue
+      if (rawFence) {
+        fence = { marker: rawFence[1][0], length: rawFence[1].length }
+        continue
+      }
+    }
+    // Only project tasks count, never examples in HTML comments.
     let line = ""
     let offset = 0
     while (offset < original.length) {
@@ -45,22 +61,21 @@ export function summarizeTaskChecklist(markdown) {
     if (marker === "~" || marker.charCodeAt(0) === 96) {
       while (trimmed.charAt(markerSize) === marker) markerSize++
     }
-    if (fence) {
-      if (indentation <= 3 && markerSize >= fence.length && marker === fence.marker && !trimmed.slice(markerSize).trim()) fence = null
-      continue
-    }
     if (indentation <= 3 && markerSize >= 3) {
       fence = { marker, length: markerSize }
       continue
     }
     // A quoted example must not be mistaken for an actionable checkbox.
     if (/^\s*>/.test(line)) continue
-    const match = line.match(/^\s{0,24}[-+*]\s+\[([ xX])\](?:\s|$)/)
+    const match = line.match(/^\s{0,24}(?:[-+*]|[0-9]{1,9}[.)])\s+\[([ xX])\](?:\s|$)/)
     if (!match) continue
     total++
     if (match[1] === " ") pending++
   }
 
+  // An incomplete block may hide unchecked tasks. Never claim completion
+  // while its boundaries are unresolved.
+  if (comment || fence) return { status: "unavailable", reason: "unclosed-markdown-block", total, pending }
   return { status: total === 0 ? "unavailable" : pending === 0 ? "complete" : "pending",
     reason: total === 0 ? "no-task-checkboxes" : "",
     total, pending }

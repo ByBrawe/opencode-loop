@@ -3848,63 +3848,74 @@ function unavailable(reason) {
   return { status: "unavailable", reason, total: 0, pending: 0 };
 }
 function summarizeTaskChecklist(markdown) {
-  let total = 0;
-  let pending = 0;
-  let fence = null;
-  let comment = false;
-  for (const original of String(markdown || "").replace(/^\uFEFF/, "").split(/\r?\n/)) {
-    let line = "";
-    let offset = 0;
-    while (offset < original.length) {
-      if (comment) {
-        const end = original.indexOf("-->", offset);
-        if (end < 0)
-          break;
-        comment = false;
-        offset = end + 3;
-      } else {
-        const start = original.indexOf("<!--", offset);
-        if (start < 0) {
-          line += original.slice(offset);
-          break;
-        }
-        line += original.slice(offset, start);
-        comment = true;
-        offset = start + 4;
+  let total = 0
+  let pending = 0
+  let fence = null
+  let comment = false
+
+  for (const original of String(markdown || "").replace(/^\uFEFF/, "").split(/\r\n|\n|\r/)) {
+    // Fenced content is literal: HTML comments inside examples cannot affect
+    // subsequent project tasks. Quoted examples likewise have no comment state.
+    const raw = original.trimStart()
+    const rawMarker = raw.match(/^(\x60{3,}|~{3,})(.*)$/)
+    const rawFence = original.length - raw.length <= 3 && rawMarker
+    if (fence) {
+      if (rawFence && rawFence[1][0] === fence.marker && rawFence[1].length >= fence.length && !rawFence[2].trim()) fence = null
+      continue
+    }
+    if (!comment) {
+      if (/^\s*>/.test(original)) continue
+      if (rawFence) {
+        fence = { marker: rawFence[1][0], length: rawFence[1].length }
+        continue
       }
     }
-    const trimmed = line.trimStart();
-    const indentation = line.length - trimmed.length;
-    const marker = trimmed.charAt(0);
-    let markerSize = 0;
-    if (marker === "~" || marker.charCodeAt(0) === 96) {
-      while (trimmed.charAt(markerSize) === marker)
-        markerSize++;
+    // Only project tasks count, never examples in HTML comments.
+    let line = ""
+    let offset = 0
+    while (offset < original.length) {
+      if (comment) {
+        const end = original.indexOf("-->", offset)
+        if (end < 0) break
+        comment = false
+        offset = end + 3
+      } else {
+        const start = original.indexOf("<!--", offset)
+        if (start < 0) {
+          line += original.slice(offset)
+          break
+        }
+        line += original.slice(offset, start)
+        comment = true
+        offset = start + 4
+      }
     }
-    if (fence) {
-      if (indentation <= 3 && markerSize >= fence.length && marker === fence.marker && !trimmed.slice(markerSize).trim())
-        fence = null;
-      continue;
+
+    const trimmed = line.trimStart()
+    const indentation = line.length - trimmed.length
+    const marker = trimmed.charAt(0)
+    let markerSize = 0
+    if (marker === "~" || marker.charCodeAt(0) === 96) {
+      while (trimmed.charAt(markerSize) === marker) markerSize++
     }
     if (indentation <= 3 && markerSize >= 3) {
-      fence = { marker, length: markerSize };
-      continue;
+      fence = { marker, length: markerSize }
+      continue
     }
-    if (/^\s*>/.test(line))
-      continue;
-    const match = line.match(/^\s{0,24}[-+*]\s+\[([ xX])\](?:\s|$)/);
-    if (!match)
-      continue;
-    total++;
-    if (match[1] === " ")
-      pending++;
+    // A quoted example must not be mistaken for an actionable checkbox.
+    if (/^\s*>/.test(line)) continue
+    const match = line.match(/^\s{0,24}(?:[-+*]|[0-9]{1,9}[.)])\s+\[([ xX])\](?:\s|$)/)
+    if (!match) continue
+    total++
+    if (match[1] === " ") pending++
   }
-  return {
-    status: total === 0 ? "unavailable" : pending === 0 ? "complete" : "pending",
+
+  // An incomplete block may hide unchecked tasks. Never claim completion
+  // while its boundaries are unresolved.
+  if (comment || fence) return { status: "unavailable", reason: "unclosed-markdown-block", total, pending }
+  return { status: total === 0 ? "unavailable" : pending === 0 ? "complete" : "pending",
     reason: total === 0 ? "no-task-checkboxes" : "",
-    total,
-    pending
-  };
+    total, pending }
 }
 async function inspectTaskChecklist(directory, progressFile) {
   const name = String(progressFile || "").trim();
