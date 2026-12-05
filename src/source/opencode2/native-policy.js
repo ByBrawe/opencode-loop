@@ -79,20 +79,20 @@ export function createNativeJobPolicy(options = {}) {
   }
 
   async function finish(scope, job, isCurrent = () => true) {
-    if (!await isCurrent() || job.dryRun) return
+    if (!await isCurrent() || job.dryRun) return "review";
     if (job.verifyCommand) {
       // A passing command may only attest to the checklist it started with.
       // Invalidate older proof before entering an asynchronous verification.
       delete job.lastVerifyChecklistDigest
       const before = job.untilChecklistComplete ? await inspectTaskChecklist(scope.directory, job.progressFile) : undefined
-      if (!await isCurrent()) return
+      if (!await isCurrent()) return "review";
       if (before?.status === "unavailable") {
         job.lastChecklistError = before.reason
         pause(job, "checklist-unavailable")
-        return
+        return "checklist-unavailable";
       }
       const result = await shell(scope, job, job.verifyCommand, "verify")
-      if (!await isCurrent()) return
+      if (!await isCurrent()) return "review";
       job.lastVerifyCode = result.code
       job.lastVerifyAt = now()
       job.lastVerifyOutput = `${result.stdout || ""}\n${result.stderr || ""}`.trim().slice(-8000)
@@ -100,31 +100,33 @@ export function createNativeJobPolicy(options = {}) {
         delete job.lastVerifyChecklistDigest
         job.failureCount = (job.failureCount || 0) + 1
         if (result.blocked || job.pauseOnVerifyFail || (job.maxFailures > 0 && job.failureCount >= job.maxFailures)) pause(job, "verification-failed")
-        return
+        return "verification-failed";
       }
       job.failureCount = 0
       if (job.untilChecklistComplete) {
         const verified = await inspectTaskChecklist(scope.directory, job.progressFile)
-        if (!await isCurrent()) return
+        if (!await isCurrent()) return "review";
         if (!before || verified.status === "unavailable" || before.digest !== verified.digest) {
           delete job.lastVerifyChecklistDigest
           pause(job, "checklist-changed-during-verification")
-          return
+          return "checklist-changed-during-verification";
         }
         job.lastVerifyChecklistDigest = verified.digest
       }
     }
-    if (!await isCurrent()) return
+    if (!await isCurrent()) return "review";
     if (job.postrunCommand) {
       const result = await shell(scope, job, job.postrunCommand, "postrun")
-      if (!await isCurrent()) return
+      if (!await isCurrent()) return "review";
       job.lastPostrunCode = result.code
       if (result.code !== 0) {
         pause(job, "postrun-failed", true)
-        return
+        return "postrun-failed";
       }
     }
-    if (await isCurrent()) await workspace.createCheckpoint(scope.directory, scope.sessionID, job, undefined)
+    if (!await isCurrent()) return "review";
+    await workspace.createCheckpoint(scope.directory,scope.sessionID,job,undefined);
+    return await isCurrent() ? "finalized" : "review";
   }
 
   async function notify(scope, job, reason) {

@@ -360,7 +360,9 @@ export function createNativeLoopRuntime(options = {}) {
   async function settleFailedShell(scope, run) {
     if (scope.active !== run) return result({reason:"stale-shell-terminal"});
     if (!await releaseOwnedTerminal(scope, run, job => {
-      if (!job.stopRequested) policy.pause(job, "shell-failed", true);
+      job.lastTerminalAt = now();
+      job.lastFinalization = "shell-failed";
+      if (!job.stopRequested && !job.paused) policy.pause(job, "shell-failed", true);
     })) return result({reason:"terminal-release-conflict"});
     clear(scope, "deadline");
     if (scope.active === run) delete scope.active;
@@ -383,7 +385,7 @@ export function createNativeLoopRuntime(options = {}) {
     const state = await read(scope);
     if (!settled()) return result({reason:"terminal-boundary-changed"});
     const job = state.jobs.find(entry=>entry.id===run.jobID);
-    let terminalReview=true;
+    let terminalOutcome="review";
     if (job?.v2Run?.id === run.id) {
       const expectedReservation = {jobID:run.jobID,runID:run.id};
       const baseline = JSON.stringify(job);
@@ -398,15 +400,17 @@ export function createNativeLoopRuntime(options = {}) {
         return settled() && !run.foreground && JSON.stringify(live) === baseline;
       };
       let review = Boolean(run.finalizationStarted) || job.v2Run.status !== "admitted";
+      let outcome="review";
       if (["compact","cadence"].includes(run.kind)) {
         job.lastCompactAt = now();
         job.lastCompactRunCount = job.runCount || 0;
+        if (!review) outcome="compacted";
       } else if (!job.paused && !run.foreground && !review) {
         run.finalizationStarted = true;
         try {
           if (await canFinalize()) {
-            await policy.finish(scope, job, canFinalize);
-            review = !await canFinalize();
+            outcome = await policy.finish(scope, job, canFinalize);
+            review = outcome === "review" || !await canFinalize();
           } else review = true;
         } catch (error) {
           review = true;
@@ -414,10 +418,15 @@ export function createNativeLoopRuntime(options = {}) {
         }
       }
       if (!settled()) return result({reason:"terminal-boundary-changed"});
+      // An explicitly paused or foreground-interrupted model turn can have
+      // a real terminal without a successful Loop-owned finalization.
+      if (outcome==="review") review=true;
       let committed = false;
       if (!review) {
         delete job.v2Run;
-        job.lastCompletedAt = now();
+        job.lastTerminalAt = now();
+        job.lastFinalization = outcome;
+        if (outcome==="finalized" || outcome==="compacted") job.lastCompletedAt = job.lastTerminalAt;
         if (job.stopRequested) state.jobs = state.jobs.filter(entry=>entry.id!==job.id);
         committed = await writeState(scope.directory, scope.sessionID, state, {expectedReservation});
       }
@@ -427,20 +436,25 @@ export function createNativeLoopRuntime(options = {}) {
         run.finalizationStarted = true;
         committed = await releaseOwnedTerminal(scope, run, live => {
           live.lastTerminalAt = now();
+          live.lastFinalization = "review";
           delete live.lastVerifyChecklistDigest;
           if (!live.stopRequested && !live.paused) policy.pause(live,"finalization-changed");
         }, settled);
         if (!committed) return result({reason:"terminal-release-conflict"});
       } else {
-        terminalReview=false;
+        terminalOutcome=outcome;
         if (settled() && !job.stopRequested && (job.paused || job.enabled === false)) {
-          await policy.notify(scope, job, job.pauseReason || "completed");
+          // Notifications are advisory. An error after a durable terminal
+          // commit must not strand the in-memory owner.
+          try {
+            if (!await goalReserves(scope) && settled()) await policy.notify(scope,job,job.pauseReason||(outcome==="finalized"||outcome==="compacted"?"completed":outcome));
+          } catch(error) { report(error); }
         }
       }
     }
     clear(scope,"deadline");
     if (scope.active===run) delete scope.active;
-    await note(scope,terminalReview?"terminal-review":"completed",{jobID:run.jobID,kind:run.kind,foreground:Boolean(run.foreground)});
+    await note(scope,terminalOutcome==="finalized"||terminalOutcome==="compacted"?"completed":"terminal-"+terminalOutcome,{jobID:run.jobID,kind:run.kind,foreground:Boolean(run.foreground),outcome:terminalOutcome});
     return advance(scope);
   }
 
@@ -765,11 +779,29 @@ export function createNativeLoopRuntime(options = {}) {
       const safe = () => !eventStreamLost && current(scope) && !scope.busy && !scope.compaction && !scope.active && !scope.backgroundPending && scope.epoch === epoch
       if (!safe()) return result({ reason: "foreground-or-compaction" })
       // Stop conditions apply even when a future timer or watch is not due.
-      if (!await policy.checkStop(scope, job)) {
-        if (!safe()) return result({ reason: "terminal-boundary-changed" })
-        await save(scope, state)
-        if (safe()) await policy.notify(scope, job, job.pauseReason)
-        return advance(scope)
+      // Commit asynchronous stop decisions against the exact selected job.
+      let mayContinue;
+      try { mayContinue=await policy.checkStop(scope,job); }
+      catch(error) {
+        if (!safe()) return result({reason:"terminal-boundary-changed"});
+        policy.pause(job,"stop-check-unavailable");
+        job.lastError=String(error?.message||error).slice(0,1000);
+        mayContinue=false;
+      }
+      if (!safe()) return result({reason:"terminal-boundary-changed"});
+      if (!mayContinue) {
+        if (!await writeState(scope.directory,scope.sessionID,state,{expectedJobs:[job.id]})) {
+          await schedule(scope);
+          return result({reason:"stop-check-conflict"});
+        }
+        const stopped=state.jobs.find(entry=>entry.id===job.id);
+        if (safe() && stopped?.paused && !stopped.v2Run) {
+          try {
+            if (!await goalReserves(scope) && safe()) await policy.notify(scope,stopped,stopped.pauseReason);
+          } catch(error) { report(error); }
+        }
+        await schedule(scope);
+        return result({reason:stopped?.pauseReason||"stop-check-settled"});
       }
       if (dueAt(job) > now()) continue
       const kind = actionKind(job.action, job)
