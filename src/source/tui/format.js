@@ -66,11 +66,11 @@ function humanDuration(ms) {
 // Mirrors schedule-policy's scheduleState() but renders the countdown with
 // humanDuration. The qualitative wording is kept identical so the panel and
 // `/loop-status` never disagree about why a job has not run.
-function sidebarJobState(job, availability) {
+export function sidebarJobState(job, availability) {
   if (job?.v2Run) return job.stopRequested ? "stopping" : "reserved"
-  if (job?.enabled === false || (Number(job?.maxRuns || 0) > 0 && Number(job?.runCount || 0) >= Number(job.maxRuns))) return "stopped"
+  // Check permanent scheduling exclusions before pause, including terminal goal jobs.
+  if (!jobRunnable(job?.paused ? { ...job, paused: false } : job)) return "stopped"
   if (job?.paused) return "paused"
-  if (!jobRunnable(job)) return "stopped"
   if (!availability.streamAvailable) return "waiting-stream"
   if (availability.reserved) return "waiting-reservation"
   return "runnable"
@@ -100,6 +100,12 @@ export function describeScheduleState(job, current, availability) {
   return `due in ${humanDuration(dueAt - current)}`
 }
 
+export function describeLastFinalization(job) {
+  if (typeof job?.lastFinalization !== "string") return ""
+  const value = truncate(job.lastFinalization.replace(/[\u0000-\u001f\u007f-\u009f]/g, " "), 60)
+  return value ? "last result: " + value : ""
+}
+
 function describeJob(job, current, availability) {
   const parts = []
   // watchPaths can contain arbitrary filenames/newlines; keep one bounded line.
@@ -119,6 +125,8 @@ function describeJob(job, current, availability) {
 
   parts.push(`runs ${compactNumber(count(job?.runCount))}`)
   parts.push(`fail ${compactNumber(count(job?.failureCount))}`)
+  const result = describeLastFinalization(job)
+  if (result) parts.push(result)
   if (job?.safe) parts.push("safe")
   if (job?.askNever) parts.push("ask-never")
   if (job?.noOverlap) parts.push("no-overlap")
@@ -127,7 +135,7 @@ function describeJob(job, current, availability) {
 
 export function formatLoopSidebar(state, current = Date.now(), options = {}) {
   const jobs = Array.isArray(state?.jobs) ? state.jobs.filter((job) => job && typeof job === "object") : []
-  if (!jobs.length) return "OpenCode Loop\nNo loop jobs"
+  if (!jobs.length) return "OpenCode Loop\nNo loop jobs" + (options.liveReserved ? "\nSession reservation active" : "") + (options.streamAvailable === false ? "\nScheduler unavailable" : "")
 
   const availability = {
     reserved: Boolean(options.liveReserved || jobs.some(job=>job.v2Run)),
@@ -141,6 +149,7 @@ export function formatLoopSidebar(state, current = Date.now(), options = {}) {
   const paused = countState("paused")
   const stopped = countState("stopped")
   if (reserved) summary.push(`${reserved} reserved`)
+  else if (availability.reserved) summary.push("session reserved")
   if (waiting) summary.push(`${waiting} waiting`)
   if (paused) summary.push(`${paused} paused`)
   if (stopped) summary.push(`${stopped} stopped`)

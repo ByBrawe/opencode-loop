@@ -402,7 +402,7 @@ function StatusView(ctx,props) {
     refresh.disabled=disposed||!selected||actionBusy;
     root.querySelectorAll("[data-control]").forEach(n=>{n.disabled=actionBusy||!snapshot?.ready||(n.dataset.intent==="create"&&schedulerUnavailable(snapshot));});
   }
-  const translations={Scheduler:"Zamanlayıcı",State:"Durum",Requirements:"Gereksinimler",Turns:"Tur",Tokens:"Token",Cost:"Maliyet",Runtime:"Süre",Queued:"Kuyruk",Jobs:"İşler",Runnable:"Çalışabilir",Paused:"Duraklatıldı",Runs:"Çalışma",Failures:"Hata","In flight":"Kayıtlı iş kabulü","Reservations":"Sahiplik kayıtları","More requirements":"Diğer gereksinimler","More jobs":"Diğer işler"};
+  const translations={Scheduler:"Zamanlayıcı",State:"Durum",Requirements:"Gereksinimler",Turns:"Tur",Tokens:"Token",Cost:"Maliyet",Runtime:"Süre",Queued:"Kuyruk",Jobs:"İşler",Runnable:"Çalışabilir",Paused:"Duraklatıldı",Runs:"Çalışma",Failures:"Hata","In flight":"Kayıtlı iş kabulü","Reservations":"Sahiplik kayıtları",Waiting:"Bekleyen",Stopped:"Durdurulan","More requirements":"Diğer gereksinimler","More jobs":"Diğer işler"};
   const actionLabels={pause:["Pause","Duraklat"],resume:["Resume","Devam et"],clear:["Clear goal","Hedefi sil"],next:["Next goal","Sıradaki hedef"],now:["Run now","Şimdi çalıştır"],stop:["Stop","Durdur"],remove:["Remove reviewed record","İncelenen kaydı kaldır"]};
   function control(label,name,args,danger,expected){
     const owner=selected;

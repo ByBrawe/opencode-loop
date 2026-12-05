@@ -3,7 +3,7 @@ import { createHash as dashboardHash } from "node:crypto"
 import { jobRunnable, scheduleDescription, scheduleState } from "../runtime/schedule-policy.js"
 import { peekState } from "../core/state.js"
 import { LoopStatusRpc } from "../status-rpc.js"
-import { formatLoopSidebar, describeScheduleState } from "../tui/format.js"
+import { formatLoopSidebar, describeScheduleState, sidebarJobState, describeLastFinalization } from "../tui/format.js"
 import { readNativeSessionWithin } from "./session-location.js"
 
 const unavailable = () => new Error("Loop status is unavailable for this session location.")
@@ -32,19 +32,22 @@ function loopSnapshot(state,now,streamAvailable,liveReserved) {
   const counts=new Map();
   for(const j of jobs)counts.set(j.id,(counts.get(j.id)||0)+1);
   const reserved=Boolean(liveReserved||jobs.some(j=>j.v2Run));
-  const metrics=[{label:"Jobs",value:String(jobs.length)},{label:"Runnable",value:String(reserved||!streamAvailable?0:jobs.filter(jobRunnable).length)},{label:"Paused",value:String(jobs.filter(j=>j.paused).length)},{label:"Reservations",value:String(jobs.filter(j=>j.v2Run).length)},{label:"Runs",value:String(jobs.reduce((a,j)=>a+n(j.runCount),0))},{label:"Failures",value:String(jobs.reduce((a,j)=>a+n(j.failureCount),0))}];
+  const availability={reserved,streamAvailable};
+  const states=jobs.map(job=>sidebarJobState(job,availability));
+  const countState=(...wanted)=>states.filter(state=>wanted.includes(state)).length;
+  const metrics=[{label:"Jobs",value:String(jobs.length)},{label:"Runnable",value:String(countState("runnable"))},{label:"Paused",value:String(countState("paused"))},{label:"Reservations",value:String(countState("reserved","stopping"))},{label:"Waiting",value:String(countState("waiting-stream","waiting-reservation"))},{label:"Stopped",value:String(countState("stopped"))},{label:"Runs",value:String(jobs.reduce((a,j)=>a+n(j.runCount),0))},{label:"Failures",value:String(jobs.reduce((a,j)=>a+n(j.failureCount),0))}];
   metrics.push({label:"Scheduler",value:streamAvailable?"Connected":"Unavailable"});
   if(jobs.length>80)metrics.push({label:"More jobs",value:String(jobs.length-80)});
   const items=jobs.slice(0,80).map(j=>{
     const id=clean(j.id,256), valid=/^[A-Za-z0-9_.-]{1,80}$/.test(id)&&id===j.id&&counts.get(j.id)===1;
-    const exhausted=j.enabled===false||(j.maxRuns>0&&n(j.runCount)>=n(j.maxRuns));
-    const status=j.stopRequested&&j.v2Run?"stopping":j.v2Run?"in-flight":exhausted?"stopped":j.paused?"paused":jobRunnable(j)?(!streamAvailable?"waiting-stream":reserved?"waiting-reservation":"runnable"):"stopped";
+    const state=sidebarJobState(j,availability);
+    const status=state==="reserved"?"in-flight":state;
     const actions=valid?(j.stopRequested&&j.v2Run?[]:["stop"]):[];
-    if(valid&&!j.v2Run&&!exhausted){
+    if(valid&&!j.v2Run&&state!=="stopped"){
       if(j.paused){if(streamAvailable)actions.unshift("resume");}else if(jobRunnable(j)){actions.unshift("pause");if(!reserved&&streamAvailable)actions.unshift("now");}
     }else if(valid&&j.v2Run&&!j.paused&&!j.stopRequested)actions.unshift("pause");
     const kind=clean(j.kind||"prompt",20);
-    return {id,kind:"job",title:clean(j.name||id),status,detail:clean(j.pauseReason||j.lastFailureReason||(kind==="prompt"?j.action:"")||""),meta:clean(kind+" · "+scheduleDescription(j)+" · "+describeScheduleState(j,now,{reserved,streamAvailable})+" · runs "+n(j.runCount)+" · failures "+n(j.failureCount)+(j.v2Run?" · persisted reservation: "+j.v2Run.status+(j.stopRequested?" · awaiting verified terminal event":""):reserved?" · session reserved":"")),current:n(j.runCount),total:n(j.maxRuns),actions};
+    return {id,kind:"job",title:clean(j.name||id),status,detail:clean(j.pauseReason||j.lastFailureReason||(kind==="prompt"?j.action:"")||""),meta:clean([kind,describeScheduleState(j,now,availability),"runs "+n(j.runCount),"failures "+n(j.failureCount),describeLastFinalization(j),scheduleDescription(j)].filter(Boolean).join(" · ")),current:n(j.runCount),total:n(j.maxRuns),actions};
   });
   // Include all persisted controls (including watch/limits) and live scheduler
   // availability, but not the wall-clock countdown.

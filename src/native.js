@@ -2005,7 +2005,7 @@ function formatOpenCode2LoopStatus(state, current = Date.now(), options = {}) {
     const schedule=describeScheduleState(job,current,availability);
     const flags = [
       isGoalJob(job) ? `goal:${goalStatusText(job)}` : undefined,
-      job.v2Run ? "admission-reserved" : job.paused ? "paused" : job.enabled === false || (job.maxRuns>0 && (job.runCount||0)>=job.maxRuns) ? "stopped" : "scheduled",
+      ({reserved:"admission-reserved",runnable:"scheduled"}[sidebarJobState(job,availability)] || sidebarJobState(job,availability)),
       Number(job.runNowRequestedAt || 0) > 0 ? "run-now" : undefined,
       job.safe ? "safe" : undefined,
       job.askNever ? "ask-never" : undefined,
@@ -2017,7 +2017,7 @@ function formatOpenCode2LoopStatus(state, current = Date.now(), options = {}) {
       job.lastChecklistError ? "checklist-error:" + job.lastChecklistError : undefined,
       !job.maxRuns && !job.maxRuntimeMs && !job.until && !job.stopFile && !job.untilChecklistComplete ? "unlimited" : undefined
     ].filter(Boolean).join(",");
-    return `${index + 1}. ${job.id}${job.name ? ` (${job.name})` : ""}: ${jobLabel(job)} | runs=${job.runCount || 0} | failures=${job.failureCount || 0} | ${schedule} | ${flags}`;
+    return `${index + 1}. ${job.id}${job.name ? ` (${job.name})` : ""}: ${jobLabel(job)} | runs=${job.runCount || 0} | failures=${job.failureCount || 0} | ${schedule} | ${flags}${describeLastFinalization(job) ? " | " + describeLastFinalization(job) : ""}`;
   }) : ["No active loop jobs."];
   return Object.freeze({
     jobs,
@@ -4470,9 +4470,9 @@ function humanDuration(ms) {
 }
 function sidebarJobState(job, availability) {
   if (job?.v2Run) return job.stopRequested ? "stopping" : "reserved"
-  if (job?.enabled === false || (Number(job?.maxRuns || 0) > 0 && Number(job?.runCount || 0) >= Number(job.maxRuns))) return "stopped"
+  // Check permanent scheduling exclusions before pause, including terminal goal jobs.
+  if (!jobRunnable(job?.paused ? { ...job, paused: false } : job)) return "stopped"
   if (job?.paused) return "paused"
-  if (!jobRunnable(job)) return "stopped"
   if (!availability.streamAvailable) return "waiting-stream"
   if (availability.reserved) return "waiting-reservation"
   return "runnable"
@@ -4503,6 +4503,12 @@ function describeScheduleState(job, current, availability) {
     return mode === "idle" ? "waiting for idle" : "due; waiting for idle";
   return `due in ${humanDuration(dueAt - current)}`;
 }
+function describeLastFinalization(job) {
+  if (typeof job?.lastFinalization !== "string") return ""
+  const value = truncate(job.lastFinalization.replace(/[\u0000-\u001f\u007f-\u009f]/g, " "), 60)
+  return value ? "last result: " + value : ""
+}
+
 function describeJob(job, current, availability) {
   const parts = [];
   parts.push(truncate(scheduleDescription(job), 90));
@@ -4515,6 +4521,8 @@ function describeJob(job, current, availability) {
   parts.push(describeScheduleState(job, current, availability));
   parts.push(`runs ${compactNumber(count(job?.runCount))}`);
   parts.push(`fail ${compactNumber(count(job?.failureCount))}`);
+  const result = describeLastFinalization(job);
+  if (result) parts.push(result);
   if (job?.safe)
     parts.push("safe");
   if (job?.askNever)
@@ -4526,8 +4534,7 @@ function describeJob(job, current, availability) {
 function formatLoopSidebar(state, current = Date.now(), options = {}) {
   const jobs = Array.isArray(state?.jobs) ? state.jobs.filter((job) => job && typeof job === "object") : [];
   if (!jobs.length)
-    return `OpenCode Loop
-No loop jobs`;
+    return "OpenCode Loop\nNo loop jobs" + (options.liveReserved ? "\nSession reservation active" : "") + (options.streamAvailable === false ? "\nScheduler unavailable" : "");
   const availability = {
     reserved: Boolean(options.liveReserved || jobs.some(job=>job.v2Run)),
     streamAvailable: options.streamAvailable !== false,
@@ -4540,6 +4547,7 @@ No loop jobs`;
   const paused = countState("paused")
   const stopped = countState("stopped")
   if (reserved) summary.push(`${reserved} reserved`)
+  else if (availability.reserved) summary.push("session reserved")
   if (waiting) summary.push(`${waiting} waiting`)
   if (paused) summary.push(`${paused} paused`)
   if (stopped) summary.push(`${stopped} stopped`)
@@ -4597,19 +4605,22 @@ function loopSnapshot(state,now,streamAvailable,liveReserved) {
   const counts=new Map();
   for(const j of jobs)counts.set(j.id,(counts.get(j.id)||0)+1);
   const reserved=Boolean(liveReserved||jobs.some(j=>j.v2Run));
-  const metrics=[{label:"Jobs",value:String(jobs.length)},{label:"Runnable",value:String(reserved||!streamAvailable?0:jobs.filter(jobRunnable).length)},{label:"Paused",value:String(jobs.filter(j=>j.paused).length)},{label:"Reservations",value:String(jobs.filter(j=>j.v2Run).length)},{label:"Runs",value:String(jobs.reduce((a,j)=>a+n(j.runCount),0))},{label:"Failures",value:String(jobs.reduce((a,j)=>a+n(j.failureCount),0))}];
+  const availability={reserved,streamAvailable};
+  const states=jobs.map(job=>sidebarJobState(job,availability));
+  const countState=(...wanted)=>states.filter(state=>wanted.includes(state)).length;
+  const metrics=[{label:"Jobs",value:String(jobs.length)},{label:"Runnable",value:String(countState("runnable"))},{label:"Paused",value:String(countState("paused"))},{label:"Reservations",value:String(countState("reserved","stopping"))},{label:"Waiting",value:String(countState("waiting-stream","waiting-reservation"))},{label:"Stopped",value:String(countState("stopped"))},{label:"Runs",value:String(jobs.reduce((a,j)=>a+n(j.runCount),0))},{label:"Failures",value:String(jobs.reduce((a,j)=>a+n(j.failureCount),0))}];
   metrics.push({label:"Scheduler",value:streamAvailable?"Connected":"Unavailable"});
   if(jobs.length>80)metrics.push({label:"More jobs",value:String(jobs.length-80)});
   const items=jobs.slice(0,80).map(j=>{
     const id=clean(j.id,256), valid=/^[A-Za-z0-9_.-]{1,80}$/.test(id)&&id===j.id&&counts.get(j.id)===1;
-    const exhausted=j.enabled===false||(j.maxRuns>0&&n(j.runCount)>=n(j.maxRuns));
-    const status=j.stopRequested&&j.v2Run?"stopping":j.v2Run?"in-flight":exhausted?"stopped":j.paused?"paused":jobRunnable(j)?(!streamAvailable?"waiting-stream":reserved?"waiting-reservation":"runnable"):"stopped";
+    const state=sidebarJobState(j,availability);
+    const status=state==="reserved"?"in-flight":state;
     const actions=valid?(j.stopRequested&&j.v2Run?[]:["stop"]):[];
-    if(valid&&!j.v2Run&&!exhausted){
+    if(valid&&!j.v2Run&&state!=="stopped"){
       if(j.paused){if(streamAvailable)actions.unshift("resume");}else if(jobRunnable(j)){actions.unshift("pause");if(!reserved&&streamAvailable)actions.unshift("now");}
     }else if(valid&&j.v2Run&&!j.paused&&!j.stopRequested)actions.unshift("pause");
     const kind=clean(j.kind||"prompt",20);
-    return {id,kind:"job",title:clean(j.name||id),status,detail:clean(j.pauseReason||j.lastFailureReason||(kind==="prompt"?j.action:"")||""),meta:clean(kind+" · "+scheduleDescription(j)+" · "+describeScheduleState(j,now,{reserved,streamAvailable})+" · runs "+n(j.runCount)+" · failures "+n(j.failureCount)+(j.v2Run?" · persisted reservation: "+j.v2Run.status+(j.stopRequested?" · awaiting verified terminal event":""):reserved?" · session reserved":"")),current:n(j.runCount),total:n(j.maxRuns),actions};
+    return {id,kind:"job",title:clean(j.name||id),status,detail:clean(j.pauseReason||j.lastFailureReason||(kind==="prompt"?j.action:"")||""),meta:clean([kind,describeScheduleState(j,now,availability),"runs "+n(j.runCount),"failures "+n(j.failureCount),describeLastFinalization(j),scheduleDescription(j)].filter(Boolean).join(" · ")),current:n(j.runCount),total:n(j.maxRuns),actions};
   });
   // Include all persisted controls (including watch/limits) and live scheduler
   // availability, but not the wall-clock countdown.

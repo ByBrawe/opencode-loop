@@ -1,4 +1,4 @@
-import { describeScheduleState } from "../tui/format.js"
+import { describeScheduleState, sidebarJobState, describeLastFinalization } from "../tui/format.js"
 import { goalStatusText, isGoalJob, jobLabel } from "../core/jobs.js"
 
 export function formatOpenCode2LoopStatus(state, current = Date.now(), options = {}) {
@@ -9,7 +9,7 @@ export function formatOpenCode2LoopStatus(state, current = Date.now(), options =
         const schedule=describeScheduleState(job,current,availability);
         const flags = [
           isGoalJob(job) ? `goal:${goalStatusText(job)}` : undefined,
-          job.v2Run ? "admission-reserved" : job.paused ? "paused" : job.enabled === false || (job.maxRuns>0 && (job.runCount||0)>=job.maxRuns) ? "stopped" : "scheduled",
+          ({reserved:"admission-reserved",runnable:"scheduled"}[sidebarJobState(job,availability)] || sidebarJobState(job,availability)),
           Number(job.runNowRequestedAt || 0) > 0 ? "run-now" : undefined,
           job.safe ? "safe" : undefined,
           job.askNever ? "ask-never" : undefined,
@@ -21,7 +21,7 @@ export function formatOpenCode2LoopStatus(state, current = Date.now(), options =
           job.lastChecklistError ? "checklist-error:" + job.lastChecklistError : undefined,
           !job.maxRuns && !job.maxRuntimeMs && !job.until && !job.stopFile && !job.untilChecklistComplete ? "unlimited" : undefined,
         ].filter(Boolean).join(",")
-        return `${index + 1}. ${job.id}${job.name ? ` (${job.name})` : ""}: ${jobLabel(job)} | runs=${job.runCount || 0} | failures=${job.failureCount || 0} | ${schedule} | ${flags}`
+        return `${index + 1}. ${job.id}${job.name ? ` (${job.name})` : ""}: ${jobLabel(job)} | runs=${job.runCount || 0} | failures=${job.failureCount || 0} | ${schedule} | ${flags}${describeLastFinalization(job) ? " | " + describeLastFinalization(job) : ""}`
       })
     : ["No active loop jobs."]
 
