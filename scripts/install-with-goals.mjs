@@ -50,7 +50,7 @@ function runLoopInstaller() {
 
 function statusCode(result) {
   if (Number.isInteger(result?.status)) return result.status
-  return result?.error ? 1 : 0
+  return 1
 }
 
 function printLoopHelp() {
@@ -80,6 +80,11 @@ async function main() {
   const loopResult = runLoopInstaller()
   if (loopResult.error) {
     console.error(`OpenCode Loop installer failed to start: ${loopResult.error.message}`)
+    process.exitCode = 1
+    return
+  }
+  if (loopResult.signal) {
+    console.error(`OpenCode Loop installer was terminated by ${loopResult.signal}; installation not confirmed.`)
     process.exitCode = 1
     return
   }
