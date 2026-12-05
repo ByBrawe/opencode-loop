@@ -99,7 +99,7 @@ export function createNativeJobPolicy(options = {}) {
       if (result.code !== 0) {
         delete job.lastVerifyChecklistDigest
         job.failureCount = (job.failureCount || 0) + 1
-        if (result.blocked || job.pauseOnVerifyFail || (job.maxFailures > 0 && job.failureCount >= job.maxFailures)) pause(job, "verification-failed")
+        if (result.blocked || result.timedOut || result.outputTruncated || job.pauseOnVerifyFail || (job.maxFailures > 0 && job.failureCount >= job.maxFailures)) pause(job, "verification-failed")
         return "verification-failed";
       }
       job.failureCount = 0
