@@ -20,6 +20,11 @@ async function readCompanionWithDeadline(request) {
 }
 
 export async function nativeGoalReservesSession(directory, sessionID) {
+  try { return await readCompanionWithDeadline(() => readGoalShardReservation(directory, sessionID)); }
+  catch { return true; }
+}
+
+async function readGoalShardReservation(directory, sessionID) {
   const shard = createHash("sha256").update(sessionID).digest("hex").slice(0, 32)
   const root = path.resolve(directory)
   const parts = [".opencode", "goals", `${shard}.json`]
@@ -31,7 +36,7 @@ export async function nativeGoalReservesSession(directory, sessionID) {
       if (info.isSymbolicLink() || (index < 2 ? !info.isDirectory() : !info.isFile() || info.size > 8_000_000)) return true
     }
     const goal = JSON.parse(await readFile(file, "utf8"))
-    if (goal?.schemaVersion !== 1 || goal?.sessionID !== sessionID || typeof goal?.id !== "string") return true
+    if (goal?.schemaVersion !== 1 || goal?.sessionID !== sessionID || (typeof goal?.id !== "string" || !goal.id.trim())) return true
     return !["completed", "cleared"].includes(goal.status)
   } catch (error) {
     return error?.code !== "ENOENT"
@@ -83,7 +88,8 @@ export async function nativeOpenCodeGoalReservesSession(ctx, sessionID) {
   try {
     const goal = await readCompanionWithDeadline(signal => ctx.rpc(nativeGoalRPC).get({ sessionID }, { signal }))
     if (goal === null) return false
-    if (!goal || typeof goal !== "object" || Array.isArray(goal)) return true
+    if (!goal || typeof goal !== "object" || Array.isArray(goal) ||
+        (goal.sessionID !== undefined && goal.sessionID !== sessionID)) return true
     // Paused Goals still reserve the session; only an explicit completion
     // releases it to Loop. An unknown state must never authorize takeover.
     return goal.status !== "complete"
@@ -99,7 +105,9 @@ export async function nativeOpenCodeGoalReservesSession(ctx, sessionID) {
     try {
       const response = await readCompanionWithDeadline(() => ctx.plugin.list())
       const plugins = Array.isArray(response) ? response : response?.data
-      if (!Array.isArray(plugins)) return true
+      if (response?.error || response?.data?.error || !Array.isArray(plugins) ||
+        plugins.some(plugin => !plugin || typeof plugin !== "object" || Array.isArray(plugin) ||
+          (typeof plugin.id !== "string" && typeof plugin.source?.target !== "string"))) return true
       return plugins.some((plugin) => plugin?.id === "opencode.goal")
     } catch {
       return true
@@ -111,12 +119,14 @@ export async function byBraweGoalPluginInstalled(ctx) {
   // A partial 2.4+ inventory cannot prove the separate Goal is uninstalled.
   // Keep the filesystem reservation if a live shard exists. Older hosts
   // retain their inventory-based orphan cleanup behavior.
-  if (usesAsyncPluginCatalog(ctx?.app?.version)) return true
+  if (!/(?:^|[^0-9])[0-9]+\.[0-9]+\.[0-9]+(?:$|[^0-9])/.test(String(ctx?.app?.version || "")) || usesAsyncPluginCatalog(ctx?.app?.version)) return true
   if (typeof ctx?.plugin?.list !== "function") return true
   try {
     const response = await readCompanionWithDeadline(() => ctx.plugin.list())
     const plugins = Array.isArray(response) ? response : response?.data
-    if (!Array.isArray(plugins)) return true
+    if (response?.error || response?.data?.error || !Array.isArray(plugins) ||
+        plugins.some(plugin => !plugin || typeof plugin !== "object" || Array.isArray(plugin) ||
+          (typeof plugin.id !== "string" && typeof plugin.source?.target !== "string"))) return true
     return plugins.some((plugin) =>
       plugin?.id === "@bybrawe/opencode-goal" ||
       plugin?.source?.target === "@bybrawe/opencode-goal" ||

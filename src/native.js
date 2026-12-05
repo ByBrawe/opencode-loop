@@ -1610,6 +1610,11 @@ async function readCompanionWithDeadline(request) {
   }
 }
 async function nativeGoalReservesSession(directory, sessionID) {
+  try { return await readCompanionWithDeadline(() => readGoalShardReservation(directory, sessionID)); }
+  catch { return true; }
+}
+
+async function readGoalShardReservation(directory, sessionID) {
   const shard = createHash("sha256").update(sessionID).digest("hex").slice(0, 32);
   const root = path2.resolve(directory);
   const parts = [".opencode", "goals", `${shard}.json`];
@@ -1622,7 +1627,7 @@ async function nativeGoalReservesSession(directory, sessionID) {
         return true;
     }
     const goal = JSON.parse(await readFile(file, "utf8"));
-    if (goal?.schemaVersion !== 1 || goal?.sessionID !== sessionID || typeof goal?.id !== "string")
+    if (goal?.schemaVersion !== 1 || goal?.sessionID !== sessionID || (typeof goal?.id !== "string" || !goal.id.trim()))
       return true;
     return !["completed", "cleared"].includes(goal.status);
   } catch (error) {
@@ -1669,7 +1674,8 @@ async function nativeOpenCodeGoalReservesSession(ctx, sessionID) {
     const goal = await readCompanionWithDeadline(signal => ctx.rpc(nativeGoalRPC).get({ sessionID }, { signal }));
     if (goal === null)
       return false;
-    if (!goal || typeof goal !== "object" || Array.isArray(goal))
+    if (!goal || typeof goal !== "object" || Array.isArray(goal) ||
+        (goal.sessionID !== undefined && goal.sessionID !== sessionID))
       return true;
     return goal.status !== "complete";
   } catch (error) {
@@ -1683,7 +1689,9 @@ async function nativeOpenCodeGoalReservesSession(ctx, sessionID) {
     try {
       const response = await readCompanionWithDeadline(() => ctx.plugin.list());
       const plugins = Array.isArray(response) ? response : response?.data;
-      if (!Array.isArray(plugins))
+      if (response?.error || response?.data?.error || !Array.isArray(plugins) ||
+        plugins.some(plugin => !plugin || typeof plugin !== "object" || Array.isArray(plugin) ||
+          (typeof plugin.id !== "string" && typeof plugin.source?.target !== "string")))
         return true;
       return plugins.some((plugin) => plugin?.id === "opencode.goal");
     } catch {
@@ -1692,14 +1700,16 @@ async function nativeOpenCodeGoalReservesSession(ctx, sessionID) {
   }
 }
 async function byBraweGoalPluginInstalled(ctx) {
-  if (usesAsyncPluginCatalog(ctx?.app?.version))
+  if (!/(?:^|[^0-9])[0-9]+\.[0-9]+\.[0-9]+(?:$|[^0-9])/.test(String(ctx?.app?.version || "")) || usesAsyncPluginCatalog(ctx?.app?.version))
     return true;
   if (typeof ctx?.plugin?.list !== "function")
     return true;
   try {
     const response = await readCompanionWithDeadline(() => ctx.plugin.list());
     const plugins = Array.isArray(response) ? response : response?.data;
-    if (!Array.isArray(plugins))
+    if (response?.error || response?.data?.error || !Array.isArray(plugins) ||
+        plugins.some(plugin => !plugin || typeof plugin !== "object" || Array.isArray(plugin) ||
+          (typeof plugin.id !== "string" && typeof plugin.source?.target !== "string")))
       return true;
     return plugins.some((plugin) => plugin?.id === "@bybrawe/opencode-goal" || plugin?.source?.target === "@bybrawe/opencode-goal" || String(plugin?.source?.target || "").startsWith("@bybrawe/opencode-goal@"));
   } catch {
