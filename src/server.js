@@ -2630,15 +2630,15 @@ function createNativeLoopRuntime(options = {}) {
 
   async function cancelPending(scope, state) {
     const run = scope.active;
-    if (!run || run.delivered || !["prompt","command"].includes(run.kind) ||
+    if (eventStreamLost || !run || run.delivered || !["prompt","command"].includes(run.kind) ||
         !run.inboxID || typeof options.cancel !== "function") return false;
     const fresh = await read(scope);
     const job = fresh.jobs.find(entry=>entry.id===run.jobID);
-    if (!current(scope) || scope.active!==run || run.delivered || job?.v2Run?.id!==run.id) return false;
+    if (eventStreamLost || !current(scope) || scope.active!==run || run.delivered || job?.v2Run?.id!==run.id || job.v2Run.delivered===true) return false;
     let cancelled = false;
     try {
       cancelled = (await awaitNativeLoopAdmission(() => {
-        if (!current(scope) || scope.active!==run || run.delivered) return false;
+        if (eventStreamLost || !current(scope) || scope.active!==run || run.delivered) return false;
         return options.cancel({sessionID:scope.sessionID,inboxID:run.inboxID});
       },10000)) === true;
     } catch (error) { report(error); }
@@ -2819,14 +2819,22 @@ function createNativeLoopRuntime(options = {}) {
       if (kind === "prompt") request.text = `${PREFIX}\n\n${await policy.buildPrompt(scope.directory, job)}`;
       if (!isCurrent()) return result({ reason: "foreground-or-compaction" });
       policy.pause(job, "dry-run");
-      await save(scope, state);
+      if (!isCurrent() || !await writeState(scope.directory,scope.sessionID,state,{expectedJobs:[job.id]})) {
+          await schedule(scope);
+          return result({reason:"pre-dispatch-state-conflict"});
+        }
+        await schedule(scope);
       return result({ dryRun: true, request });
     }
     if (kind === "shell" && job.safe) {
       await Promise.resolve().then(() => init_job_workspace());
       if (dangerousShell(request.command)) {
         policy.pause(job, "unsafe-shell", true);
-        await save(scope, state);
+        if (!isCurrent() || !await writeState(scope.directory,scope.sessionID,state,{expectedJobs:[job.id]})) {
+          await schedule(scope);
+          return result({reason:"pre-dispatch-state-conflict"});
+        }
+        await schedule(scope);
         return result({ reason: "unsafe-shell" });
       }
     }
@@ -3093,7 +3101,15 @@ function createNativeLoopRuntime(options = {}) {
       return result({ reason: "goal-owns-session" });
     }
     delete scope.goalRetryDelay;
-    for (const job of state.jobs || []) {
+    // Rotate eligible jobs, retaining stored list order for selectors.
+    const candidates=[...(state.jobs||[])].sort((a,b)=>{
+      const ar=Number(a.runNowRequestedAt)||0,br=Number(b.runNowRequestedAt)||0;
+      if (Boolean(ar)!==Boolean(br)) return ar?-1:1;
+      if (ar&&br&&ar!==br) return ar-br;
+      return (Number(a.lastRunAt)||0)-(Number(b.lastRunAt)||0) ||
+        (Number(a.runCount)||0)-(Number(b.runCount)||0);
+    });
+    for (const job of candidates) {
       if (!eligible(job))
         continue;
       if (blocked(job).length)
@@ -3204,7 +3220,7 @@ function createNativeLoopRuntime(options = {}) {
     for (const [index, job] of (state.jobs || []).entries()) {
       if (!selectedIDs.has(job.id)) continue;
       // Reject jobs which cannot run without a new user-defined budget/limit.
-      if (["loop-now", "loop-resume"].includes(event.name) && (job.v2Run || job.enabled === false || (job.maxRuns > 0 && (job.runCount || 0) >= job.maxRuns))) continue;
+      if (["loop-now", "loop-resume"].includes(event.name) && (job.v2Run || job.enabled === false || (job.maxRuns > 0 && (job.runCount || 0) >= job.maxRuns) || blocked(job).length)) continue;
       count++;
       touchedIDs.add(job.id);
       if (["loop-pause", "loop-stop", "loop-remove", "loop-clear"].includes(event.name)) {
@@ -3219,7 +3235,7 @@ function createNativeLoopRuntime(options = {}) {
           job.runNowRequestedAt = Math.max(1, now());
       }
     }
-    if (!count) return result({ accepted: false, error: selectedIDs.size ? "Selected jobs are disabled, at their run limit, or have unresolved admissions; review them before resuming." : "No matching Loop jobs." });
+    if (!count) return result({ accepted: false, error: selectedIDs.size ? "Selected jobs are disabled, unsupported by this host, at their run limit, or have unresolved admissions; review them before resuming." : "No matching Loop jobs." });
     if (stopping) {
       state.jobs=state.jobs.filter(job=>!touchedIDs.has(job.id)||scope.active?.jobID===job.id||job.v2Run);
     }
