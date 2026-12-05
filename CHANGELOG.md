@@ -6,6 +6,7 @@
 - Accept optional OpenTUI 0.8.x and 0.9.x alongside 0.5.14–0.7.x; synchronize the lockfile's root peer metadata. The pinned SDK baseline is unchanged pending real-host verification. OpenTUI 0.9.4 is the OpenCode 2.4.1 renderer target, not yet a proven runtime.
 - Treat OpenCode 2.4+ partial plugin catalogs as uncertain: a missing built-in Goal RPC cannot authorize Loop admission, and a possibly loaded dedicated Goal's unfinished state remains reserved. Successful native Goal absence/completion still releases that guard. This is deliberately conservative when a Goal is disabled or uninstalled and stale state remains.
 - Remove the obsolete YAML-dependent release assertions and Actions polling, preserving offline immutable-source checks. Document manual releases only; no CI workflow is restored.
+- Clarify standalone installation, built-in Goal versus GoalX ownership, released checklist stopping, V1-only recovery behavior and real-platform evidence gaps. Remove obsolete combined-install and active-CI guidance.
 - Published npm 0.6.10 remains unchanged; source changes require a new, locally verified release.
 
 ## 0.6.10 — 2026-10-30

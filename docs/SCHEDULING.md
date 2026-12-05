@@ -44,7 +44,7 @@ Short continuation prompts such as `continue`, `keep going`, and `devam et` rece
 
 **Plain `/loop devam et` is intentionally infinite.** A model saying "done" does not silently change that contract.
 
-`--progress-file TASK.md` is **context only**, even if it contains Markdown checkboxes. Marking all `- [ ]` lines as `- [x]` does not implicitly stop an idle job. The [Reddit checklist report](https://www.reddit.com/r/opencode/comments/1vzchjo/i_need_help_with_opencode/) is tracked in [#174](https://github.com/ByBrawe/opencode-loop/issues/174); opt-in checklist-completion stopping is **not implemented/published yet**. For unattended jobs, configure `--until`, `--stop-file`, `--max-runs` or `--max-runtime`. Asking the model to type `/loop-clear` in its chat response does not invoke the host command; use a real native `/loop-stop` or `/loop-clear` command. See [#175](https://github.com/ByBrawe/opencode-loop/issues/175).
+`--progress-file TASK.md` is **context only**, even if it contains Markdown checkboxes. Marking all `- [ ]` lines as `- [x]` does not implicitly stop an idle job. The [Reddit checklist report](https://www.reddit.com/r/opencode/comments/1vzchjo/i_need_help_with_opencode/) is tracked in [#174](https://github.com/ByBrawe/opencode-loop/issues/174); opt-in checklist-completion stopping was introduced in **0.6.9** and is included in 0.6.10; use `--until-checklist-complete` explicitly. For unattended jobs, configure `--until`, `--stop-file`, `--max-runs` or `--max-runtime`. Asking the model to type `/loop-clear` in its chat response does not invoke the host command; use a real native `/loop-stop` or `/loop-clear` command. See [#175](https://github.com/ByBrawe/opencode-loop/issues/175).
 
 If you explicitly want **continue until the project is actually done**, say so:
 
@@ -52,14 +52,14 @@ If you explicitly want **continue until the project is actually done**, say so:
 /loop devam et bitene kadar devam tamamen projeyi bitir
 ```
 
-Completion-bounded idle loops add two safeguards:
+In the legacy V1 continuation path, the natural-language completion heuristic adds two safeguards:
 
 - before declaring terminal completion, the agent is instructed to perform a fresh verification pass;
 - Loop auto-pauses only after **two consecutive current assistant turns** both say the project/work is complete **and** that no work remains. A reply that names a next/remaining task resets the terminal signal.
 
 This avoids post-completion spam without weakening the deliberately infinite `/loop devam et` form.
 
-Plain continuation also has one fail-safe for a different terminal condition: if two consecutive current assistant turns explicitly report that autonomous work is waiting for user approval, access, credentials, or another user action, Loop pauses instead of polling the same external dependency forever. A reply that names concrete autonomous next work clears that waiting-user streak. Resume explicitly after supplying the required user-side action.
+In V1, plain continuation also has one fail-safe for a different terminal condition: if two consecutive current assistant turns explicitly report that autonomous work is waiting for user approval, access, credentials, or another user action, Loop pauses instead of polling the same external dependency forever. A reply that names concrete autonomous next work clears that waiting-user streak. Resume explicitly after supplying the required user-side action.
 
 For a real project, a stronger version is:
 
@@ -165,6 +165,8 @@ Before dispatching a Loop-owned turn, the runtime checks:
 If any of those checks fail, the job remains due and Loop retries later.
 
 ## Network/provider outage recovery
+
+The retry/refund/watchdog details below describe the legacy V1 path. Native V2 uses host-owned inbox and execution boundaries; uncertain admission retains its reservation and pauses for inspection rather than replaying the operation.
 
 A provider/network outage is different from an ordinary stale `busy` acknowledgement.
 
@@ -282,29 +284,11 @@ This makes an old enabled job visible instead of looking like the current sessio
 
 For work that must keep running after the TUI/session closes, use `opencode-loopd`; the normal plugin scheduler is intentionally session-bound.
 
-## Dedicated `/goal` coexistence
+## Goal coexistence
 
-Loop and OpenCode Goals can be installed together, but they should not both own autonomous continuation of the same session.
+OpenCode 2.2.1+ has built-in `/goal`; ByBrawe Goal 1.3.50 separately registers `/goalx`. Neither is a Loop installation dependency.
 
-If dedicated `/goal` is currently `active`, Loop blocks a new prompt-producing `/loop` job in that same session by default:
-
-```text
-Prompt loop not added: dedicated /goal already owns continuation in this session.
-```
-
-Recommended choices:
-
-- let `/goal` own autonomous continuation and use Loop only in another session;
-- pause/finish the Goal before starting a prompt Loop;
-- use scheduled shell/command work only when you understand possible file/verification races.
-
-An explicit escape hatch exists for advanced use:
-
-```text
-/loop --allow-goal-overlap continue
-```
-
-Use that only when duplicate autonomous turn ownership is intentional.
+Use separate sessions for concurrent autonomous workflows. V2 checks the native Goal RPC and dedicated Goal reservation before starting work; unavailable ownership fails closed. Pausing a Goal does not necessarily release its reservation. The V1-only `--allow-goal-overlap` escape hatch is rejected by native V2. Use the actual host-native control commands of the owning workflow; never rely on assistant text as a control invocation.
 
 ## Recommended “understand this project and keep going” workflow
 
@@ -336,17 +320,17 @@ If the desired contract is to stop when the project is demonstrably complete, ma
 
 ## Opt-in checklist completion guard (0.6.9)
 
-The native V2 code under development adds `--until-checklist-complete` when `--progress-file` names the user-owned project Markdown checklist:
+Native Loop 0.6.9 and later provide `--until-checklist-complete` when `--progress-file` names the user-owned project Markdown checklist:
 
 ```text
 /loop --progress-file TASK.md --until-checklist-complete --verify "npm test" finish remaining tasks
 ```
 
-`--progress-file` **alone** is not a completion condition, and ordinary idle loops remain intentionally unlimited. With the opt-in flag, the host checks real Markdown task boxes on safe idle/admission boundaries, ignoring quoted and code-fenced examples. At least one task must exist, and every task must be `[x]`/`[X]`. If `--verify` is configured, a successful host-observed verification must also exist. Missing, unsafe, unreadable, control-plane or oversized files pause instead of claiming success. See [#174](https://github.com/ByBrawe/opencode-loop/issues/174).
+`--progress-file` **alone** is not a completion condition, and ordinary idle loops remain intentionally unlimited. With the opt-in flag, the host checks real Markdown task boxes on safe idle/admission boundaries, ignoring quoted and code-fenced examples. At least one task must exist, and every task must be `[x]`/`[X]`. If `--verify` is configured, a successful host-observed verification must match the current checklist content digest. Missing, unsafe, unreadable, control-plane or oversized files pause instead of claiming success. See [#174](https://github.com/ByBrawe/opencode-loop/issues/174).
 
 Users can stop any job directly with `/loop-stop` or `/loop-clear`. An assistant simply printing those strings in chat does **not** execute the host-native slash command; see [#175](https://github.com/ByBrawe/opencode-loop/issues/175).
 
-This feature is **not in npm 0.6.8**. It ships with the verified **0.6.9** release; check the npm registry for 0.6.9 availability before relying on it.
+This feature is **not in npm 0.6.8**. The documented 0.6.10 release includes it; unreleased main hardening requires separate verification.
 
 ## Stopping and limits
 

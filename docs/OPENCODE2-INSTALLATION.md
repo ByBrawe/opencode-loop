@@ -1,102 +1,52 @@
 # Native OpenCode 2 installation and CLI migration
 
-This documents the native OpenCode 2 installation contract. Loop 0.6.8 uses
-package registration for the default V2 install so runtime dependencies resolve
-from the published package instead of from a loose global plugin copy.
+This guide describes Loop 0.6.10 and the unreleased main branch. The current source targets native OpenCode 2 with SDK 2.0.22 or 2.4.4; the newer runtime and experimental Desktop GUI still need real-host verification. The 0.6.10 npm package is not updated by changes to main.
 
-## Recommended OpenCode 2 installation
-
-For new OpenCode 2 setups, install both packages independently:
+## Install, update, and remove Loop independently
 
 ```bash
+npx -y @bybrawe/opencode-loop@0.6.10
+# Update to the published registry version when intended:
 npx -y @bybrawe/opencode-loop@latest
-npx -y @bybrawe/opencode-goal@latest
+# Remove Loop registration without deleting project Loop history:
+npx -y @bybrawe/opencode-loop@latest --uninstall
 ```
 
-This is the recommended setup. Loop installation and updates do not install, detect,
-refresh, migrate, or modify the dedicated `@bybrawe/opencode-goal` package; Goal
-is installed and updated by its own installer. Loop's older experimental
-`/loop-goal*` command files are omitted by default.
+The default installer registers the exact package version in native plural `plugins`. For example, an otherwise empty native config can contain:
 
-The packages remain complementary but independently installable:
-
-- **OpenCode Loop** owns `/loop`, scheduling, repeated prompts/commands/shell work,
-  and `opencode-loopd`.
-- **OpenCode Goal** owns `/goal`, durable objective state, evidence, verification,
-  restart recovery, and semantic completion.
-
-For compatibility/convenience only, Loop can still explicitly install/update both with:
-
-```bash
-npx -y @bybrawe/opencode-loop@latest --with-goals
+```json
+{
+  "plugins": ["@bybrawe/opencode-loop@0.6.10"]
+}
 ```
 
-To explicitly restore Loop's legacy experimental Goal command surface:
+This is an example of a single registration, **not a replacement for your existing configuration**. The installer preserves unrelated entries and supported object options. Use `--legacy-v1` explicitly for a V1 installation.
 
-```bash
-npx -y @bybrawe/opencode-loop@latest --with-loop-goals
-```
+Loop never installs, updates, or removes the Goal package. The old `--with-goals` and `--with-loop-goals` options were removed in 0.6.10; supplying them fails before changing config. `--loop-only` and `--without-loop-goals` remain compatibility aliases. Only known Loop-owned legacy command files are cleaned up; custom files and existing Goal history remain intact.
 
-That legacy surface is retained only for compatibility and is not recommended for
-new setups. `--loop-only` is an explicit alias for the default Loop-only behavior;
-`--without-loop-goals` is an explicit alias for the default clean command surface.
-
-After installation, fully restart OpenCode and verify Loop with:
+After changing registration, fully restart the relevant OpenCode host and use actual native user commands:
 
 ```text
 /loop-help
 /loop-doctor
+/loop-status
 ```
 
-If Goal is installed too, also verify:
+A TUI success is not proof of Desktop slash suggestions. For Windows Desktop, compare the **actual connected backend and selected project** with the terminal host using the [read-only diagnostic guide](OPENCODE2-DESKTOP-WINDOWS.md). Do not add shadow Markdown commands as a substitute for native registration.
 
-```text
-/goal status
+## Optional Goal workflows
+
+OpenCode 2.2.1+ provides the host's own native `/goal`. No additional package is required for that workflow.
+
+For the separate ByBrawe Goal extension, install/update independently with its own installer:
+
+```bash
+npx -y @bybrawe/opencode-goal@1.3.50
 ```
 
-If Windows Desktop cannot find `/loop` and `/goal` while terminal TUI can, use the [Windows Desktop command-registry diagnostic guide](OPENCODE2-DESKTOP-WINDOWS.md) before reinstalling plugins or adding legacy command files.
+Its native command is `/goalx` (not the host's `/goal`). Refer to the [Goal installation guide](https://github.com/ByBrawe/opencode-goal/blob/main/docs/OPENCODE2-INSTALLATION.md) for its own configuration and explicit legacy mode.
 
-## Goal installer
-
-Installation defaults to the native `plugins` configuration and the plugin's
-native `/goal` command. No OpenCode executable is launched to guess a dialect
-from PATH. This also works before the host has been installed.
-
-- `opencode-goal --native-v2` explicitly selects V2.
-- `opencode-goal --legacy-v1` explicitly selects the V1 configuration and its
-  managed `commands/goal.md` bridge.
-- An explicit mode wins over `OPENCODE_GOAL_HOST_VERSION`. The environment
-  variable remains an explicit target-dialect hint for older companion
-  installers; it is not evidence of an installed host version. Invalid or
-  unsupported values fail before install/update writes.
-- Help, version, uninstall and invalid-option handling do not probe the host.
-
-Updating a Goal package pin preserves native object options, including `false`,
-nested values and additional registration fields. Conflicting object
-registrations are rejected rather than silently selecting one. Multi-config
-updates stage every candidate before changing the originals. Explicit uninstall
-can still remove conflicting registrations without choosing their options.
-User-owned `goal.md` remains unchanged in native mode. The V1
-`[package, options]` tuple is converted to `{ package, options }` for V2 in
-both installers; an explicit V1 update preserves the tuple. Malformed owned
-tuples and conflicting duplicate options fail before writes. Unrelated
-plugin registrations are not converted.
-
-## Optional combined installation
-
-Combined installation is strictly opt-in. With `--with-goals`, Loop supplies its
-chosen dialect to the Goal companion, including when an older Goal package is still
-the published latest version. A native Loop install cannot accidentally select a
-V1 Goal bridge because an old binary appears first on PATH.
-`--legacy-v1 --with-goals` selects V1 for both installers.
-
-Without `--with-goals`, the Loop installer performs no Goal companion network work
-and does not update an already-installed Goal package.
-
-Loop omits packaged/recognized legacy `/loop-goal*` bridge files by default.
-`--with-loop-goals` explicitly restores them for compatibility; cleanup never
-removes arbitrary user-authored files with the same names. Loop uninstall leaves
-the dedicated Goal plugin and project Goal state intact.
+Use different sessions for autonomous Goal and Loop work. In V2, unfinished/paused Goal ownership can reserve a session; Loop refuses to override that reservation. A temporarily unavailable built-in RPC or partial 2.4+ plugin catalog is not proof that a Goal is absent. Stop/finish the owning workflow and inspect its state before starting another one. The built-in RPC, separately installed Goal shard and cooperative lease have different guarantees; do not assume atomicity with all host workflows.
 
 ## Native Loop package installation
 
@@ -140,32 +90,11 @@ before restarting the daemon. Legacy retry behavior stays on the explicit V1
 path. Pulse-check never dispatches work; unavailable CLI telemetry is reported
 and it can fall back to persisted Goal timestamps.
 
-## Regression coverage
+## Verification and release scope
 
-Goal's `test/installer-native-mode.test.mjs` covers default/explicit modes,
-invalid targets, option preservation, custom commands and conflicting
-multi-config updates. Loop's `scripts/native-cli-test.mjs` is included in the
-existing daemon test suite. The joint installer test executes both actual
-installers through a local npm test driver without network package resolution.
-The native CI adds an exact OpenCode 2.0.18 daemon canary with a deterministic
-local provider: two turns, one newly created and pinned native session.
+Historical native releases recorded CLI/server registration and packaging checks. Those results apply only to the versions and environments that were actually exercised. They are not evidence that current main or every Windows/macOS/WSL/remote Desktop host works.
 
-The real-host CLI canary and production tarball gates run in CI. Their job
-results, rather than the existence of the tests, establish compatibility.
-
-On Linux, `package:smoke` requires a genuine clean npm install of the generated
-tarball. On Windows, the test first attempts a clean offline npm install for
-**at most 30 seconds** (unless strict mode is enabled). If the npm cache lacks
-metadata **or the offline npm child itself times out**, it removes any partial
-consumer modules, extracts the **same** production tarball, and verifies its
-native entries against the pre-installed CI dependency tree. This is
-**not** reported as a successful clean Windows npm install. Unexpected install
-failures still fail the test. Set
-`OPENCODE_PACKAGE_SMOKE_REQUIRE_INSTALL=1` to require a Windows npm consumer
-install, keep the full subprocess timeout, and reject that fallback. The
-published consumer install remains a separate strict release gate. This
-prevents npm cache stalls from being mistaken for V2 runtime regressions
-without falsely claiming that Windows package installation passed.
+GitHub Actions workflows have been removed. Source maintenance does not publish npm packages. See the [platform evidence matrix](OPENCODE2-PLATFORM-MATRIX.md) for gaps and [manual release instructions](../RELEASING.md) for explicit, authorized verification and publication.
 
 ## Official references
 
@@ -199,5 +128,4 @@ cannot stall the daemon or silently append unrelated text to its prompt.
 Explicit V1 mode retains its inherited stdin behavior. Credentials still travel
 only through the environment. The uncertain-failure no-replay rule is unchanged.
 
-`native-cli-io-test.mjs` covers wrong caller PWD, an open parent pipe, and explicit
-V1 input compatibility; `native-cli-host-canary.mjs` covers the real 2.0.18 CLI.
+Historical regression coverage for these cases must not be extrapolated to newer host versions. No automatic CI run is implied.
