@@ -1,3 +1,4 @@
+import { hostname as loopOwnerHostname } from "node:os";
 import { createHash as goalLeaseHash } from "node:crypto";
 // @bun
 var __esm = (fn, res, err) => () => {
@@ -2434,17 +2435,26 @@ function createNativeLoopRuntime(options = {}) {
   async function pauseActive(scope, reason, failed = true) {
     clear(scope, "deadline");
     const run = scope.active;
-    if (!run) return result({ reason: "no-owned-run" });
-    const state = await read(scope);
-    for (const job of state.jobs || []) {
-      if (scope.active !== run || job.id !== run.jobID || job.v2Run?.id !== run.id) continue;
-      policy.pause(job, reason, failed);
+    if (!run) return result({reason:"no-owned-run"});
+    const expectedReservation={jobID:run.jobID,runID:run.id};
+    for (let attempt=0;attempt<3;attempt++) {
+      const state=await read(scope);
+      const job=state.jobs.find(entry=>entry.id===run.jobID);
+      if (!current(scope) || scope.active!==run || job?.v2Run?.id!==run.id) return result({reason:"pause-conflict"});
+      // A late timeout or host error cannot replace an explicit stop/pause
+      // or increment the failure counter a second time.
+      if (!job.paused && !job.stopRequested) {
+        policy.pause(job,reason,failed);
+        if (!await writeState(scope.directory,scope.sessionID,state,{expectedReservation})) continue;
+      }
+      await cancelPending(scope,state);
+      await note(scope,"paused",{jobID:run.jobID,reason});
+      return result({reason});
     }
-    await save(scope, state);
-    await cancelPending(scope, state);
-    await note(scope, "paused", { reason });
-    return result({ reason });
+    await note(scope,"pause-conflict",{jobID:run.jobID,runID:run.id});
+    return result({reason:"pause-conflict"});
   }
+
   // Refund only an admission charged by this run. A concurrent user edit
   // must not be overwritten by either the cancel RPC or its inbox event.
   function refundAdmission(job, run) {
@@ -2504,32 +2514,43 @@ function createNativeLoopRuntime(options = {}) {
   // A restart loses the in-memory run, not the durable admission. Only an
   // exact native prompt cancellation can settle that orphan here. An idle
   // event, a missing inbox item or elapsed time is not terminal evidence.
-  async function recoverCancelledPrompt(scope, event) {
-    if (event.nativeInboxEvent !== true || event.action !== "cancelled" ||
-        typeof event.inboxID !== "string" || !/^msg_loop_[0-9a-f]{32}$/.test(event.inboxID)) return undefined;
-    const allowed = () => current(scope) && !eventStreamLost && !scope.active && !scope.admissionPending;
+  async function recoverPersistedInboxEvent(scope,event) {
+    if (event.nativeInboxEvent!==true || !["delivered","cancelled"].includes(event.action) ||
+        typeof event.inboxID!=="string" || !/^msg_loop_[0-9a-f]{32}$/.test(event.inboxID)) return undefined;
+    const allowed=()=>current(scope)&&!eventStreamLost&&!scope.active&&!scope.admissionPending;
     if (!allowed()) return undefined;
-    for (let attempt=0; attempt<3; attempt++) {
-      const state = await read(scope);
+    for (let attempt=0;attempt<3;attempt++) {
+      const state=await read(scope);
       if (!allowed()) return undefined;
-      const matches = state.jobs.filter(job => job.v2Run?.id===event.inboxID &&
-        job.v2Run.inboxID===event.inboxID && job.v2Run.kind==="prompt" &&
-        job.v2Run.status==="admitted" && job.v2Run.delivered!==true);
+      const matches=state.jobs.filter(job=>{
+        const run=job.v2Run;
+        return run?.id===event.inboxID && run.kind==="prompt" &&
+          ((run.status==="admitted" && run.inboxID===event.inboxID) ||
+           (event.action==="delivered" && run.status==="admitting" && run.phase==="admitting" &&
+            (run.inboxID===undefined || run.inboxID===event.inboxID)));
+      });
       if (matches.length!==1) return undefined;
-      const job = matches[0];
-      const expectedReservation = {jobID:job.id,runID:job.v2Run.id};
-      // No reliable pre-admission counters survived older restarts. Keep
-      // accounting unchanged and require a deliberate resume, never replay.
-      if (!job.stopRequested) policy.pause(job,"recovered-inbox-cancelled");
-      delete job.v2Run;
-      if (job.stopRequested) state.jobs=state.jobs.filter(entry=>entry.id!==job.id);
+      const job=matches[0], run=job.v2Run;
+      const expectedReservation={jobID:job.id,runID:run.id};
+      if (event.action==="delivered") {
+        if (run.delivered===true) return result({reason:"delivery-already-recorded"});
+        job.v2Run={...run,delivered:true,inboxID:event.inboxID};
+        // Delivery does not confirm accounting or terminal execution.
+      } else {
+        if (run.delivered===true) return result({reason:"stale-inbox-cancellation"});
+        if (!job.paused && !job.stopRequested) policy.pause(job,"recovered-inbox-cancelled");
+        delete job.v2Run;
+        if (job.stopRequested) state.jobs=state.jobs.filter(entry=>entry.id!==job.id);
+      }
       if (!allowed()) return undefined;
       if (await writeState(scope.directory,scope.sessionID,state,{expectedReservation})) {
-        await note(scope,"recovered-inbox-cancelled",{jobID:job.id,inboxID:event.inboxID});
-        return result({reason:"recovered-inbox-cancelled"});
+        const reason=event.action==="delivered"?"recovered-inbox-delivered":"recovered-inbox-cancelled";
+        await note(scope,reason,{jobID:job.id,inboxID:event.inboxID});
+        if (event.action==="cancelled") await schedule(scope);
+        return result({reason});
       }
     }
-    return result({reason:"terminal-release-conflict"});
+    return result({reason:"inbox-recovery-conflict"});
   }
 
   // Record delivery on the same reservation so a later replayed cancellation
@@ -2571,7 +2592,7 @@ function createNativeLoopRuntime(options = {}) {
     return true;
   }
 
-  async function releaseOwnedTerminal(scope, run, update, stillValid = () => current(scope) && scope.active === run) {
+  async function releaseOwnedTerminal(scope, run, update, stillValid = () => !eventStreamLost && current(scope) && scope.active === run) {
     const expectedReservation = {jobID:run.jobID,runID:run.id};
     for (let attempt=0; attempt<3; attempt++) {
       if (!stillValid()) return false;
@@ -2615,6 +2636,7 @@ function createNativeLoopRuntime(options = {}) {
     const state = await read(scope);
     if (!settled()) return result({reason:"terminal-boundary-changed"});
     const job = state.jobs.find(entry=>entry.id===run.jobID);
+    let terminalReview=true;
     if (job?.v2Run?.id === run.id) {
       const expectedReservation = {jobID:run.jobID,runID:run.id};
       const baseline = JSON.stringify(job);
@@ -2657,18 +2679,21 @@ function createNativeLoopRuntime(options = {}) {
         // may no longer describe this job. Release without replaying hooks.
         run.finalizationStarted = true;
         committed = await releaseOwnedTerminal(scope, run, live => {
-          live.lastCompletedAt = now();
+          live.lastTerminalAt = now();
           delete live.lastVerifyChecklistDigest;
           if (!live.stopRequested && !live.paused) policy.pause(live,"finalization-changed");
         }, settled);
         if (!committed) return result({reason:"terminal-release-conflict"});
-      } else if (settled() && !job.stopRequested && (job.paused || job.enabled === false)) {
-        await policy.notify(scope, job, job.pauseReason || "completed");
+      } else {
+        terminalReview=false;
+        if (settled() && !job.stopRequested && (job.paused || job.enabled === false)) {
+          await policy.notify(scope, job, job.pauseReason || "completed");
+        }
       }
     }
     clear(scope,"deadline");
     if (scope.active===run) delete scope.active;
-    await note(scope,"completed",{jobID:run.jobID,kind:run.kind,foreground:Boolean(run.foreground)});
+    await note(scope,terminalReview?"terminal-review":"completed",{jobID:run.jobID,kind:run.kind,foreground:Boolean(run.foreground)});
     return advance(scope);
   }
 
@@ -2739,7 +2764,7 @@ function createNativeLoopRuntime(options = {}) {
       previous: { runCount: job.runCount || 0, lastRunAt: job.lastRunAt || 0, enabled: job.enabled }
     };
     scope.admissionPending = true
-    job.v2Run = { id: run.id, kind, status: "admitting", phase: "preparing", createdAt: run.createdAt }
+    job.v2Run = { id: run.id, kind, status: "admitting", phase: "reserved", createdAt: run.createdAt, ownerPID: process.pid, ownerHost: loopOwnerHostname() }
     let claimed = false
     let peerBlocked = false
     try {
@@ -2791,6 +2816,15 @@ function createNativeLoopRuntime(options = {}) {
     // Preflight and branch changes are real side effects. They must not run
     // before the reservation is durable, even when no model prompt is sent.
     const expectedReservation = {jobID:run.jobID,runID:run.id};
+    // Publish the preparing phase and confirm it before calling policy.prepare.
+    job.v2Run={...job.v2Run,phase:"preparing"};
+    if (!await writeState(scope.directory,scope.sessionID,state,{expectedReservation})) {
+      return withdrawPreparation(scope,run,"preparation-checkpoint-conflict",true);
+    }
+    job=state.jobs.find(entry=>entry.id===run.jobID);
+    if (!isCurrent() || job?.v2Run?.id!==run.id || job.v2Run.phase!=="preparing" || !eligible(job)) {
+      return withdrawPreparation(scope,run,"preparation-interrupted",true);
+    }
     const preparationBaseline = JSON.stringify(job);
     const canPrepare = async () => {
       if (!isCurrent()) return false;
@@ -2923,6 +2957,37 @@ function createNativeLoopRuntime(options = {}) {
       return result({reason:"admission-uncertain",error:detail});
     }
   }
+  // A durable "reserved" phase precedes every side-effectful preparation.
+  // Only recover that phase after a same-host owner PID is definitively gone.
+  // Older receipts, preparation already started, and ambiguous admissions
+  // always remain reserved. Never use elapsed time as ownership evidence.
+  function abandonedBeforePreparation(job) {
+    const run=job?.v2Run;
+    if (run?.status!=="admitting" || run.phase!=="reserved" ||
+        typeof run.id!=="string" || !/^msg_loop_[0-9a-f]{32}$/.test(run.id) ||
+        run.ownerHost!==loopOwnerHostname() ||
+        !Number.isSafeInteger(run.ownerPID) || run.ownerPID<=0 ||
+        run.ownerPID>2147483647 || run.ownerPID===process.pid) return false;
+    try { process.kill(run.ownerPID,0); return false; }
+    catch (error) { return error?.code==="ESRCH"; }
+  }
+
+  async function recoverUnstartedReservation(scope, state, idle) {
+    const candidate=state.jobs.filter(job=>job.v2Run);
+    if (candidate.length!==1 || !abandonedBeforePreparation(candidate[0]) || !idle()) return false;
+    const job=candidate[0], run=job.v2Run;
+    const expectedReservation={jobID:job.id,runID:run.id};
+    // This is not a run failure or a retry. Pause the saved job for review;
+    // retain its counters, and remove only an explicitly stopped job.
+    if (!job.paused && !job.stopRequested) policy.pause(job,"abandoned-before-preparation");
+    delete job.v2Run;
+    if (job.stopRequested) state.jobs=state.jobs.filter(entry=>entry.id!==job.id);
+    if (!idle()) return false;
+    if (!await writeState(scope.directory,scope.sessionID,state,{expectedReservation})) return false;
+    await note(scope,"abandoned-before-preparation",{jobID:job.id,runID:run.id});
+    return true;
+  }
+
   async function advance(scope) {
     if (eventStreamLost) return result({ reason: "event-stream-unavailable" });
     if (!current(scope) || scope.busy || scope.compaction || scope.active || scope.backgroundPending)
@@ -2934,8 +2999,13 @@ function createNativeLoopRuntime(options = {}) {
       return result({ reason: "host-not-idle" });
     const unresolved = (state.jobs || []).filter((job) => job.v2Run);
     if (unresolved.length) {
+      const idle=()=>!eventStreamLost&&current(scope)&&scope.epoch===epoch&&!scope.busy&&!scope.compaction&&!scope.active&&!scope.admissionPending&&!scope.backgroundPending;
+      if (await recoverUnstartedReservation(scope,state,idle)) {
+        await schedule(scope);
+        return result({reason:"abandoned-before-preparation"});
+      }
       await schedule(scope);
-      return result({ reason: "persisted-admission-reserved", unresolved: unresolved.length });
+      return result({reason:"persisted-admission-reserved",unresolved:unresolved.length});
     }
     if (!(state.jobs || []).some(eligible))
       return result();
@@ -3120,7 +3190,7 @@ function createNativeLoopRuntime(options = {}) {
         return command(scope, event);
       if (event.kind === "inbox") {
         if (!scope.active) {
-          const recovered=await recoverCancelledPrompt(scope,event);
+          const recovered=await recoverPersistedInboxEvent(scope,event);
           if (recovered) return recovered;
         }
         if (scope.active && event.inboxID && (scope.active.inboxID === event.inboxID || scope.active.id === event.inboxID)) {
@@ -3174,6 +3244,7 @@ function createNativeLoopRuntime(options = {}) {
           return result({ reason: "unowned-session-error" });
         }
         const paused = await pauseActive(scope, reason);
+        if (paused.reason==="pause-conflict") return paused;
         // A session error is not proof of an independent shell/compaction terminal.
         if (run && ((run.kind === "prompt" && run.delivered) || (["compact","cadence"].includes(run.kind) && event.kind === "compaction" && event.action === "failed"))) {
           if (!await releaseOwnedTerminal(scope, run, () => {})) return result({reason:"terminal-release-conflict"});
