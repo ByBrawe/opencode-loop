@@ -41,7 +41,8 @@ async function removeLoopGoalCommands() {
 
 function runLoopInstaller() {
   return spawnSync(process.execPath, [loopInstaller, ...loopArgs], {
-    cwd: root,
+    // Keep relative config overrides anchored to the caller, not the package.
+    cwd: process.cwd(),
     env: process.env,
     stdio: "inherit",
     windowsHide: true,
