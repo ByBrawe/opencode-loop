@@ -125,26 +125,55 @@ export function createJobWorkspaceRuntime(options = {}) {
     return await walk(directory)
   }
 
-  async function createCheckpoint(directory, sessionID, job, client) {
-    if (!job.checkpointOnly && !job.gitCheckpoint) return
-    const inRepo = await runProcess("git", ["rev-parse", "--is-inside-work-tree"], directory, 10_000)
-    if (inRepo.code !== 0) return
-    const status = await runProcess("git", ["status", "--short"], directory, 30_000)
-    if (!status.stdout.trim()) return
-    const timestamp = new Date().toISOString().replace(/[:.]/g, "-")
-    const checkpointDir = path.join(stateDir(directory), "checkpoints", safeID(sessionID))
-    await ensureStateDir(directory)
-    await ensureDir(checkpointDir)
-    const diff = await runProcess("git", ["diff", "--binary"], directory, 120_000)
-    const staged = await runProcess("git", ["diff", "--cached", "--binary"], directory, 120_000)
-    const prefix = `${timestamp}-${safeID(job.name || job.id)}`
-    await fs.writeFile(path.join(checkpointDir, `${prefix}.status.txt`), status.stdout + status.stderr)
-    await fs.writeFile(path.join(checkpointDir, `${prefix}.patch`), `${diff.stdout}\n${staged.stdout}`)
+  async function createCheckpoint(directory, sessionID, job, client, isCurrent = () => true) {
+    if (!job.checkpointOnly && !job.gitCheckpoint) return "not-requested";
+    // Keep the existing opt-in checkpoint scope, but never report success
+    // for a failed git operation or start another phase after ownership changes.
+    const fail = async (phase, code) => {
+      job.lastCheckpointError = phase + " (exit " + code + ")";
+      await appendLoopLog(directory,"checkpoint-failed",{sessionID,jobID:job.id,phase,code}).catch(()=>{});
+      await toast(client,"Loop checkpoint failed: "+phase,"warning");
+      return "failed";
+    };
+    const valid = async () => Boolean(await isCurrent());
+    if (!await valid()) return "review";
+    const inRepo = await runProcess("git",["rev-parse","--is-inside-work-tree"],directory,10000);
+    if (!await valid()) return "review";
+    if (inRepo.code!==0) return fail("repository",inRepo.code);
+    const status = await runProcess("git",["status","--short"],directory,30000);
+    if (!await valid()) return "review";
+    if (status.code!==0) return fail("status",status.code);
+    if (!status.stdout.trim()) { delete job.lastCheckpointError; return "clean"; }
+    const diff = await runProcess("git",["diff","--binary"],directory,120000);
+    if (!await valid()) return "review";
+    if (diff.code!==0) return fail("diff",diff.code);
+    const staged = await runProcess("git",["diff","--cached","--binary"],directory,120000);
+    if (!await valid()) return "review";
+    if (staged.code!==0) return fail("staged-diff",staged.code);
+    const timestamp = new Date().toISOString().replace(/[:.]/g,"-");
+    const checkpointDir = path.join(stateDir(directory),"checkpoints",safeID(sessionID));
+    await ensureStateDir(directory);
+    await ensureDir(checkpointDir);
+    if (!await valid()) return "review";
+    const prefix = timestamp+"-"+safeID(job.name||job.id)+"-"+Math.random().toString(36).slice(2,10);
+    try {
+      await fs.writeFile(path.join(checkpointDir,prefix+".status.txt"),status.stdout+status.stderr,{flag:"wx",mode:0o600});
+      if (!await valid()) return "review";
+      await fs.writeFile(path.join(checkpointDir,prefix+".patch"),diff.stdout+"\n"+staged.stdout,{flag:"wx",mode:0o600});
+    } catch(error) { return fail("write",String(error?.code||"unknown")); }
+    if (!await valid()) return "review";
     if (job.gitCheckpoint) {
-      await runProcess("git", ["add", "-A"], directory, 120_000)
-      await runProcess("git", ["commit", "-m", `chore: opencode loop checkpoint ${timestamp}`], directory, 120_000)
+      const added=await runProcess("git",["add","-A"],directory,120000);
+      if (!await valid()) return "review";
+      if (added.code!==0) return fail("add",added.code);
+      const committed=await runProcess("git",["commit","-m","chore: opencode loop checkpoint "+timestamp],directory,120000);
+      if (!await valid()) return "review";
+      if (committed.code!==0) return fail("commit",committed.code);
     }
-    await toast(client, `Loop checkpoint saved: ${prefix}`, "success")
+    delete job.lastCheckpointError;
+    job.lastCheckpointAt=Date.now();
+    await toast(client,"Loop checkpoint saved: "+prefix,"success");
+    return "saved";
   }
 
   return {

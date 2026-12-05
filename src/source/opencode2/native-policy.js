@@ -125,8 +125,13 @@ export function createNativeJobPolicy(options = {}) {
       }
     }
     if (!await isCurrent()) return "review";
-    await workspace.createCheckpoint(scope.directory,scope.sessionID,job,undefined);
-    return await isCurrent() ? "finalized" : "review";
+    const checkpoint=await workspace.createCheckpoint(scope.directory,scope.sessionID,job,undefined,isCurrent);
+    if (!await isCurrent() || checkpoint==="review") return "review";
+    if (checkpoint==="failed") {
+      pause(job,"checkpoint-failed",true);
+      return "checkpoint-failed";
+    }
+    return "finalized";
   }
 
   async function notify(scope, job, reason) {
