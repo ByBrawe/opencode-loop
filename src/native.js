@@ -4237,7 +4237,23 @@ function humanDuration(ms) {
     return `${hours}h`;
   return `${Math.floor(hours / 24)}d`;
 }
-function describeScheduleState(job, current) {
+function sidebarJobState(job, availability) {
+  if (job?.v2Run) return job.stopRequested ? "stopping" : "reserved"
+  if (job?.enabled === false || (Number(job?.maxRuns || 0) > 0 && Number(job?.runCount || 0) >= Number(job.maxRuns))) return "stopped"
+  if (job?.paused) return "paused"
+  if (!jobRunnable(job)) return "stopped"
+  if (!availability.streamAvailable) return "waiting-stream"
+  if (availability.reserved) return "waiting-reservation"
+  return "runnable"
+}
+
+function describeScheduleState(job, current, availability) {
+  const state = sidebarJobState(job,availability)
+  if (state === "stopping") return "stopping; awaiting verified terminal"
+  if (state === "reserved") return "persisted reservation" + (job.v2Run.delivered === true ? "; delivery recorded" : "")
+  if (state === "waiting-stream") return "scheduler unavailable"
+  if (state === "waiting-reservation") return "waiting for session reservation"
+
   if (job?.enabled === false)
     return "stopped";
   if (job?.paused)
@@ -4255,16 +4271,16 @@ function describeScheduleState(job, current) {
     return mode === "idle" ? "waiting for idle" : "due; waiting for idle";
   return `due in ${humanDuration(dueAt - current)}`;
 }
-function describeJob(job, current) {
+function describeJob(job, current, availability) {
   const parts = [];
   parts.push(truncate(scheduleDescription(job), 90));
-  const runnable = jobRunnable(job);
+  const runnable = sidebarJobState(job,availability) === "runnable";
   const dueAt = jobDueAt(job, current);
   const overdueMs = runnable && Number.isFinite(dueAt) ? current - dueAt : Number.POSITIVE_INFINITY;
   if (Number.isFinite(overdueMs) && overdueMs >= OVERDUE_AFTER_MS) {
     parts.push(`! overdue ${humanDuration(overdueMs)}`);
   }
-  parts.push(describeScheduleState(job, current));
+  parts.push(describeScheduleState(job, current, availability));
   parts.push(`runs ${compactNumber(count(job?.runCount))}`);
   parts.push(`fail ${compactNumber(count(job?.failureCount))}`);
   if (job?.safe)
@@ -4275,23 +4291,32 @@ function describeJob(job, current) {
     parts.push("no-overlap");
   return parts.join(" \xB7 ");
 }
-function formatLoopSidebar(state, current = Date.now()) {
+function formatLoopSidebar(state, current = Date.now(), options = {}) {
   const jobs = Array.isArray(state?.jobs) ? state.jobs.filter((job) => job && typeof job === "object") : [];
   if (!jobs.length)
     return `OpenCode Loop
 No loop jobs`;
-  const active = jobs.filter((job) => jobRunnable(job));
-  const paused = jobs.filter((job) => job?.enabled !== false && job?.paused === true);
-  const stopped = jobs.length - active.length - paused.length;
-  const summary = [`${jobs.length} job${jobs.length === 1 ? "" : "s"} \xB7 ${active.length} runnable`];
-  if (paused.length)
-    summary.push(`${paused.length} paused`);
-  if (stopped > 0)
-    summary.push(`${stopped} stopped`);
+  const availability = {
+    reserved: Boolean(options.liveReserved || jobs.some(job=>job.v2Run)),
+    streamAvailable: options.streamAvailable !== false,
+  }
+  const states = jobs.map(job=>sidebarJobState(job,availability))
+  const countState = (...wanted) => states.filter(state=>wanted.includes(state)).length
+  const summary = [`${jobs.length} job${jobs.length === 1 ? "" : "s"} · ${countState("runnable")} runnable`]
+  const reserved = countState("reserved","stopping")
+  const waiting = countState("waiting-stream","waiting-reservation")
+  const paused = countState("paused")
+  const stopped = countState("stopped")
+  if (reserved) summary.push(`${reserved} reserved`)
+  if (waiting) summary.push(`${waiting} waiting`)
+  if (paused) summary.push(`${paused} paused`)
+  if (stopped) summary.push(`${stopped} stopped`)
+  if (!availability.streamAvailable) summary.push("scheduler unavailable")
+
   const lines = ["OpenCode Loop", summary.join(" \xB7 ")];
   for (const job of jobs.slice(0, MAX_JOBS)) {
     const mark = isGoalJob(job) ? `goal:${truncate(goalStatusText(job) || "unknown", 20)}` : jobKindLabel(job);
-    lines.push(`${jobName(job)} \xB7 ${mark} \xB7 ${describeJob(job, current)}`);
+    lines.push(`${jobName(job)} \xB7 ${mark} \xB7 ${describeJob(job, current, availability)}`);
   }
   if (jobs.length > MAX_JOBS)
     lines.push(`\u2026 +${jobs.length - MAX_JOBS} more`);
@@ -4396,10 +4421,11 @@ async function registerLoopStatusRpc(ctx, liveAdmission = () => false, streamAva
       const {sessionID,actual}=await resolve(input,context);
       let text;
       try {
+        const before=Boolean(liveAdmission(sessionID));
         const state = await peekState(actual, sessionID);
         if (closed || context?.signal?.aborted)
           throw unavailable2();
-        text = formatLoopSidebar(state, Date.now());
+        text = formatLoopSidebar(state, Date.now(), {liveReserved:before||Boolean(liveAdmission(sessionID)),streamAvailable:Boolean(streamAvailable())});
       } catch (error) {
         if (error?.message === unavailable2().message)
           throw error;
@@ -4428,10 +4454,13 @@ async function registerLoopStatusRpc(ctx, liveAdmission = () => false, streamAva
       const {sessionID,actual}=await resolve(input,context);
       let snapshot, text;
       try {
+        const before=Boolean(liveAdmission(sessionID));
         const state=await peekState(actual,sessionID);
         const now=Date.now();
-        snapshot=loopSnapshot(state,now,Boolean(streamAvailable()),Boolean(liveAdmission(sessionID)));
-        text=formatLoopSidebar(state,now);
+        const liveReserved=before||Boolean(liveAdmission(sessionID));
+        const connected=Boolean(streamAvailable());
+        snapshot=loopSnapshot(state,now,connected,liveReserved);
+        text=formatLoopSidebar(state,now,{liveReserved,streamAvailable:connected});
       }catch{snapshot={ready:false,token:"",metrics:[],items:[]};text="Loop storage unavailable";}
       if(closed||context?.signal?.aborted)throw unavailable2();
       return {schemaVersion:2,sessionID,directory:actual,text:text.replace(CONTROL_CHARS,"").slice(0,4096),...snapshot};

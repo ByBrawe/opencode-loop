@@ -66,7 +66,23 @@ function humanDuration(ms) {
 // Mirrors schedule-policy's scheduleState() but renders the countdown with
 // humanDuration. The qualitative wording is kept identical so the panel and
 // `/loop-status` never disagree about why a job has not run.
-function describeScheduleState(job, current) {
+function sidebarJobState(job, availability) {
+  if (job?.v2Run) return job.stopRequested ? "stopping" : "reserved"
+  if (job?.enabled === false || (Number(job?.maxRuns || 0) > 0 && Number(job?.runCount || 0) >= Number(job.maxRuns))) return "stopped"
+  if (job?.paused) return "paused"
+  if (!jobRunnable(job)) return "stopped"
+  if (!availability.streamAvailable) return "waiting-stream"
+  if (availability.reserved) return "waiting-reservation"
+  return "runnable"
+}
+
+function describeScheduleState(job, current, availability) {
+  const state = sidebarJobState(job,availability)
+  if (state === "stopping") return "stopping; awaiting verified terminal"
+  if (state === "reserved") return "persisted reservation" + (job.v2Run.delivered === true ? "; delivery recorded" : "")
+  if (state === "waiting-stream") return "scheduler unavailable"
+  if (state === "waiting-reservation") return "waiting for session reservation"
+
   if (job?.enabled === false) return "stopped"
   if (job?.paused) return "paused"
   if (Number(job?.runNowRequestedAt || 0) > 0) return "due now; waiting for idle"
@@ -81,11 +97,11 @@ function describeScheduleState(job, current) {
   return `due in ${humanDuration(dueAt - current)}`
 }
 
-function describeJob(job, current) {
+function describeJob(job, current, availability) {
   const parts = []
   // watchPaths can contain arbitrary filenames/newlines; keep one bounded line.
   parts.push(truncate(scheduleDescription(job), 90))
-  const runnable = jobRunnable(job)
+  const runnable = sidebarJobState(job,availability) === "runnable"
 
   // An overdue runnable job is the highest-value signal: it is the state that
   // looks like a dead loop in `/loop-status` while the host is merely busy.
@@ -96,7 +112,7 @@ function describeJob(job, current) {
   if (Number.isFinite(overdueMs) && overdueMs >= OVERDUE_AFTER_MS) {
     parts.push(`! overdue ${humanDuration(overdueMs)}`)
   }
-  parts.push(describeScheduleState(job, current))
+  parts.push(describeScheduleState(job, current, availability))
 
   parts.push(`runs ${compactNumber(count(job?.runCount))}`)
   parts.push(`fail ${compactNumber(count(job?.failureCount))}`)
@@ -106,22 +122,31 @@ function describeJob(job, current) {
   return parts.join(" · ")
 }
 
-export function formatLoopSidebar(state, current = Date.now()) {
+export function formatLoopSidebar(state, current = Date.now(), options = {}) {
   const jobs = Array.isArray(state?.jobs) ? state.jobs.filter((job) => job && typeof job === "object") : []
   if (!jobs.length) return "OpenCode Loop\nNo loop jobs"
 
-  const active = jobs.filter((job) => jobRunnable(job))
-  const paused = jobs.filter((job) => job?.enabled !== false && job?.paused === true)
-  const stopped = jobs.length - active.length - paused.length
-
-  const summary = [`${jobs.length} job${jobs.length === 1 ? "" : "s"} · ${active.length} runnable`]
-  if (paused.length) summary.push(`${paused.length} paused`)
-  if (stopped > 0) summary.push(`${stopped} stopped`)
+  const availability = {
+    reserved: Boolean(options.liveReserved || jobs.some(job=>job.v2Run)),
+    streamAvailable: options.streamAvailable !== false,
+  }
+  const states = jobs.map(job=>sidebarJobState(job,availability))
+  const countState = (...wanted) => states.filter(state=>wanted.includes(state)).length
+  const summary = [`${jobs.length} job${jobs.length === 1 ? "" : "s"} · ${countState("runnable")} runnable`]
+  const reserved = countState("reserved","stopping")
+  const waiting = countState("waiting-stream","waiting-reservation")
+  const paused = countState("paused")
+  const stopped = countState("stopped")
+  if (reserved) summary.push(`${reserved} reserved`)
+  if (waiting) summary.push(`${waiting} waiting`)
+  if (paused) summary.push(`${paused} paused`)
+  if (stopped) summary.push(`${stopped} stopped`)
+  if (!availability.streamAvailable) summary.push("scheduler unavailable")
 
   const lines = ["OpenCode Loop", summary.join(" · ")]
   for (const job of jobs.slice(0, MAX_JOBS)) {
     const mark = isGoalJob(job) ? `goal:${truncate(goalStatusText(job) || "unknown", 20)}` : jobKindLabel(job)
-    lines.push(`${jobName(job)} · ${mark} · ${describeJob(job, current)}`)
+    lines.push(`${jobName(job)} · ${mark} · ${describeJob(job, current, availability)}`)
   }
   if (jobs.length > MAX_JOBS) lines.push(`… +${jobs.length - MAX_JOBS} more`)
 

@@ -102,9 +102,10 @@ export async function registerLoopStatusRpc(ctx, liveAdmission = () => false, st
       const {sessionID,actual}=await resolve(input,context);
       let text
       try {
+        const before=Boolean(liveAdmission(sessionID));
         const state = await peekState(actual, sessionID)
         if (closed || context?.signal?.aborted) throw unavailable()
-        text = formatLoopSidebar(state, Date.now())
+        text = formatLoopSidebar(state, Date.now(), {liveReserved:before||Boolean(liveAdmission(sessionID)),streamAvailable:Boolean(streamAvailable())})
       } catch (error) {
         if (error?.message === unavailable().message) throw error
         text = "OpenCode Loop\n! Loop storage unavailable"
@@ -131,10 +132,13 @@ export async function registerLoopStatusRpc(ctx, liveAdmission = () => false, st
       const {sessionID,actual}=await resolve(input,context);
       let snapshot, text;
       try {
+        const before=Boolean(liveAdmission(sessionID));
         const state=await peekState(actual,sessionID);
         const now=Date.now();
-        snapshot=loopSnapshot(state,now,Boolean(streamAvailable()),Boolean(liveAdmission(sessionID)));
-        text=formatLoopSidebar(state,now);
+        const liveReserved=before||Boolean(liveAdmission(sessionID));
+        const connected=Boolean(streamAvailable());
+        snapshot=loopSnapshot(state,now,connected,liveReserved);
+        text=formatLoopSidebar(state,now,{liveReserved,streamAvailable:connected});
       }catch{snapshot={ready:false,token:"",metrics:[],items:[]};text="Loop storage unavailable";}
       if(closed||context?.signal?.aborted)throw unavailable();
       return {schemaVersion:2,sessionID,directory:actual,text:text.replace(CONTROL_CHARS,"").slice(0,4096),...snapshot};
