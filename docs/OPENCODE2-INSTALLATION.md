@@ -1,5 +1,7 @@
 # Native OpenCode 2 installation and CLI migration
 
+On current main, both the installer and the command-cleanup wrapper follow the OpenCode global configuration directory: `OPENCODE_CONFIG_DIR` takes precedence, followed by `XDG_CONFIG_HOME/opencode`, then `~/.config/opencode`. This XDG correction is unreleased; use the intended host's environment and stop competing config writers before installation or removal.
+
 This guide describes Loop 0.6.10 and the unreleased main branch. The current source targets native OpenCode 2 with SDK 2.0.22 or 2.4.4; the newer runtime and experimental Desktop GUI still need real-host verification. The 0.6.10 npm package is not updated by changes to main.
 
 ## Install, update, and remove Loop independently

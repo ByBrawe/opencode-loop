@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url"
 import { readInstallerConfig, assertInstallerConfigUnchanged, writeInstallerConfig } from "./installer-config-io.mjs"
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)))
-const config = process.env.OPENCODE_CONFIG_DIR || join(homedir(), ".config", "opencode")
+const config = process.env.OPENCODE_CONFIG_DIR || join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "opencode")
 const pluginDir = join(config, "plugins")
 const nativePluginDir = join(pluginDir, "opencode-loop")
 const commandDir = join(config, "commands")

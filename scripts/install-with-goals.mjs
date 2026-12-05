@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url"
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)))
 const loopInstaller = join(root, "scripts", "install-node.mjs")
-const config = process.env.OPENCODE_CONFIG_DIR || join(homedir(), ".config", "opencode")
+const config = process.env.OPENCODE_CONFIG_DIR || join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "opencode")
 const rawArgs = process.argv.slice(2)
 const loopOnly = rawArgs.includes("--loop-only")
 const withoutLoopGoals = rawArgs.includes("--without-loop-goals")
