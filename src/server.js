@@ -2570,8 +2570,9 @@ function createNativeLoopRuntime(options = {}) {
   }
 
   // A restart loses the in-memory run, not the durable admission. Only an
-  // exact native prompt cancellation can settle that orphan here. An idle
-  // event, a missing inbox item or elapsed time is not terminal evidence.
+  // exact native prompt cancellation can settle that orphan here. If the
+  // admission checkpoint was lost, also require a definitively dead local
+  // owner. An idle event, missing item or elapsed time is not terminal evidence.
   async function recoverPersistedInboxEvent(scope,event) {
     if (event.nativeInboxEvent!==true || !["delivered","cancelled"].includes(event.action) ||
         typeof event.inboxID!=="string" || !/^msg_loop_[0-9a-f]{32}$/.test(event.inboxID)) return undefined;
@@ -2584,8 +2585,9 @@ function createNativeLoopRuntime(options = {}) {
         const run=job.v2Run;
         return run?.id===event.inboxID && run.kind==="prompt" &&
           ((run.status==="admitted" && run.inboxID===event.inboxID) ||
-           (event.action==="delivered" && run.status==="admitting" && run.phase==="admitting" &&
-            (run.inboxID===undefined || run.inboxID===event.inboxID)));
+           (run.status==="admitting" && run.phase==="admitting" &&
+            (run.inboxID===undefined || run.inboxID===event.inboxID) &&
+            (event.action==="delivered" || reservationOwnerGone(run))));
       });
       if (matches.length!==1) return undefined;
       const job=matches[0], run=job.v2Run;
@@ -2597,6 +2599,10 @@ function createNativeLoopRuntime(options = {}) {
       } else {
         if (run.delivered===true) return result({reason:"stale-inbox-cancellation"});
         if (!job.paused && !job.stopRequested) policy.pause(job,"recovered-inbox-cancelled");
+        // Preserve accounting: this process cannot reconstruct the previous
+        // owner's exact charged counters or concurrent user edits.
+        job.lastTerminalAt=now();
+        job.lastFinalization="recovered-inbox-cancelled";
         delete job.v2Run;
         if (job.stopRequested) state.jobs=state.jobs.filter(entry=>entry.id!==job.id);
       }
@@ -2646,6 +2652,8 @@ function createNativeLoopRuntime(options = {}) {
     const released=await releaseOwnedTerminal(scope,run,live=>{
       if (live.v2Run.delivered===true) return false;
       refundAdmission(live,run);
+      live.lastTerminalAt=now();
+      live.lastFinalization="inbox-cancelled";
     });
     if (!released) return false;
     if (scope.active===run) delete scope.active;
@@ -3044,19 +3052,26 @@ function createNativeLoopRuntime(options = {}) {
   // Only recover that phase after a same-host owner PID is definitively gone.
   // Older receipts, preparation already started, and ambiguous admissions
   // always remain reserved. Never use elapsed time as ownership evidence.
-  function unstartedOwnerCandidate(job) {
-    const run=job?.v2Run;
-    return run?.status==="admitting" && run.phase==="reserved" &&
-      typeof run.id==="string" && /^msg_loop_[0-9a-f]{32}$/.test(run.id) &&
+  function localReservationOwner(run) {
+    return typeof run?.id==="string" && /^msg_loop_[0-9a-f]{32}$/.test(run.id) &&
       run.ownerHost===loopOwnerHostname() &&
       Number.isSafeInteger(run.ownerPID) && run.ownerPID>0 &&
       run.ownerPID<=2147483647 && run.ownerPID!==process.pid;
   }
 
-  function abandonedBeforePreparation(job) {
-    if (!unstartedOwnerCandidate(job)) return false;
-    try { process.kill(job.v2Run.ownerPID,0); return false; }
+  function unstartedOwnerCandidate(job) {
+    const run=job?.v2Run;
+    return run?.status==="admitting" && run.phase==="reserved" && localReservationOwner(run);
+  }
+
+  function reservationOwnerGone(run) {
+    if (!localReservationOwner(run)) return false;
+    try { process.kill(run.ownerPID,0); return false; }
     catch (error) { return error?.code==="ESRCH"; }
+  }
+
+  function abandonedBeforePreparation(job) {
+    return unstartedOwnerCandidate(job) && reservationOwnerGone(job.v2Run);
   }
 
   async function recoverUnstartedReservation(scope, state, idle) {
@@ -3067,6 +3082,8 @@ function createNativeLoopRuntime(options = {}) {
     // This is not a run failure or a retry. Pause the saved job for review;
     // retain its counters, and remove only an explicitly stopped job.
     if (!job.paused && !job.stopRequested) policy.pause(job,"abandoned-before-preparation");
+    job.lastTerminalAt=now();
+    job.lastFinalization="abandoned-before-preparation";
     delete job.v2Run;
     if (job.stopRequested) state.jobs=state.jobs.filter(entry=>entry.id!==job.id);
     if (!idle()) return false;
@@ -3331,6 +3348,8 @@ function createNativeLoopRuntime(options = {}) {
             if (!await releaseOwnedTerminal(scope, run, job => {
               if (job.v2Run.delivered===true) return false;
               refundAdmission(job,run);
+              job.lastTerminalAt=now();
+              job.lastFinalization="inbox-cancelled";
               if (!job.stopRequested && !job.paused) policy.pause(job,"inbox-cancelled");
             })) return result({reason:"terminal-release-conflict"});
             if (scope.active===run) delete scope.active;
@@ -3374,7 +3393,10 @@ function createNativeLoopRuntime(options = {}) {
         if (paused.reason==="pause-conflict") return paused;
         // A session error is not proof of an independent shell/compaction terminal.
         if (run && ((run.kind === "prompt" && run.delivered) || (["compact","cadence"].includes(run.kind) && event.kind === "compaction" && event.action === "failed"))) {
-          if (!await releaseOwnedTerminal(scope, run, () => {})) return result({reason:"terminal-release-conflict"});
+          if (!await releaseOwnedTerminal(scope, run, live => {
+            live.lastTerminalAt=now();
+            live.lastFinalization=event.kind==="compaction"?"compaction-failed":"execution-failed";
+          })) return result({reason:"terminal-release-conflict"});
           if (scope.active===run) delete scope.active;
         }
         if (!scope.active) await schedule(scope);
