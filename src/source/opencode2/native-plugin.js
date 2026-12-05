@@ -1,7 +1,7 @@
 import path from "node:path"
 import { createNativeSessionLocationGuard } from "./session-location.js"
 import { createNativeShellHost } from "./native-shell.js"
-import { createNativeLoopRuntime } from "./native-runtime.js"
+import { createNativeLoopRuntime, sendNativeLoopReport } from "./native-runtime.js"
 import { nativeOpenCodeGoalReservesSession, byBraweGoalPluginInstalled } from "./native-companion.js"
 import { createOpenCode2EventBridge } from "./event-bridge.js"
 import { registerOpenCode2LoopCommands, OPENCODE_LOOP_V2_PRESET_NAMES, commandArguments } from "./commands.js"
@@ -49,10 +49,13 @@ export const OpenCodeLoopNativePlugin = Object.freeze({
     const directory = String(ctx.location?.directory || "").trim()
     if (!directory) throw new Error("Native OpenCode Loop requires a project directory")
     const lifecycleAbort = new AbortController();
+    // Losing the event stream revokes scheduling, not access to local controls.
+    // A separate lifetime abort cancels location checks only during disposal.
+    const locationAbort = new AbortController();
     const ownsSession = createNativeSessionLocationGuard({
       directory, workspaceID: ctx.location?.workspaceID,
       getSession: (input) => ctx.session.get(input),
-      signals: [lifecycleAbort.signal],
+      signals: [locationAbort.signal],
     })
     const registrations = []
     // The sidebar is a read-only optional *view* of scheduler-owned state.
@@ -115,7 +118,8 @@ export const OpenCodeLoopNativePlugin = Object.freeze({
         // Stop accepting events before aborting next(); iterator.return() alone
         // cannot wake an async generator blocked on a public server stream.
         const stopped = bridge.dispose("native-plugin-disposed").catch((error) => { errors.push(error) })
-        lifecycleAbort.abort()
+        lifecycleAbort.abort();
+        locationAbort.abort();
         // Stop native scheduling and terminate owned shell children together.
         // Waiting on the runtime first can strand a shell-dependent task.
         const shutdown = await Promise.allSettled([runtime.dispose(), shellHost.dispose(), stopped]);
@@ -133,8 +137,15 @@ export const OpenCodeLoopNativePlugin = Object.freeze({
       if (closed) throw new Error("Native Loop is disposed")
       if (name === "loop-init") {
         const output = await initializeProgressFile(directory, argumentsText)
-        await prompt({ sessionID, text: output.created ? `Created ${output.file}.` : `${output.file} already exists; preserved unchanged.`, resume: false })
-        return { handled: true, accepted: true, ...output }
+        const text=output.created ? `Created ${output.file}.` : `${output.file} already exists; preserved unchanged.`;
+        try {
+          if (closed || !await ownsSession(sessionID)) throw new Error("Session changed after progress file initialization");
+          await sendNativeLoopReport(prompt,{sessionID,text},()=>!closed);
+          return {handled:true,accepted:true,...output};
+        } catch(error) {
+          await appendLoopLog(directory,"v2-init-report-unavailable",{sessionID,message:String(error?.message||error)}).catch(()=>{});
+          return {handled:true,accepted:true,...output,warning:text+" Report delivery was not confirmed."};
+        }
       }
       if (["loop-help", "loop-doctor", "loop-logs"].includes(name)) {
         const text = name === "loop-logs"
@@ -142,15 +153,26 @@ export const OpenCodeLoopNativePlugin = Object.freeze({
           : name === "loop-doctor"
             ? `Native OpenCode Loop\nHost: ${ctx.app?.version || "unknown"}\nDirectory: ${directory}\nPrompt hooks: enabled\nCompaction ownership: native host\nDelivery: durable queue\nScheduled timers: ${runtime.scheduledCount()}\nEvent stream: ${runtime.eventStreamAvailable() ? "connected" : "unavailable; reload OpenCode"}\nSidebar RPC: ${statusRpcState}\nUse /loop-status for paused/admitted job state.`
             : HELP
-        await prompt({ sessionID, text, resume: false })
-        return { handled: true, accepted: true }
+        if (closed || !await ownsSession(sessionID)) throw new Error("Loop report session location changed.");
+        await sendNativeLoopReport(prompt,{sessionID,text},()=>!closed);
+        return { handled: true, accepted: true };
       }
       const event = { kind: "command", action: "executed", directory, sessionID, name, arguments: argumentsText }
       const result = await runtime.onEvent(event)
       if (result?.accepted === false) throw new Error(result.error || result.blockers?.join(" ") || "Loop command rejected")
       const shouldWake = result?.releasedReservation || (result?.job ? result.job.immediate !== false : ["loop-now", "loop-resume"].includes(name))
-      if (result?.accepted && shouldWake) await runtime.wake(event)
-      return result
+      if (result?.accepted && shouldWake && !result.warning) {
+        try {
+          const wake=await runtime.wake(event);
+          if (wake?.accepted===false || wake?.reason==="event-stream-unavailable" || wake?.reason==="disposed") {
+            return {...result,warning:"Loop change was saved, but the wake could not be confirmed. Inspect /loop-status before retrying."};
+          }
+        } catch(error) {
+          await appendLoopLog(directory,"v2-command-wake-unavailable",{sessionID,message:String(error?.message||error)}).catch(()=>{});
+          return {...result,warning:"Loop change was saved, but the wake could not be confirmed. Inspect /loop-status before retrying."};
+        }
+      }
+      return result;
     }
     try {
       registrations.push(await ctx.session.hook("prompt", async (event) => {

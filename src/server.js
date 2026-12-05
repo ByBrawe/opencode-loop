@@ -2448,6 +2448,24 @@ async function awaitNativeLoopAdmission(request, timeoutMs = 30000) {
   } finally { clearTimeout(timer); }
 }
 
+async function sendNativeLoopReport(prompt, request, stillCurrent = () => true) {
+  let timer;
+  try {
+    const response = await Promise.race([
+      new Promise((_,reject)=>{ timer=setTimeout(()=>reject(new Error("Native Loop report delivery timed out; do not automatically resend")),10000); }),
+      Promise.resolve().then(()=>{
+        if (!stillCurrent()) throw new Error("Loop report session changed before delivery");
+        return prompt({...request,resume:false,metadata:{...request.metadata,opencode_loop_v2:true}});
+      }),
+    ]);
+    const payload=response?.data??response;
+    if(response===false || response?.accepted===false || response?.error ||
+       payload===false || payload?.accepted===false || payload?.error) {
+      throw new Error("Native Loop report was rejected; use the local panel or inspect state");
+    }
+  } finally { clearTimeout(timer); }
+}
+
 function createNativeLoopRuntime(options = {}) {
   if (typeof options.prompt !== "function")
     throw new TypeError("Native Loop requires prompt()");
@@ -3334,13 +3352,20 @@ function createNativeLoopRuntime(options = {}) {
       if (!await writeState(scope.directory,scope.sessionID,state,{expectedJobs:replacedIDs,replaceName:job.multi?undefined:job.name,newJobID:job.id})) {
         return result({accepted:false,reason:"state-conflict",error:"Loop jobs changed during creation. Reopen status and retry."});
       }
-      await schedule(scope);
+      try { await schedule(scope); }
+      catch (error) {
+        report(error);
+        return result({accepted:true,job,warning:"Loop job was saved, but scheduling could not be confirmed. Inspect /loop-status before retrying."});
+      }
       return result({ accepted: true, job });
     }
     if (event.name === "loop-status" || event.name === "loop-export") {
       const status = formatOpenCode2LoopStatus(state, now(), {liveReserved:Boolean(scope.active||scope.admissionPending),streamAvailable:!eventStreamLost});
       const text = event.name === "loop-export" ? JSON.stringify(state, null, 2) : status.text;
-      await options.prompt({ sessionID: scope.sessionID, text, resume: false, metadata: { opencode_loop_v2: true } });
+      if (!current(scope) || (typeof options.scopeAllowed==="function" && !await options.scopeAllowed(scope))) {
+        return result({accepted:false,error:"Loop report session location changed."});
+      }
+      await sendNativeLoopReport(options.prompt,{sessionID:scope.sessionID,text},()=>current(scope));
       return result({ accepted: true, status });
     }
     if (!["loop-now", "loop-pause", "loop-resume", "loop-stop", "loop-remove", "loop-clear"].includes(event.name))
@@ -3385,10 +3410,15 @@ function createNativeLoopRuntime(options = {}) {
     }
     // Do not merge a second deletion from a stale pre-cancellation snapshot.
     // The exact cancellation settlement removes stop-requested jobs itself.
-    if (state.jobs.some(job=>job.id===scope.active?.jobID&&job.paused)) await cancelPending(scope,state);
-    const latest=await read(scope);
-    await schedule(scope);
-    return result({accepted:true,count,target,releasedReservation:hadUnresolved&&!scope.active&&!latest.jobs.some(job=>job.v2Run)});
+    try {
+      if (state.jobs.some(job=>job.id===scope.active?.jobID&&job.paused)) await cancelPending(scope,state);
+      const latest=await read(scope);
+      await schedule(scope);
+      return result({accepted:true,count,target,releasedReservation:hadUnresolved&&!scope.active&&!latest.jobs.some(job=>job.v2Run)});
+    } catch(error) {
+      report(error);
+      return result({accepted:true,count,target,releasedReservation:false,warning:"Loop control change was saved, but its follow-up is uncertain. Inspect /loop-status before retrying."});
+    }
 
   }
   async function onEvent(event) {
@@ -4994,11 +5024,14 @@ var OpenCodeLoopNativePlugin = Object.freeze({
     if (!directory)
       throw new Error("Native OpenCode Loop requires a project directory");
     const lifecycleAbort = new AbortController();
+    // Losing the event stream revokes scheduling, not access to local controls.
+    // A separate lifetime abort cancels location checks only during disposal.
+    const locationAbort = new AbortController();
     const ownsSession = createNativeSessionLocationGuard({
       directory,
       workspaceID: ctx.location?.workspaceID,
       getSession: (input) => ctx.session.get(input),
-      signals: [lifecycleAbort.signal],
+      signals: [locationAbort.signal],
     });
     const registrations = [];
     let runtime;
@@ -5065,6 +5098,7 @@ var OpenCodeLoopNativePlugin = Object.freeze({
           errors.push(error);
         });
         lifecycleAbort.abort();
+        locationAbort.abort();
         // Stop native scheduling and terminate owned shell children together.
         // Waiting on the runtime first can strand a shell-dependent task.
         const shutdown = await Promise.allSettled([runtime.dispose(), shellHost.dispose(), stopped]);
@@ -5090,8 +5124,15 @@ var OpenCodeLoopNativePlugin = Object.freeze({
         throw new Error("Native Loop is disposed");
       if (name === "loop-init") {
         const output = await initializeProgressFile(directory, argumentsText);
-        await prompt({ sessionID, text: output.created ? `Created ${output.file}.` : `${output.file} already exists; preserved unchanged.`, resume: false });
-        return { handled: true, accepted: true, ...output };
+        const text=output.created ? `Created ${output.file}.` : `${output.file} already exists; preserved unchanged.`;
+        try {
+          if (closed || !await ownsSession(sessionID)) throw new Error("Session changed after progress file initialization");
+          await sendNativeLoopReport(prompt,{sessionID,text},()=>!closed);
+          return {handled:true,accepted:true,...output};
+        } catch(error) {
+          await appendLoopLog(directory,"v2-init-report-unavailable",{sessionID,message:String(error?.message||error)}).catch(()=>{});
+          return {handled:true,accepted:true,...output,warning:text+" Report delivery was not confirmed."};
+        }
       }
       if (["loop-help", "loop-doctor", "loop-logs"].includes(name)) {
         const text = name === "loop-logs" ? await readLoopLogTail(path11.join(stateDir(directory),"loop.log"),60) : name === "loop-doctor" ? `Native OpenCode Loop
@@ -5104,7 +5145,8 @@ Scheduled timers: ${runtime.scheduledCount()}
 Event stream: ${runtime.eventStreamAvailable() ? "connected" : "unavailable; reload OpenCode"}
 Sidebar RPC: ${statusRpcState}
 Use /loop-status for paused/admitted job state.` : HELP;
-        await prompt({ sessionID, text, resume: false });
+        if (closed || !await ownsSession(sessionID)) throw new Error("Loop report session location changed.");
+        await sendNativeLoopReport(prompt,{sessionID,text},()=>!closed);
         return { handled: true, accepted: true };
       }
       const event = { kind: "command", action: "executed", directory, sessionID, name, arguments: argumentsText };
@@ -5112,8 +5154,17 @@ Use /loop-status for paused/admitted job state.` : HELP;
       if (result?.accepted === false)
         throw new Error(result.error || result.blockers?.join(" ") || "Loop command rejected");
       const shouldWake = result?.releasedReservation || (result?.job ? result.job.immediate !== false : ["loop-now", "loop-resume"].includes(name));
-      if (result?.accepted && shouldWake)
-        await runtime.wake(event);
+      if (result?.accepted && shouldWake && !result.warning) {
+        try {
+          const wake=await runtime.wake(event);
+          if (wake?.accepted===false || wake?.reason==="event-stream-unavailable" || wake?.reason==="disposed") {
+            return {...result,warning:"Loop change was saved, but the wake could not be confirmed. Inspect /loop-status before retrying."};
+          }
+        } catch(error) {
+          await appendLoopLog(directory,"v2-command-wake-unavailable",{sessionID,message:String(error?.message||error)}).catch(()=>{});
+          return {...result,warning:"Loop change was saved, but the wake could not be confirmed. Inspect /loop-status before retrying."};
+        }
+      }
       return result;
     }
     try {

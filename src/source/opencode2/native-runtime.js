@@ -28,6 +28,24 @@ async function awaitNativeLoopAdmission(request, timeoutMs = 30000) {
   } finally { clearTimeout(timer); }
 }
 
+export async function sendNativeLoopReport(prompt, request, stillCurrent = () => true) {
+  let timer;
+  try {
+    const response = await Promise.race([
+      new Promise((_,reject)=>{ timer=setTimeout(()=>reject(new Error("Native Loop report delivery timed out; do not automatically resend")),10000); }),
+      Promise.resolve().then(()=>{
+        if (!stillCurrent()) throw new Error("Loop report session changed before delivery");
+        return prompt({...request,resume:false,metadata:{...request.metadata,opencode_loop_v2:true}});
+      }),
+    ]);
+    const payload=response?.data??response;
+    if(response===false || response?.accepted===false || response?.error ||
+       payload===false || payload?.accepted===false || payload?.error) {
+      throw new Error("Native Loop report was rejected; use the local panel or inspect state");
+    }
+  } finally { clearTimeout(timer); }
+}
+
 export function createNativeLoopRuntime(options = {}) {
   if (typeof options.prompt !== "function") throw new TypeError("Native Loop requires prompt()")
   const now = options.now || Date.now
@@ -888,14 +906,21 @@ export function createNativeLoopRuntime(options = {}) {
       if (!await writeState(scope.directory,scope.sessionID,state,{expectedJobs:replacedIDs,replaceName:job.multi?undefined:job.name,newJobID:job.id})) {
         return result({accepted:false,reason:"state-conflict",error:"Loop jobs changed during creation. Reopen status and retry."});
       }
-      await schedule(scope)
-      return result({ accepted: true, job })
+      try { await schedule(scope); }
+      catch (error) {
+        report(error);
+        return result({accepted:true,job,warning:"Loop job was saved, but scheduling could not be confirmed. Inspect /loop-status before retrying."});
+      }
+      return result({ accepted: true, job });
     }
     if (event.name === "loop-status" || event.name === "loop-export") {
       const status = formatOpenCode2LoopStatus(state, now(), {liveReserved:Boolean(scope.active||scope.admissionPending),streamAvailable:!eventStreamLost})
       const text = event.name === "loop-export" ? JSON.stringify(state, null, 2) : status.text
-      await options.prompt({ sessionID: scope.sessionID, text, resume: false, metadata: { opencode_loop_v2: true } })
-      return result({ accepted: true, status })
+      if (!current(scope) || (typeof options.scopeAllowed==="function" && !await options.scopeAllowed(scope))) {
+        return result({accepted:false,error:"Loop report session location changed."});
+      }
+      await sendNativeLoopReport(options.prompt,{sessionID:scope.sessionID,text},()=>current(scope));
+      return result({ accepted: true, status });
     }
     if (!["loop-now", "loop-pause", "loop-resume", "loop-stop", "loop-remove", "loop-clear"].includes(event.name)) return { handled: false }
     if (event.name === "loop-clear" && target.toLowerCase() !== "all") return result({accepted:false,error:"/loop-clear accepts no job selector; use /loop-stop id:<job-id>."})
@@ -937,10 +962,15 @@ export function createNativeLoopRuntime(options = {}) {
     }
     // Do not merge a second deletion from a stale pre-cancellation snapshot.
     // The exact cancellation settlement removes stop-requested jobs itself.
-    if (state.jobs.some(job=>job.id===scope.active?.jobID&&job.paused)) await cancelPending(scope,state);
-    const latest=await read(scope);
-    await schedule(scope);
-    return result({accepted:true,count,target,releasedReservation:hadUnresolved&&!scope.active&&!latest.jobs.some(job=>job.v2Run)});
+    try {
+      if (state.jobs.some(job=>job.id===scope.active?.jobID&&job.paused)) await cancelPending(scope,state);
+      const latest=await read(scope);
+      await schedule(scope);
+      return result({accepted:true,count,target,releasedReservation:hadUnresolved&&!scope.active&&!latest.jobs.some(job=>job.v2Run)});
+    } catch(error) {
+      report(error);
+      return result({accepted:true,count,target,releasedReservation:false,warning:"Loop control change was saved, but its follow-up is uncertain. Inspect /loop-status before retrying."});
+    }
 
   }
 
