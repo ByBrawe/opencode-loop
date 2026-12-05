@@ -120,6 +120,7 @@ export function createOpenCode2EventBridge({
 
     const runtime = event.sessionID ? runtimeManager.observeExternal(event.sessionID) : undefined
     const observed=await onEvent(event, runtime)
+    if (stopped) return undefined
     // A rejected or foreign event must not poison the location cache.
     if (event.sessionID && event.directory && observed !== false) sessionDirectories.set(event.sessionID,event.directory)
 

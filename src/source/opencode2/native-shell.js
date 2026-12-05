@@ -16,12 +16,29 @@ export function createNativeShellHost({ directory, onTerminal, onError = () => {
     const pid = task.child.pid
     task.termination = new Promise((resolve) => {
       if (process.platform === "win32") {
-        const fallback = () => { try { task.child.kill() } catch {} }
+        // A failed or stalled taskkill does not establish process-tree exit.
+        // Bound the helper and retain the reservation on uncertain termination.
+        let killer, timer, finished = false;
+        const finish = (confirmed, error) => {
+          if (finished) return;
+          finished = true;
+          clearTimeout(timer);
+          if (!confirmed) {
+            task.terminationUncertain = true;
+            if (error) report(error);
+            try { if (!task.settled) task.child.kill(); } catch {}
+          }
+          resolve();
+        };
         try {
-          const killer = spawn("taskkill", ["/pid", String(pid), "/t", "/f"], { windowsHide: true, stdio: "ignore" })
-          killer.once("error", (error) => { report(error); fallback(); resolve() })
-          killer.once("close", (code) => { if (code !== 0) fallback(); resolve() })
-        } catch (error) { report(error); fallback(); resolve() }
+          killer = spawn("taskkill", ["/pid", String(pid), "/t", "/f"], { windowsHide: true, stdio: "ignore" });
+          timer = setTimeout(() => {
+            try { killer.kill(); } catch {}
+            finish(false, new Error("Native shell taskkill timed out; reservation retained"));
+          }, 5000);
+          killer.once("error", error => finish(false, error));
+          killer.once("close", code => finish(code === 0, code === 0 ? undefined : new Error("Native shell taskkill did not confirm tree exit")));
+        } catch (error) { finish(false, error); }
       } else {
         try { process.kill(-pid, "SIGTERM") } catch { try { task.child.kill("SIGTERM") } catch {} }
         // A descendant can ignore SIGTERM and close all inherited pipes. The
@@ -61,7 +78,10 @@ export function createNativeShellHost({ directory, onTerminal, onError = () => {
         stdout: task.stdout, stderr: task.stderr,
       }
       task.resolve(event)
-      if (!task.spawnError) Promise.resolve().then(() => onTerminal(event)).catch(report)
+      // A close after a failed spawn with no PID proves no child ran.
+      // Do not suppress that exact terminal, but never invent one for an
+      // unconfirmed process-tree termination.
+      if (!task.terminationUncertain && (!task.spawnError || !child.pid)) Promise.resolve().then(() => onTerminal(event)).catch(report)
     })
     return new Promise((resolve, reject) => {
       child.once("spawn", () => resolve({ id: shellID, status: "running" }))
@@ -74,7 +94,11 @@ export function createNativeShellHost({ directory, onTerminal, onError = () => {
     disposed = true
     const active = [...tasks]
     for (const task of active) { task.cancelled = true; terminate(task) }
-    disposal = Promise.allSettled(active.map((task) => task.closed)).then(() => undefined)
+    let timer;
+    disposal = Promise.race([
+      Promise.allSettled(active.map((task) => task.closed)).then(() => undefined),
+      new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("Native shell cleanup incomplete; unresolved reservations retained")), 10000); }),
+    ]).finally(() => clearTimeout(timer));
     return disposal
   }
   return Object.freeze({ dispatch, dispose, activeCount: () => tasks.size })

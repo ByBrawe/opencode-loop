@@ -1485,10 +1485,12 @@ async function readNativeSessionWithin(getSession, sessionID, signals = []) {
   const abort=()=>rejectWait(new Error("Session lookup cancelled"));
   for (const signal of signals) signal?.addEventListener("abort",abort,{once:true});
   try {
-    return await Promise.race([cancelled,Promise.resolve().then(()=>{
+    const session=await Promise.race([cancelled,Promise.resolve().then(()=>{
       if (signals.some(signal=>signal?.aborted)) throw new Error("Session lookup cancelled");
       return getSession({sessionID});
     })]);
+    if (signals.some(signal=>signal?.aborted)) throw new Error("Session lookup cancelled");
+    return session;
   } finally {
     clearTimeout(timer);
     for (const signal of signals) signal?.removeEventListener("abort",abort);
@@ -1536,28 +1538,29 @@ function createNativeShellHost({ directory, onTerminal, onError = () => {} } = {
     const pid = task.child.pid;
     task.termination = new Promise((resolve) => {
       if (process.platform === "win32") {
-        const fallback = () => {
-          try {
-            task.child.kill();
-          } catch {}
+        // A failed or stalled taskkill does not establish process-tree exit.
+        // Bound the helper and retain the reservation on uncertain termination.
+        let killer, timer, finished = false;
+        const finish = (confirmed, error) => {
+          if (finished) return;
+          finished = true;
+          clearTimeout(timer);
+          if (!confirmed) {
+            task.terminationUncertain = true;
+            if (error) report(error);
+            try { if (!task.settled) task.child.kill(); } catch {}
+          }
+          resolve();
         };
         try {
-          const killer = spawn("taskkill", ["/pid", String(pid), "/t", "/f"], { windowsHide: true, stdio: "ignore" });
-          killer.once("error", (error) => {
-            report(error);
-            fallback();
-            resolve();
-          });
-          killer.once("close", (code) => {
-            if (code !== 0)
-              fallback();
-            resolve();
-          });
-        } catch (error) {
-          report(error);
-          fallback();
-          resolve();
-        }
+          killer = spawn("taskkill", ["/pid", String(pid), "/t", "/f"], { windowsHide: true, stdio: "ignore" });
+          timer = setTimeout(() => {
+            try { killer.kill(); } catch {}
+            finish(false, new Error("Native shell taskkill timed out; reservation retained"));
+          }, 5000);
+          killer.once("error", error => finish(false, error));
+          killer.once("close", code => finish(code === 0, code === 0 ? undefined : new Error("Native shell taskkill did not confirm tree exit")));
+        } catch (error) { finish(false, error); }
       } else {
         try {
           process.kill(-pid, "SIGTERM");
@@ -1617,7 +1620,7 @@ function createNativeShellHost({ directory, onTerminal, onError = () => {} } = {
         stderr: task.stderr
       };
       task.resolve(event);
-      if (!task.spawnError)
+      if (!task.terminationUncertain && (!task.spawnError || !child.pid))
         Promise.resolve().then(() => onTerminal(event)).catch(report);
     });
     return new Promise((resolve, reject) => {
@@ -1637,9 +1640,11 @@ function createNativeShellHost({ directory, onTerminal, onError = () => {} } = {
       task.cancelled = true;
       terminate(task);
     }
-    disposal = Promise.allSettled(active.map((task) => task.closed)).then(() => {
-      return;
-    });
+    let timer;
+    disposal = Promise.race([
+      Promise.allSettled(active.map((task) => task.closed)).then(() => undefined),
+      new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("Native shell cleanup incomplete; unresolved reservations retained")), 10000); }),
+    ]).finally(() => clearTimeout(timer));
     return disposal;
   }
   return Object.freeze({ dispatch, dispose, activeCount: () => tasks.size });
@@ -4049,6 +4054,7 @@ function createOpenCode2EventBridge({
 
     const runtime = event.sessionID ? runtimeManager.observeExternal(event.sessionID) : undefined
     const observed=await onEvent(event, runtime)
+    if (stopped) return undefined
     // A rejected or foreign event must not poison the location cache.
     if (event.sessionID && event.directory && observed !== false) sessionDirectories.set(event.sessionID,event.directory)
 

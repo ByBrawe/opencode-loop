@@ -15,10 +15,12 @@ export async function readNativeSessionWithin(getSession, sessionID, signals = [
   const abort=()=>rejectWait(new Error("Session lookup cancelled"));
   for (const signal of signals) signal?.addEventListener("abort",abort,{once:true});
   try {
-    return await Promise.race([cancelled,Promise.resolve().then(()=>{
+    const session=await Promise.race([cancelled,Promise.resolve().then(()=>{
       if (signals.some(signal=>signal?.aborted)) throw new Error("Session lookup cancelled");
       return getSession({sessionID});
     })]);
+    if (signals.some(signal=>signal?.aborted)) throw new Error("Session lookup cancelled");
+    return session;
   } finally {
     clearTimeout(timer);
     for (const signal of signals) signal?.removeEventListener("abort",abort);
