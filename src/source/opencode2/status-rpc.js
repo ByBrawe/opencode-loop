@@ -3,7 +3,7 @@ import { createHash as dashboardHash } from "node:crypto"
 import { jobRunnable, scheduleDescription, scheduleState } from "../runtime/schedule-policy.js"
 import { peekState } from "../core/state.js"
 import { LoopStatusRpc } from "../status-rpc.js"
-import { formatLoopSidebar } from "../tui/format.js"
+import { formatLoopSidebar, describeScheduleState } from "../tui/format.js"
 import { readNativeSessionWithin } from "./session-location.js"
 
 const unavailable = () => new Error("Loop status is unavailable for this session location.")
@@ -44,7 +44,7 @@ function loopSnapshot(state,now,streamAvailable,liveReserved) {
       if(j.paused){if(streamAvailable)actions.unshift("resume");}else if(jobRunnable(j)){actions.unshift("pause");if(!reserved&&streamAvailable)actions.unshift("now");}
     }else if(valid&&j.v2Run&&!j.paused&&!j.stopRequested)actions.unshift("pause");
     const kind=clean(j.kind||"prompt",20);
-    return {id,kind:"job",title:clean(j.name||id),status,detail:clean(j.pauseReason||j.lastFailureReason||(kind==="prompt"?j.action:"")||""),meta:clean(kind+" · "+scheduleDescription(j)+" · "+scheduleState(j,now)+" · runs "+n(j.runCount)+" · failures "+n(j.failureCount)+(j.v2Run?" · persisted reservation: "+j.v2Run.status+(j.stopRequested?" · awaiting verified terminal event":""):reserved?" · session reserved":"")),current:n(j.runCount),total:n(j.maxRuns),actions};
+    return {id,kind:"job",title:clean(j.name||id),status,detail:clean(j.pauseReason||j.lastFailureReason||(kind==="prompt"?j.action:"")||""),meta:clean(kind+" · "+scheduleDescription(j)+" · "+describeScheduleState(j,now,{reserved,streamAvailable})+" · runs "+n(j.runCount)+" · failures "+n(j.failureCount)+(j.v2Run?" · persisted reservation: "+j.v2Run.status+(j.stopRequested?" · awaiting verified terminal event":""):reserved?" · session reserved":"")),current:n(j.runCount),total:n(j.maxRuns),actions};
   });
   // Include all persisted controls (including watch/limits) and live scheduler
   // availability, but not the wall-clock countdown.

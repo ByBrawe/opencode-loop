@@ -1,27 +1,15 @@
-import { durationToText } from "../core/args.js"
+import { describeScheduleState } from "../tui/format.js"
 import { goalStatusText, isGoalJob, jobLabel } from "../core/jobs.js"
 
-function dueAt(job, current) {
-  if (Number(job?.runNowRequestedAt || 0) > 0) return current
-  const intervalMs = Math.max(0, Number(job?.intervalMs || 0))
-  const lastRunAt = Number(job?.lastRunAt || 0)
-  if (intervalMs === 0) return current
-  if (lastRunAt > 0) return lastRunAt + intervalMs
-  if (job?.immediate === false) {
-    const createdAt = Date.parse(job?.createdAt || "")
-    return (Number.isFinite(createdAt) ? createdAt : current) + intervalMs
-  }
-  return current
-}
-
-export function formatOpenCode2LoopStatus(state, current = Date.now()) {
+export function formatOpenCode2LoopStatus(state, current = Date.now(), options = {}) {
   const jobs = Array.isArray(state?.jobs) ? state.jobs : []
+  const availability={reserved:Boolean(options.liveReserved||jobs.some(job=>job.v2Run)),streamAvailable:options.streamAvailable!==false};
   const lines = jobs.length
     ? jobs.map((job, index) => {
-        const dueIn = Math.max(0, dueAt(job, current) - current)
+        const schedule=describeScheduleState(job,current,availability);
         const flags = [
           isGoalJob(job) ? `goal:${goalStatusText(job)}` : undefined,
-          job.v2Run ? "admission-reserved" : job.paused ? "paused" : job.enabled === false ? "stopped" : "active",
+          job.v2Run ? "admission-reserved" : job.paused ? "paused" : job.enabled === false || (job.maxRuns>0 && (job.runCount||0)>=job.maxRuns) ? "stopped" : "scheduled",
           Number(job.runNowRequestedAt || 0) > 0 ? "run-now" : undefined,
           job.safe ? "safe" : undefined,
           job.askNever ? "ask-never" : undefined,
@@ -33,7 +21,7 @@ export function formatOpenCode2LoopStatus(state, current = Date.now()) {
           job.lastChecklistError ? "checklist-error:" + job.lastChecklistError : undefined,
           !job.maxRuns && !job.maxRuntimeMs && !job.until && !job.stopFile && !job.untilChecklistComplete ? "unlimited" : undefined,
         ].filter(Boolean).join(",")
-        return `${index + 1}. ${job.id}${job.name ? ` (${job.name})` : ""}: ${jobLabel(job)} | runs=${job.runCount || 0} | failures=${job.failureCount || 0} | due in ${durationToText(dueIn)} | ${flags}`
+        return `${index + 1}. ${job.id}${job.name ? ` (${job.name})` : ""}: ${jobLabel(job)} | runs=${job.runCount || 0} | failures=${job.failureCount || 0} | ${schedule} | ${flags}`
       })
     : ["No active loop jobs."]
 

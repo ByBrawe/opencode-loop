@@ -76,10 +76,14 @@ function sidebarJobState(job, availability) {
   return "runnable"
 }
 
-function describeScheduleState(job, current, availability) {
+export function describeScheduleState(job, current, availability) {
   const state = sidebarJobState(job,availability)
   if (state === "stopping") return "stopping; awaiting verified terminal"
-  if (state === "reserved") return "persisted reservation" + (job.v2Run.delivered === true ? "; delivery recorded" : "")
+  if (state === "reserved") {
+    const phase = ["reserved","preparing","admitting"].includes(job.v2Run.phase) ? job.v2Run.phase : "unknown";
+    const detail = job.v2Run.status === "admitted" ? "admitted" : phase;
+    return "persisted reservation (" + detail + ")" + (job.v2Run.delivered === true ? "; delivery recorded" : "");
+  }
   if (state === "waiting-stream") return "scheduler unavailable"
   if (state === "waiting-reservation") return "waiting for session reservation"
   if (state === "stopped") return "stopped"

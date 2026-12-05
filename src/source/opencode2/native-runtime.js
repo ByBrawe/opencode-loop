@@ -140,10 +140,16 @@ export function createNativeLoopRuntime(options = {}) {
     // Do not interpret a persisted reservation as proof of a crashed owner.
     // Another Loop process may still be admitting or executing it.
     const jobs = state.jobs || [];
-    if (!jobs.some(job => eligible(job) && !blocked(job).length)) { clear(scope, "companionTimer"); return; }
+    const reservations = jobs.filter(job=>job.v2Run);
+    const reserved = reservations.length>0;
+    // A lone paused/stopped reservation can still be safely recoverable.
+    // Poll only the new, not-yet-started phase, never assume an admitted
+    // request timed out merely because no other job is runnable.
+    const recoverable = reservations.length===1 && unstartedOwnerCandidate(reservations[0]);
+    const runnable = jobs.some(job=>!job.v2Run && eligible(job) && !blocked(job).length);
+    if (!runnable && !recoverable) { clear(scope,"companionTimer"); return; }
     if (scope.companionTimer !== undefined) return;
-    const reserved = jobs.some(job => job.v2Run)
-    let delay = reserved && jobs.some(job => !job.v2Run && eligible(job) && !blocked(job).length) ? 30_000 : Infinity
+    let delay = reserved && (runnable || recoverable) ? 30000 : Infinity;
     for (const job of reserved ? [] : jobs) {
       if (!eligible(job) || job.v2Run || blocked(job).length) continue
       if (job.watchPaths?.length || job.stopFile || job.until) delay = Math.min(delay, 1000)
@@ -323,7 +329,10 @@ export function createNativeLoopRuntime(options = {}) {
       },10000)) === true;
     } catch (error) { report(error); }
     if (!cancelled || scope.active!==run || run.delivered) return false;
-    const released=await releaseOwnedTerminal(scope,run,live=>refundAdmission(live,run));
+    const released=await releaseOwnedTerminal(scope,run,live=>{
+      if (live.v2Run.delivered===true) return false;
+      refundAdmission(live,run);
+    });
     if (!released) return false;
     if (scope.active===run) delete scope.active;
     clear(scope,"deadline");
@@ -338,7 +347,7 @@ export function createNativeLoopRuntime(options = {}) {
       if (!stillValid()) return false;
       const job = fresh.jobs.find(entry => entry.id === run.jobID);
       if (job?.v2Run?.id !== run.id) return true;
-      update(job);
+      if (update(job) === false) return false;
       delete job.v2Run;
       if (job.stopRequested) fresh.jobs = fresh.jobs.filter(entry => entry.id !== job.id);
       if (await writeState(scope.directory, scope.sessionID, fresh, {expectedReservation})) return true;
@@ -695,14 +704,18 @@ export function createNativeLoopRuntime(options = {}) {
   // Only recover that phase after a same-host owner PID is definitively gone.
   // Older receipts, preparation already started, and ambiguous admissions
   // always remain reserved. Never use elapsed time as ownership evidence.
-  function abandonedBeforePreparation(job) {
+  function unstartedOwnerCandidate(job) {
     const run=job?.v2Run;
-    if (run?.status!=="admitting" || run.phase!=="reserved" ||
-        typeof run.id!=="string" || !/^msg_loop_[0-9a-f]{32}$/.test(run.id) ||
-        run.ownerHost!==loopOwnerHostname() ||
-        !Number.isSafeInteger(run.ownerPID) || run.ownerPID<=0 ||
-        run.ownerPID>2147483647 || run.ownerPID===process.pid) return false;
-    try { process.kill(run.ownerPID,0); return false; }
+    return run?.status==="admitting" && run.phase==="reserved" &&
+      typeof run.id==="string" && /^msg_loop_[0-9a-f]{32}$/.test(run.id) &&
+      run.ownerHost===loopOwnerHostname() &&
+      Number.isSafeInteger(run.ownerPID) && run.ownerPID>0 &&
+      run.ownerPID<=2147483647 && run.ownerPID!==process.pid;
+  }
+
+  function abandonedBeforePreparation(job) {
+    if (!unstartedOwnerCandidate(job)) return false;
+    try { process.kill(job.v2Run.ownerPID,0); return false; }
     catch (error) { return error?.code==="ESRCH"; }
   }
 
@@ -807,7 +820,7 @@ export function createNativeLoopRuntime(options = {}) {
       return result({ accepted: true, job })
     }
     if (event.name === "loop-status" || event.name === "loop-export") {
-      const status = formatOpenCode2LoopStatus(state, now())
+      const status = formatOpenCode2LoopStatus(state, now(), {liveReserved:Boolean(scope.active||scope.admissionPending),streamAvailable:!eventStreamLost})
       const text = event.name === "loop-export" ? JSON.stringify(state, null, 2) : status.text
       await options.prompt({ sessionID: scope.sessionID, text, resume: false, metadata: { opencode_loop_v2: true } })
       return result({ accepted: true, status })
@@ -924,6 +937,7 @@ export function createNativeLoopRuntime(options = {}) {
             const run = scope.active;
             if (run.delivered) return result({reason:"stale-inbox-cancellation"});
             if (!await releaseOwnedTerminal(scope, run, job => {
+              if (job.v2Run.delivered===true) return false;
               refundAdmission(job,run);
               if (!job.stopRequested && !job.paused) policy.pause(job,"inbox-cancelled");
             })) return result({reason:"terminal-release-conflict"});
