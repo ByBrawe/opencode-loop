@@ -184,6 +184,62 @@ export function createNativeLoopRuntime(options = {}) {
     return result({ reason })
   }
 
+  // Refund only an admission charged by this run. A concurrent user edit
+  // must not be overwritten by either the cancel RPC or its inbox event.
+  function refundAdmission(job, run) {
+    if (run.kind === "cadence" || job.v2Run.status !== "admitted" ||
+        run.admittedAt === undefined || job.lastRunAt !== run.admittedAt ||
+        job.runCount !== run.previous.runCount + 1) return;
+    job.runCount = run.previous.runCount;
+    job.lastRunAt = run.previous.lastRunAt;
+    if (run.disabledByAdmission && !job.stopRequested && job.enabled === false &&
+        job.maxRuns === run.admissionMaxRuns) job.enabled = run.previous.enabled;
+  }
+
+  // A host acknowledgement is not permission to merge stale accounting into
+  // a replacement run. Retry a bounded exact-reservation checkpoint, preserving
+  // unrelated concurrent job edits and any user pause/stop.
+  async function checkpointAdmission(scope, run, submitted) {
+    const expectedReservation = {jobID:run.jobID,runID:run.id};
+    const admittedAt = now();
+    for (let attempt=0; attempt<3; attempt++) {
+      const fresh = await read(scope);
+      const live = fresh.jobs.find(entry=>entry.id===run.jobID);
+      if (scope.active !== run || live?.v2Run?.id !== run.id || live.v2Run.status !== "admitting") break;
+      let disabledByAdmission = false;
+      if (run.kind !== "cadence") {
+        if ((live.runCount || 0) !== run.previous.runCount || (live.lastRunAt || 0) !== run.previous.lastRunAt) break;
+        live.runCount = run.previous.runCount + 1;
+        live.lastRunAt = admittedAt;
+        disabledByAdmission = live.enabled !== false && live.maxRuns > 0 && live.runCount >= live.maxRuns;
+        if (disabledByAdmission) live.enabled = false;
+      }
+      if (live.runNowRequestedAt === submitted.runNowRequestedAt) delete live.runNowRequestedAt;
+      if (live.watchTriggered === submitted.watchTriggered) live.watchTriggered = false;
+      live.v2Run = {...live.v2Run, status:"admitted", inboxID:run.inboxID, shellID:run.shellID};
+      if (await writeState(scope.directory,scope.sessionID,fresh,{expectedReservation})) {
+        run.admittedAt = run.kind === "cadence" ? undefined : admittedAt;
+        run.disabledByAdmission = disabledByAdmission;
+        run.admissionMaxRuns = live.maxRuns;
+        return fresh.jobs.find(entry=>entry.id===run.jobID);
+      }
+    }
+    throw new Error("Native admission acknowledged but its exact local checkpoint could not be confirmed");
+  }
+
+  async function pauseUncertainAdmission(scope, run, detail) {
+    const expectedReservation = {jobID:run.jobID,runID:run.id};
+    for (let attempt=0; attempt<3; attempt++) {
+      const fresh = await read(scope);
+      const live = fresh.jobs.find(entry=>entry.id===run.jobID);
+      if (scope.active!==run || live?.v2Run?.id!==run.id) return false;
+      if (!live.stopRequested && !live.paused) policy.pause(live,"admission-uncertain",true);
+      live.lastError=detail;
+      if (await writeState(scope.directory,scope.sessionID,fresh,{expectedReservation})) return true;
+    }
+    return false;
+  }
+
   async function cancelPending(scope, state) {
     const run = scope.active;
     if (!run || run.delivered || !["prompt","command"].includes(run.kind) ||
@@ -199,16 +255,7 @@ export function createNativeLoopRuntime(options = {}) {
       },10000)) === true;
     } catch (error) { report(error); }
     if (!cancelled || scope.active!==run || run.delivered) return false;
-    const released=await releaseOwnedTerminal(scope,run,live=>{
-      // Refund only an exact, charged admission. Keep a later user pause or
-      // stop rather than overwriting the job with the pre-admission snapshot.
-      if (live.v2Run.status==="admitted" && live.runCount===run.previous.runCount+1) {
-        live.runCount=run.previous.runCount;
-        if (live.lastRunAt===run.admittedAt) live.lastRunAt=run.previous.lastRunAt;
-        if (!live.stopRequested && live.enabled===false && live.maxRuns>0 &&
-            run.previous.runCount+1>=live.maxRuns) live.enabled=run.previous.enabled;
-      }
-    });
+    const released=await releaseOwnedTerminal(scope,run,live=>refundAdmission(live,run));
     if (!released) return false;
     if (scope.active===run) delete scope.active;
     clear(scope,"deadline");
@@ -272,7 +319,7 @@ export function createNativeLoopRuntime(options = {}) {
         const live = fresh.jobs.find(entry=>entry.id===run.jobID);
         return settled() && !run.foreground && JSON.stringify(live) === baseline;
       };
-      let review = Boolean(run.finalizationStarted);
+      let review = Boolean(run.finalizationStarted) || job.v2Run.status !== "admitted";
       if (["compact","cadence"].includes(run.kind)) {
         job.lastCompactAt = now();
         job.lastCompactRunCount = job.runCount || 0;
@@ -492,16 +539,7 @@ export function createNativeLoopRuntime(options = {}) {
       }
       run.inboxID = confirmedID || request.id;
       run.shellID = kind === "shell" ? (confirmedID || request.id) : undefined;
-      if (kind !== "cadence") {
-        job.runCount = (job.runCount || 0) + 1
-        job.lastRunAt = now();
-        run.admittedAt = job.lastRunAt;
-        if (job.maxRuns > 0 && job.runCount >= job.maxRuns) job.enabled = false
-      }
-      delete job.runNowRequestedAt
-      job.watchTriggered = false
-      job.v2Run = { ...job.v2Run, status: "admitted", inboxID: run.inboxID, shellID: run.shellID }
-      await save(scope, state)
+      job = await checkpointAdmission(scope,run,job);
       await note(scope, "admitted", { jobID: job.id, kind, inboxID: run.inboxID, runCount: job.runCount })
       if (!eventStreamLost && current(scope) && job.timeoutMs > 0) {
         scope.deadline = setTimer(() => enqueue(scope, () => scope.active === run ? pauseActive(scope, "timeout-waiting-for-host-boundary") : result()).catch(report), Math.min(job.timeoutMs, 2_147_483_647))
@@ -543,11 +581,10 @@ export function createNativeLoopRuntime(options = {}) {
       }
       // A lost response may follow a successful host admission. Preserve its ID
       // and pause instead of charging a run or blindly creating another input.
-      policy.pause(job, "admission-uncertain", true)
-      job.lastError = error instanceof Error ? error.message : String(error)
-      await save(scope, state)
-      await note(scope, "admission-failed", { jobID: job.id, message: job.lastError })
-      return result({ reason: "admission-uncertain", error: job.lastError })
+      const detail = error instanceof Error ? error.message : String(error);
+      const preserved = await pauseUncertainAdmission(scope,run,detail);
+      await note(scope,"admission-failed",{jobID:run.jobID,message:detail,checkpointPreserved:preserved});
+      return result({reason:"admission-uncertain",error:detail});
     }
   }
 
@@ -742,12 +779,8 @@ export function createNativeLoopRuntime(options = {}) {
             const run = scope.active;
             if (run.delivered) return result({reason:"stale-inbox-cancellation"});
             if (!await releaseOwnedTerminal(scope, run, job => {
-              // The same durable run is still present; refund only its
-              // confirmed admission, not counters changed by another writer.
-              if (job.v2Run.status === "admitted" && job.runCount === run.previous.runCount + 1) {
-                Object.assign(job, run.previous);
-              }
-              if (!job.stopRequested) policy.pause(job,"inbox-cancelled");
+              refundAdmission(job,run);
+              if (!job.stopRequested && !job.paused) policy.pause(job,"inbox-cancelled");
             })) return result({reason:"terminal-release-conflict"});
             if (scope.active===run) delete scope.active;
             clear(scope,"deadline");
