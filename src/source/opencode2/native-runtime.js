@@ -240,6 +240,54 @@ export function createNativeLoopRuntime(options = {}) {
     return false;
   }
 
+  // A restart loses the in-memory run, not the durable admission. Only an
+  // exact native prompt cancellation can settle that orphan here. An idle
+  // event, a missing inbox item or elapsed time is not terminal evidence.
+  async function recoverCancelledPrompt(scope, event) {
+    if (event.nativeInboxEvent !== true || event.action !== "cancelled" ||
+        typeof event.inboxID !== "string" || !/^msg_loop_[0-9a-f]{32}$/.test(event.inboxID)) return undefined;
+    const allowed = () => current(scope) && !eventStreamLost && !scope.active && !scope.admissionPending;
+    if (!allowed()) return undefined;
+    for (let attempt=0; attempt<3; attempt++) {
+      const state = await read(scope);
+      if (!allowed()) return undefined;
+      const matches = state.jobs.filter(job => job.v2Run?.id===event.inboxID &&
+        job.v2Run.inboxID===event.inboxID && job.v2Run.kind==="prompt" &&
+        job.v2Run.status==="admitted" && job.v2Run.delivered!==true);
+      if (matches.length!==1) return undefined;
+      const job = matches[0];
+      const expectedReservation = {jobID:job.id,runID:job.v2Run.id};
+      // No reliable pre-admission counters survived older restarts. Keep
+      // accounting unchanged and require a deliberate resume, never replay.
+      if (!job.stopRequested) policy.pause(job,"recovered-inbox-cancelled");
+      delete job.v2Run;
+      if (job.stopRequested) state.jobs=state.jobs.filter(entry=>entry.id!==job.id);
+      if (!allowed()) return undefined;
+      if (await writeState(scope.directory,scope.sessionID,state,{expectedReservation})) {
+        await note(scope,"recovered-inbox-cancelled",{jobID:job.id,inboxID:event.inboxID});
+        return result({reason:"recovered-inbox-cancelled"});
+      }
+    }
+    return result({reason:"terminal-release-conflict"});
+  }
+
+  // Record delivery on the same reservation so a later replayed cancellation
+  // cannot release a delivered prompt merely because the runtime restarted.
+  async function checkpointDelivery(scope, run) {
+    if (run.kind!=="prompt") return;
+    const expectedReservation = {jobID:run.jobID,runID:run.id};
+    for (let attempt=0; attempt<3; attempt++) {
+      if (!current(scope) || eventStreamLost || scope.active!==run) return;
+      const state=await read(scope);
+      const job=state.jobs.find(entry=>entry.id===run.jobID);
+      if (!current(scope) || eventStreamLost || scope.active!==run || job?.v2Run?.id!==run.id) return;
+      if (job.v2Run.delivered===true) return;
+      job.v2Run={...job.v2Run,delivered:true};
+      if (await writeState(scope.directory,scope.sessionID,state,{expectedReservation})) return;
+    }
+    await note(scope,"delivery-checkpoint-conflict",{jobID:run.jobID,runID:run.id});
+  }
+
   async function cancelPending(scope, state) {
     const run = scope.active;
     if (!run || run.delivered || !["prompt","command"].includes(run.kind) ||
@@ -773,8 +821,16 @@ export function createNativeLoopRuntime(options = {}) {
     return enqueue(scope, async () => {
       if (event.kind === "command" && event.action === "executed") return command(scope, event)
       if (event.kind === "inbox") {
+        if (!scope.active) {
+          const recovered=await recoverCancelledPrompt(scope,event);
+          if (recovered) return recovered;
+        }
         if (scope.active && event.inboxID && (scope.active.inboxID === event.inboxID || scope.active.id === event.inboxID)) {
-          if (event.action === "delivered") scope.active.delivered = true
+          if (event.action === "delivered") {
+            const run=scope.active;
+            run.delivered=true;
+            await checkpointDelivery(scope,run);
+          }
           if (event.action === "cancelled") {
             const run = scope.active;
             if (run.delivered) return result({reason:"stale-inbox-cancellation"});

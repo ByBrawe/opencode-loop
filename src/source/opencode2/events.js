@@ -63,7 +63,7 @@ export function normalizeOpenCode2NativeEvent(raw) {
 
   if (type === "session.inbox.delivered" || type === "session.inbox.cancelled") {
     if (!sessionID || !text(data.inboxID)) return undefined
-    return Object.freeze({ kind: "inbox", action: type.endsWith("delivered") ? "delivered" : "cancelled", sessionID, directory, inboxID: data.inboxID })
+    return Object.freeze({ kind: "inbox", action: type.endsWith("delivered") ? "delivered" : "cancelled", nativeInboxEvent: true, sessionID, directory, inboxID: data.inboxID })
   }
   if (["session.compaction.started", "session.compaction.ended", "session.compaction.failed"].includes(type)) {
     if (!sessionID) return undefined
