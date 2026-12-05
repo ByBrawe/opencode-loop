@@ -5,7 +5,7 @@ import { parseLoopArgs, splitFirst } from "../core/args.js"
 import { actionKind, matchJob, presetDefaults, applyTestfixPreset } from "../core/jobs.js"
 import { normalizeLoopScheduleArgs } from "../core/schedule-syntax.js"
 import { OPENCODE_LOOP_V2_PRESET_NAMES } from "./commands.js"
-import { readState, writeState, removeState } from "../core/state.js"
+import { readState, writeState, removeState, withGoalAdmissionLease } from "../core/state.js"
 import { appendLoopLog } from "../core/process.js"
 import { formatOpenCode2LoopStatus } from "./status.js"
 import { createNativeJobPolicy } from "./native-policy.js"
@@ -473,10 +473,32 @@ export function createNativeLoopRuntime(options = {}) {
     }
     scope.admissionPending = true
     job.v2Run = { id: run.id, kind, status: "admitting", phase: "preparing", createdAt: run.createdAt }
-    let claimed
+    let claimed = false
+    let peerBlocked = false
     try {
-      claimed = await writeState(scope.directory, scope.sessionID, state, { admission: { jobID: run.jobID, runID: run.id } })
+      const installed = typeof options.dedicatedGoalInstalled !== "function" || await options.dedicatedGoalInstalled()
+      const claim = async () => {
+        if (!isCurrent()) return false
+        // Recheck the private Goal shard only inside the shared lease. The
+        // pre-lock native RPC checks cannot serialize independent writers.
+        if (installed && await nativeGoalReservesSession(scope.directory,scope.sessionID)) {
+          peerBlocked=true
+          return false
+        }
+        if (!isCurrent()) return false
+        return writeState(scope.directory,scope.sessionID,state,{admission:{jobID:run.jobID,runID:run.id}})
+      }
+      claimed = installed ? await withGoalAdmissionLease(scope.directory,scope.sessionID,claim) : await claim()
+    } catch (error) {
+      report(error)
+      await note(scope,"admission-lease-error",{jobID:run.jobID,message:String(error?.message||error)})
+      // A release failure after publication leaves a durable reservation.
+      // Never invoke the host when the write/lease result is uncertain.
     } finally { scope.admissionPending = false }
+    if (peerBlocked) {
+      deferForGoal(scope)
+      return result({reason:"goal-owns-session"})
+    }
     if (!claimed) {
       await note(scope, "admission-conflict", { jobID: run.jobID })
       await schedule(scope)

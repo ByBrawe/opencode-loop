@@ -1,3 +1,4 @@
+import { createHash as goalLeaseHash } from "node:crypto";
 // @bun
 // src/source/legacy-v1.js
 import { tool } from "@opencode-ai/plugin/tool";
@@ -455,198 +456,208 @@ async function assertStatePathSafe(directory, target) {
       throw stateLockError("unsafe_path", `symbolic link or junction: ${current}`);
   }
 }
-function stateProcessLockOwner() {
-  const token = stateLockRandomUUID();
+function stateProcessLockOwner(prefix = "loop-lock") {
+  const token = stateLockRandomUUID()
   return {
-    schemaVersion: 1,
-    pid: process.pid,
-    token,
-    acquiredAt: Date.now(),
-    candidateName: `.loop-lock-${process.pid}-${token}.json`
-  };
+    schemaVersion: 1, pid: process.pid, token, acquiredAt: Date.now(),
+    candidateName: `.${prefix}-${process.pid}-${token}.json`,
+  }
 }
-function stateProcessLockOwnerValid(owner) {
-  return owner?.schemaVersion === 1 && Number.isSafeInteger(owner.pid) && owner.pid > 0 && typeof owner.token === "string" && /^[0-9a-f-]{36}$/i.test(owner.token) && Number.isFinite(owner.acquiredAt) && owner.acquiredAt > 0 && owner.candidateName === `.loop-lock-${owner.pid}-${owner.token}.json` && path.basename(owner.candidateName) === owner.candidateName;
+
+function stateProcessLockOwnerValid(owner, goalPeer = false) {
+  const prefixes=goalPeer?["lock-owner","cleanup-owner"]:["loop-lock"];
+  return owner?.schemaVersion === 1
+    && Number.isSafeInteger(owner.pid) && owner.pid > 0 && owner.pid <= 2147483647
+    && typeof owner.token === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(owner.token)
+    && Number.isFinite(owner.acquiredAt) && owner.acquiredAt > 0
+    && prefixes.some(prefix=>owner.candidateName===`.${prefix}-${owner.pid}-${owner.token}.json`)
+    && path.basename(owner.candidateName) === owner.candidateName
 }
-async function readStateProcessOwner(file) {
-  let raw;
-  for (let attempt = 0;; attempt++) {
+
+async function readStateProcessOwner(file, goalPeer = false) {
+  let raw
+  for (let attempt = 0; ; attempt++) {
     try {
+      const info=await fs.lstat(file);
+      if (!info.isFile() || info.isSymbolicLink() || info.size>4096) throw stateLockError("invalid_owner",`invalid lock file at ${file}`);
       raw = await fs.readFile(file, "utf8");
+      if (Buffer.byteLength(raw,"utf8")>4096) throw stateLockError("invalid_owner",`oversized lock metadata at ${file}`);
       break;
-    } catch (error) {
-      if (error?.code === "ENOENT")
-        return null;
-      if (process.platform !== "win32" || !["EPERM", "EACCES", "EBUSY"].includes(error?.code) || attempt >= 5)
-        throw error;
-      await delay(10 * (attempt + 1));
+    }
+    catch (error) {
+      if (error?.code === "ENOENT") return null
+      if (process.platform !== "win32" || !["EPERM", "EACCES", "EBUSY"].includes(error?.code) || attempt >= 5) throw error
+      await delay(10 * (attempt + 1))
     }
   }
+  // An exclusive-file fallback publishes an empty lock briefly before
+  // writing its owner. Allow a bounded read retry; stale empty locks still
+  // fail closed rather than being taken over.
   if (raw.length === 0) {
-    for (let attempt = 0;attempt < 8 && raw.length === 0; attempt++) {
-      await delay(10 * (attempt + 1));
-      try {
-        raw = await fs.readFile(file, "utf8");
-      } catch (error) {
-        if (error?.code === "ENOENT")
-          return null;
-        throw error;
+    for (let attempt = 0; attempt < 8 && raw.length === 0; attempt++) {
+      await delay(10 * (attempt + 1))
+      try { raw = await fs.readFile(file, "utf8") }
+      catch (error) {
+        if (error?.code === "ENOENT") return null
+        throw error
       }
     }
   }
-  let owner;
-  try {
-    owner = JSON.parse(raw);
-  } catch {
-    throw stateLockError("invalid_owner", `corrupt lock metadata at ${file}`);
-  }
-  if (!stateProcessLockOwnerValid(owner))
-    throw stateLockError("invalid_owner", `invalid lock metadata at ${file}`);
-  return owner;
+  let owner
+  try { owner = JSON.parse(raw) }
+  catch { throw stateLockError("invalid_owner", `corrupt lock metadata at ${file}`) }
+  if (!stateProcessLockOwnerValid(owner, goalPeer)) throw stateLockError("invalid_owner", `invalid lock metadata at ${file}`)
+  return owner
 }
+
 function stateProcessAlive(pid) {
-  if (pid === process.pid)
-    return true;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return error?.code !== "ESRCH";
-  }
+  if (pid === process.pid) return true
+  try { process.kill(pid, 0); return true }
+  catch (error) { return error?.code !== "ESRCH" }
 }
+
 async function removeStateProcessFile(file) {
-  for (let attempt = 0;; attempt++) {
-    try {
-      await fs.rm(file, { force: true });
-      return;
-    } catch (error) {
-      if (process.platform !== "win32" || !["EPERM", "EACCES", "EBUSY"].includes(error?.code) || attempt >= 5)
-        throw error;
-      await delay(10 * (attempt + 1));
+  for (let attempt = 0; ; attempt++) {
+    try { await fs.rm(file, { force: true }); return }
+    catch (error) {
+      if (process.platform !== "win32" || !["EPERM", "EACCES", "EBUSY"].includes(error?.code) || attempt >= 5) throw error
+      await delay(10 * (attempt + 1))
     }
   }
 }
+
+// Keep atomic hard links on capable volumes. FAT/exFAT and some remote volumes
+// reject them, so fall back to exclusive creation (O_EXCL) without overwriting
+// any existing live lock or stale-owner cleanup election.
 async function claimStateProcessLock(candidate, canonical) {
-  for (let attempt = 0;; attempt++) {
-    try {
-      await fs.link(candidate, canonical);
-      return true;
-    } catch (error) {
-      if (error?.code === "EEXIST")
-        return false;
+  for (let attempt = 0; ; attempt++) {
+    try { await fs.link(candidate, canonical); return true }
+    catch (error) {
+      if (error?.code === "EEXIST") return false
       if (["EISDIR", "ENOTSUP", "EOPNOTSUPP", "ENOSYS", "EPERM", "EACCES"].includes(error?.code)) {
-        const contents = await fs.readFile(candidate);
-        let handle;
-        try {
-          handle = await fs.open(canonical, "wx", 384);
-        } catch (failure) {
-          if (failure?.code === "EEXIST")
-            return false;
-          throw failure;
+        const contents = await fs.readFile(candidate)
+        let handle
+        try { handle = await fs.open(canonical, "wx", 0o600) }
+        catch (failure) {
+          if (failure?.code === "EEXIST") return false
+          throw failure
         }
-        try {
-          await handle.writeFile(contents);
-        } catch (failure) {
-          await handle.close().catch(() => {});
-          await removeStateProcessFile(canonical).catch(() => {});
-          throw failure;
+        try { await handle.writeFile(contents) }
+        catch (failure) {
+          await handle.close().catch(() => {})
+          await removeStateProcessFile(canonical).catch(() => {})
+          throw failure
         }
-        await handle.close();
-        return true;
+        await handle.close()
+        return true
       }
-      if (process.platform !== "win32" || !["EPERM", "EACCES", "EBUSY"].includes(error?.code) || attempt >= 5)
-        throw error;
-      await delay(10 * (attempt + 1));
+      if (process.platform !== "win32" || !["EPERM", "EACCES", "EBUSY"].includes(error?.code) || attempt >= 5) throw error
+      await delay(10 * (attempt + 1))
     }
   }
 }
-async function createStateLockCandidate(directory, owner) {
-  const candidate = path.join(stateDir(directory), owner.candidateName);
-  await assertStatePathSafe(directory, candidate);
-  await fs.writeFile(candidate, `${JSON.stringify(owner)}
-`, { flag: "wx", mode: 384 });
-  return candidate;
+
+async function createStateLockCandidate(directory, owner, lockRoot = stateDir(directory)) {
+  const candidate = path.join(lockRoot, owner.candidateName)
+  await assertStatePathSafe(directory, candidate)
+  await fs.writeFile(candidate, `${JSON.stringify(owner)}\n`, { flag: "wx", mode: 0o600 })
+  return candidate
 }
-async function recoverDeadStateProcessLock(directory, canonical, stale, depth = 0) {
-  const cleanupFile = `${canonical}.cleanup`;
-  const cleanupOwner = stateProcessLockOwner();
-  const cleanupCandidate = await createStateLockCandidate(directory, cleanupOwner);
-  let elected = false;
+
+// A cleanup-election hard link prevents two processes from deleting a newer
+// lock while reclaiming a dead owner. Never reclaim a live or corrupt owner.
+async function recoverDeadStateProcessLock(directory, canonical, stale, depth = 0, goalPeer = false, lockRoot = stateDir(directory)) {
+  const cleanupFile = `${canonical}.cleanup`
+  const cleanupOwner = stateProcessLockOwner(goalPeer ? "cleanup-owner" : "loop-lock")
+  const cleanupCandidate = await createStateLockCandidate(directory, cleanupOwner, lockRoot)
+  let elected = false
   try {
-    await assertStatePathSafe(directory, cleanupFile);
-    elected = await claimStateProcessLock(cleanupCandidate, cleanupFile);
+    await assertStatePathSafe(directory, cleanupFile)
+    elected = await claimStateProcessLock(cleanupCandidate, cleanupFile)
     if (!elected) {
-      const existing = await readStateProcessOwner(cleanupFile);
+      // The previous cleanup winner may itself have crashed. Reclaim that
+      // dead election through another hard-linked, owner-verified election.
+      // Never blindly unlink the election path: a live winner may replace it.
+      const existing = await readStateProcessOwner(cleanupFile,goalPeer)
       if (existing && !stateProcessAlive(existing.pid)) {
-        if (depth >= 6)
-          throw stateLockError("recovery_depth", `too many orphaned cleanup elections for ${canonical}`);
-        await recoverDeadStateProcessLock(directory, cleanupFile, existing, depth + 1);
+        if (depth >= 6) throw stateLockError("recovery_depth", `too many orphaned cleanup elections for ${canonical}`)
+        await recoverDeadStateProcessLock(directory, cleanupFile, existing, depth + 1, goalPeer, lockRoot)
       }
-      return false;
+      return false
     }
-    const current = await readStateProcessOwner(canonical);
-    if (!current || current.token !== stale.token || current.pid !== stale.pid || stateProcessAlive(current.pid))
-      return false;
-    await assertStatePathSafe(directory, canonical);
-    await removeStateProcessFile(canonical);
-    const staleCandidate = path.join(stateDir(directory), current.candidateName);
-    await assertStatePathSafe(directory, staleCandidate);
-    await removeStateProcessFile(staleCandidate).catch(() => {});
-    return true;
+    const current = await readStateProcessOwner(canonical,goalPeer)
+    if (!current || current.token !== stale.token || current.pid !== stale.pid || stateProcessAlive(current.pid)) return false
+    await assertStatePathSafe(directory, canonical)
+    await removeStateProcessFile(canonical)
+    const staleCandidate = path.join(lockRoot, current.candidateName)
+    await assertStatePathSafe(directory, staleCandidate)
+    await removeStateProcessFile(staleCandidate).catch(() => {})
+    return true
   } finally {
     if (elected) {
-      const current = await readStateProcessOwner(cleanupFile).catch(() => null);
-      if (current?.token === cleanupOwner.token)
-        await removeStateProcessFile(cleanupFile);
+      const current = await readStateProcessOwner(cleanupFile,goalPeer).catch(() => null)
+      if (current?.token === cleanupOwner.token) await removeStateProcessFile(cleanupFile)
     }
-    await removeStateProcessFile(cleanupCandidate).catch(() => {});
+    await removeStateProcessFile(cleanupCandidate).catch(() => {})
   }
 }
-async function acquireStateProcessLock(directory, sessionID) {
-  const targetDirectory = stateDir(directory);
-  await assertStatePathSafe(directory, targetDirectory);
-  await ensureStateDir(directory);
-  await assertStatePathSafe(directory, targetDirectory);
-  const target = statePath(directory, sessionID);
-  const canonical = `${target}.lock`;
-  await assertStatePathSafe(directory, target);
-  await assertStatePathSafe(directory, canonical);
-  const owner = stateProcessLockOwner();
-  const candidate = await createStateLockCandidate(directory, owner);
-  const started = Date.now();
-  let acquired = false;
+
+async function acquireStateProcessLock(directory, sessionID, goalPeer = false) {
+  // Use the exact existing Goal process lease protocol for V2 peer admission.
+  // The ordinary Loop shard lock stays independent. Always acquire Goal first
+  // and Loop second; Goal never waits for the Loop lock while reading its shard.
+  const targetDirectory = goalPeer ? path.join(directory,".opencode","goal-locks") : stateDir(directory)
+  await assertStatePathSafe(directory, targetDirectory)
+  if (goalPeer) await fs.mkdir(targetDirectory,{recursive:true})
+  else await ensureStateDir(directory)
+  await assertStatePathSafe(directory, targetDirectory)
+  const target = goalPeer ? path.join(targetDirectory,goalLeaseHash("sha256").update(sessionID).digest("hex").slice(0,32)) : statePath(directory, sessionID)
+  const canonical = `${target}.lock`
+  await assertStatePathSafe(directory, targetDirectory)
+  await assertStatePathSafe(directory, canonical)
+  const owner = stateProcessLockOwner(goalPeer ? "lock-owner" : "loop-lock")
+  const candidate = await createStateLockCandidate(directory, owner, targetDirectory)
+  const started = performance.now()
+  let acquired = false
   try {
     while (true) {
-      await assertStatePathSafe(directory, canonical);
+      await assertStatePathSafe(directory, canonical)
       if (await claimStateProcessLock(candidate, canonical)) {
-        acquired = true;
-        break;
+        acquired = true
+        break
       }
-      const current = await readStateProcessOwner(canonical);
-      if (current && !stateProcessAlive(current.pid))
-        await recoverDeadStateProcessLock(directory, canonical, current);
-      if (Date.now() - started >= STATE_PROCESS_LOCK_TIMEOUT_MS) {
-        throw stateLockError("timeout", `session ${sessionID} remained locked for ${STATE_PROCESS_LOCK_TIMEOUT_MS}ms`);
+      const current = await readStateProcessOwner(canonical,goalPeer)
+      if (current && !stateProcessAlive(current.pid)) await recoverDeadStateProcessLock(directory, canonical, current, 0, goalPeer, targetDirectory)
+      if (performance.now() - started >= STATE_PROCESS_LOCK_TIMEOUT_MS) {
+        throw stateLockError("timeout", `session ${sessionID} remained locked for ${STATE_PROCESS_LOCK_TIMEOUT_MS}ms`)
       }
-      await delay(STATE_PROCESS_LOCK_POLL_MS);
+      await delay(STATE_PROCESS_LOCK_POLL_MS)
     }
     return async () => {
-      const current = await readStateProcessOwner(canonical);
+      const current = await readStateProcessOwner(canonical,goalPeer)
       if (current?.token !== owner.token || current.pid !== owner.pid) {
-        throw stateLockError("lost", `session ${sessionID} lock ownership changed`);
+        throw stateLockError("lost", `session ${sessionID} lock ownership changed`)
       }
-      await assertStatePathSafe(directory, canonical);
-      await removeStateProcessFile(canonical);
-      await removeStateProcessFile(candidate);
-    };
-  } catch (error) {
-    if (acquired && (await readStateProcessOwner(canonical).catch(() => null))?.token === owner.token) {
-      await removeStateProcessFile(canonical).catch(() => {});
+      await assertStatePathSafe(directory, canonical)
+      await removeStateProcessFile(canonical)
+      await removeStateProcessFile(candidate)
     }
-    await removeStateProcessFile(candidate).catch(() => {});
-    throw error;
+  } catch (error) {
+    if (acquired && (await readStateProcessOwner(canonical,goalPeer).catch(() => null))?.token === owner.token) {
+      await removeStateProcessFile(canonical).catch(() => {})
+    }
+    await removeStateProcessFile(candidate).catch(() => {})
+    throw error
   }
 }
+
+// Keep the cross-plugin lease only around the durable reservation commit,
+// never around host execution, RPC or user-configured pre/postrun commands.
+async function withGoalAdmissionLease(directory,sessionID,fn) {
+  const release=await acquireStateProcessLock(directory,sessionID,true)
+  try { return await fn() } finally { await release() }
+}
+
 function stateLockKey(directory, sessionID) {
   return `${path.resolve(directory)}:${safeID(sessionID)}`;
 }
