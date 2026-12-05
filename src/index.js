@@ -708,30 +708,70 @@ function assertStoredLoopJobs(jobs) {
   return jobs;
 }
 
+// Match the companion Goal reservation reader's existing 8 MB boundary.
+// Do not read unbounded data, follow an unexpected file identity, or repair
+// invalid UTF-8 by silently replacing bytes.
+const MAX_LOOP_SHARD_BYTES = 8_000_000;
+async function readLoopShardBytes(file) {
+  const before=await fs.lstat(file);
+  if (!before.isFile() || before.isSymbolicLink() || before.size>MAX_LOOP_SHARD_BYTES) {
+    throw stateLockError("invalid_shard","not a bounded regular state file: "+file);
+  }
+  const handle=await fs.open(file,"r");
+  try {
+    const opened=await handle.stat();
+    if (!opened.isFile() || opened.size>MAX_LOOP_SHARD_BYTES || before.dev!==opened.dev || before.ino!==opened.ino) {
+      throw stateLockError("invalid_shard","state file changed during open: "+file);
+    }
+    const chunks=[];
+    let offset=0;
+    while (offset<=MAX_LOOP_SHARD_BYTES) {
+      const chunk=Buffer.allocUnsafe(Math.min(65536,MAX_LOOP_SHARD_BYTES+1-offset));
+      const {bytesRead}=await handle.read(chunk,0,chunk.length,offset);
+      if (!bytesRead) break;
+      chunks.push(chunk.subarray(0,bytesRead));
+      offset+=bytesRead;
+    }
+    if (offset>MAX_LOOP_SHARD_BYTES) throw stateLockError("invalid_shard","state file exceeds limit: "+file);
+    return Buffer.concat(chunks,offset);
+  } finally { await handle.close(); }
+}
+
 async function readStateFile(directory, sessionID, { backupCorrupt = true } = {}) {
   const target = statePath(directory, sessionID);
   await assertStatePathSafe(directory, target);
+  let invalidBytes;
   const attempts = 5;
-  for (let attempt = 0;attempt < attempts; attempt++) {
+  for (let attempt=0;attempt<attempts;attempt++) {
+    let bytes;
     try {
-      const parsed = JSON.parse(await fs.readFile(target, "utf8"));
-      if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.jobs)) {
+      bytes=await readLoopShardBytes(target);
+      let decoded;
+      try { decoded=new TextDecoder("utf-8",{fatal:true}).decode(bytes); }
+      catch { throw new SyntaxError("invalid Loop state UTF-8"); }
+      const parsed=JSON.parse(decoded);
+      if (!parsed || typeof parsed!=="object" || !Array.isArray(parsed.jobs)) {
         throw new SyntaxError("invalid Loop state schema: jobs must be an array");
       }
-      return { version: 4, jobs: assertStoredLoopJobs(parsed.jobs) };
+      return {version:4,jobs:assertStoredLoopJobs(parsed.jobs)};
     } catch (error) {
-      if (error?.code === "ENOENT")
-        return { version: 4, jobs: [] };
-      const transient = error instanceof SyntaxError || isRetriableStateWriteError(error);
-      if (!transient || attempt === attempts - 1)
-        break;
-      await delay(25 * (attempt + 1));
+      if (error?.code==="ENOENT") return {version:4,jobs:[]};
+      invalidBytes=error instanceof SyntaxError?bytes:undefined;
+      const transient=error instanceof SyntaxError || isRetriableStateWriteError(error);
+      if (!transient || attempt===attempts-1) break;
+      await delay(25*(attempt+1));
     }
   }
-  if (backupCorrupt) {
+  // Preserve exactly the invalid bytes once per distinct content. A scheduler
+  // repeatedly observing the same corrupt shard cannot fill the disk with copies.
+  // Unreadable, oversized or non-regular files are left untouched.
+  if (backupCorrupt && invalidBytes) {
     try {
       await ensureStateDir(directory);
-      await fs.copyFile(target, `${target}.corrupt-${Date.now()}`);
+      const digest=goalLeaseHash("sha256").update(invalidBytes).digest("hex");
+      const backup=target+".corrupt-"+digest;
+      await assertStatePathSafe(directory,backup);
+      await fs.writeFile(backup,invalidBytes,{flag:"wx",mode:0o600});
     } catch {}
   }
   throw new Error(`OpenCode Loop state at ${target} could not be read; refusing to replace persisted jobs.`);
@@ -772,6 +812,10 @@ async function writeFileAtomically(target, contents, options = {}) {
     for (let attempt = 0; attempt < attempts; attempt++) {
       try {
         await fs.rename(temp, target);
+        // Rename already committed; directory fsync is best-effort only.
+        if (process.platform!=="win32") {
+          try { const dir=await fs.open(path.dirname(target),"r"); try { await dir.sync(); } finally { await dir.close(); } } catch {}
+        }
         return;
       } catch (error) {
         if (!isRetriableStateWriteError(error) || attempt === attempts - 1) throw error;
@@ -896,6 +940,7 @@ async function writeState(directory, sessionID, state, { admission, expectedRese
       !jobs.some(job => job?.id === admission.jobID && job.v2Run?.id === admission.runID))) return false;
     assertStoredLoopJobs(jobs);
     const payload = JSON.stringify({ version: 4, jobs }, null, 2);
+    if (Buffer.byteLength(payload,"utf8")>MAX_LOOP_SHARD_BYTES) throw new Error("Loop state exceeds 8 MB; existing state was not replaced.");
     await writeFileAtomically(target, payload);
     state.jobs = structuredClone(jobs);
     if (Array.isArray(baseline))
