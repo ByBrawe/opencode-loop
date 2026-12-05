@@ -2495,7 +2495,8 @@ function createNativeLoopRuntime(options = {}) {
   async function note(scope, name, detail = {}) {
     await appendLoopLog(scope.directory, `v2-native-${name}`, { sessionID: scope.sessionID, ...detail });
   }
-  async function pauseActive(scope, reason, failed = true) {
+  async function pauseActive(scope, reason, failed = true, stillValid = () => !eventStreamLost && current(scope)) {
+    if (!stillValid()) return result({reason:"pause-conflict"});
     clear(scope, "deadline");
     const run = scope.active;
     if (!run) return result({reason:"no-owned-run"});
@@ -2503,13 +2504,14 @@ function createNativeLoopRuntime(options = {}) {
     for (let attempt=0;attempt<3;attempt++) {
       const state=await read(scope);
       const job=state.jobs.find(entry=>entry.id===run.jobID);
-      if (!current(scope) || scope.active!==run || job?.v2Run?.id!==run.id) return result({reason:"pause-conflict"});
+      if (!stillValid() || scope.active!==run || job?.v2Run?.id!==run.id) return result({reason:"pause-conflict"});
       // A late timeout or host error cannot replace an explicit stop/pause
       // or increment the failure counter a second time.
       if (!job.paused && !job.stopRequested) {
         policy.pause(job,reason,failed);
         if (!await writeState(scope.directory,scope.sessionID,state,{expectedReservation})) continue;
       }
+      if (!stillValid()) return result({reason:"pause-conflict"});
       await cancelPending(scope,state);
       await note(scope,"paused",{jobID:run.jobID,reason});
       return result({reason});
@@ -3309,6 +3311,9 @@ function createNativeLoopRuntime(options = {}) {
       // or already observed terminal information with that weaker signal.
       const existing = scope.compaction;
       if (!existing || (existing.inputID && event.inputID && existing.inputID !== event.inputID)) {
+        // A new compaction is a new activity boundary, even when the host
+        // already reported busy. Invalidate queued older terminal events.
+        scope.epoch++;
         scope.compaction = {ended:false,terminal:false,inputID:event.inputID};
       } else if (event.inputID && !existing.inputID) {
         existing.inputID = event.inputID;
@@ -3333,7 +3338,15 @@ function createNativeLoopRuntime(options = {}) {
       scopes.delete(scope.key);
       return result({ disposedScope: true });
     }
+    // Foreground/compaction hooks can run while this event waits for an
+    // earlier asynchronous task or a location lookup. Do not let an old
+    // session terminal clear a newer busy boundary.
+    const observedEpoch = scope.epoch;
+    const sameBoundary = () => !eventStreamLost && current(scope) && scope.epoch === observedEpoch;
     return enqueue(scope, async () => {
+      if ((event.kind === "session" || event.kind === "compaction") && !sameBoundary()) {
+        return result({reason:"stale-activity-boundary"});
+      }
       if (event.kind === "command" && event.action === "executed")
         return command(scope, event);
       if (event.kind === "inbox") {
@@ -3365,7 +3378,7 @@ function createNativeLoopRuntime(options = {}) {
         }
         return result();
       }
-      if (event.kind === "shell" && event.action === "ended" && scope.active && event.shellID && scope.active.shellID === event.shellID) {
+      if (event.kind === "shell" && event.action === "ended" && scope.active?.kind === "shell" && event.shellID && scope.active.shellID === event.shellID) {
         scope.active.shellFinished = true;
         if (event.status !== "exited" || event.code !== 0) {
           return settleFailedShell(scope, scope.active);
@@ -3394,14 +3407,14 @@ function createNativeLoopRuntime(options = {}) {
           await schedule(scope);
           return result({ reason: "unowned-session-error" });
         }
-        const paused = await pauseActive(scope, reason);
+        const paused = await pauseActive(scope, reason, true, sameBoundary);
         if (paused.reason==="pause-conflict") return paused;
         // A session error is not proof of an independent shell/compaction terminal.
         if (run && ((run.kind === "prompt" && run.delivered) || (["compact","cadence"].includes(run.kind) && event.kind === "compaction" && event.action === "failed"))) {
           if (!await releaseOwnedTerminal(scope, run, live => {
             live.lastTerminalAt=now();
             live.lastFinalization=event.kind==="compaction"?"compaction-failed":"execution-failed";
-          })) return result({reason:"terminal-release-conflict"});
+          }, () => sameBoundary() && scope.active===run)) return result({reason:"terminal-release-conflict"});
           if (scope.active===run) delete scope.active;
         }
         if (!scope.active) await schedule(scope);
