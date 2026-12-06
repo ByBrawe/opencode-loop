@@ -1,0 +1,139 @@
+name: Publish npm (manual)
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: 'Publish to npm (otherwise build and inspect only)'
+        type: boolean
+        default: false
+      host_verified:
+        description: 'I verified this exact source on real OpenCode Desktop/TUI and approved release'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: npm-release
+  cancel-in-progress: false
+
+jobs:
+  package:
+    name: Build, inspect and optionally publish
+    if: github.repository == 'ByBrawe/opencode-loop' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      EXPECTED_NAME: '@bybrawe/opencode-loop'
+      RELEASE_VERSION: '0.7.0'
+      RELEASE_PREDECESSOR: '0.6.10'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: '1.4.2'
+      - name: Verify intended package and npm runtime
+        run: |
+          node --input-type=module <<'JS'
+          import assert from 'node:assert/strict'
+          import { readFileSync } from 'node:fs'
+          import { execFileSync } from 'node:child_process'
+          const p = JSON.parse(readFileSync('package.json', 'utf8'))
+          assert.equal(p.name, process.env.EXPECTED_NAME)
+          assert.equal(p.version, process.env.RELEASE_VERSION)
+          const [a,b,c] = execFileSync('npm',['--version'],{encoding:'utf8'}).trim().split('.').map(Number)
+          assert.ok(a > 11 || (a === 11 && (b > 5 || (b === 5 && c >= 1))), 'npm >=11.5.1 required for OIDC')
+          JS
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+      - name: Build and inspect npm package (prepack enabled)
+        run: |
+          npm pack --dry-run --json > "$RUNNER_TEMP/pack.json"
+          cat "$RUNNER_TEMP/pack.json"
+          node --input-type=module <<'JS'
+          import assert from 'node:assert/strict'
+          import { readFileSync } from 'node:fs'
+          import { join } from 'node:path'
+          const manifest = JSON.parse(readFileSync('package.json','utf8'))
+          const [pack] = JSON.parse(readFileSync(join(process.env.RUNNER_TEMP,'pack.json'),'utf8'))
+          assert.equal(pack.name, manifest.name)
+          assert.equal(pack.version, manifest.version)
+          const files = new Set(pack.files.map(f => f.path))
+          const check = x => {
+            if (typeof x === 'string') {
+              if (x.startsWith('./')) assert.ok(files.has(x.slice(2)), 'Missing packed file: ' + x)
+              return
+            }
+            if (x && typeof x === 'object') Object.values(x).forEach(check)
+          }
+          check(manifest.exports)
+          for (const file of Object.values(manifest.bin ?? {})) assert.ok(files.has(file.replace(/^\.\//,'')), 'Missing bin: ' + file)
+          assert.ok(files.has('package.json'))
+          JS
+      - name: Require explicit release and real-host verification
+        if: inputs.publish
+        env:
+          HOST_VERIFIED: ${{ inputs.host_verified }}
+        run: |
+          if [ "$HOST_VERIFIED" != true ]; then
+            echo 'Real OpenCode host verification is required; refusing to publish.' >&2
+            exit 1
+          fi
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$GITHUB_SHA"
+      - name: Verify npm release ordering and availability
+        if: inputs.publish
+        run: |
+          node --input-type=module <<'JS'
+          import assert from 'node:assert/strict'
+          const { EXPECTED_NAME: name, RELEASE_VERSION: version, RELEASE_PREDECESSOR: predecessor } = process.env
+          const r = await fetch('https://registry.npmjs.org/' + encodeURIComponent(name), {signal: AbortSignal.timeout(30000),headers:{Accept:'application/json'}})
+          assert.ok(r.ok, 'Cannot read npm registry: ' + r.status)
+          const p = await r.json()
+          assert.equal(p.name, name)
+          assert.equal(p['dist-tags']?.latest, predecessor, 'Unexpected npm latest; review before publishing')
+          assert.ok(p.versions && !Object.hasOwn(p.versions, version), 'Version already exists or metadata missing')
+          const parse = v => v.split('.').map(Number)
+          const compare = (a,b) => { const x=parse(a),y=parse(b); for(let i=0;i<3;i++) if(x[i]!==y[i]) return x[i]-y[i]; return 0 }
+          for (const v of Object.keys(p.versions).filter(v => /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(v))) assert.ok(compare(version,v)>0, 'Candidate is not newer than ' + v)
+          JS
+      - name: Publish with npm Trusted Publishing
+        if: inputs.publish
+        run: npm publish --access public --tag latest --provenance
+      - name: Verify published registry metadata
+        if: inputs.publish
+        run: |
+          node --input-type=module <<'JS'
+          import assert from 'node:assert/strict'
+          import { setTimeout as delay } from 'node:timers/promises'
+          const base = 'https://registry.npmjs.org/' + encodeURIComponent(process.env.EXPECTED_NAME)
+          let failure
+          for (let i=0;i<20;i++) {
+            try {
+              const [a,b]=await Promise.all([fetch(base+'/'+process.env.RELEASE_VERSION,{signal:AbortSignal.timeout(15000)}),fetch(base+'/latest',{signal:AbortSignal.timeout(15000)})])
+              assert.ok(a.ok && b.ok)
+              const exact=await a.json(),latest=await b.json()
+              assert.equal(exact.name,process.env.EXPECTED_NAME)
+              assert.equal(exact.version,process.env.RELEASE_VERSION)
+              assert.equal(exact.gitHead,process.env.GITHUB_SHA)
+              assert.equal(latest.version,exact.version)
+              assert.ok(exact.dist?.integrity)
+              console.log(JSON.stringify({name:exact.name,version:exact.version,gitHead:exact.gitHead,integrity:exact.dist.integrity}))
+              failure=undefined;break
+            } catch(e) { failure=e; await delay(5000) }
+          }
+          if(failure) throw failure
+          JS
