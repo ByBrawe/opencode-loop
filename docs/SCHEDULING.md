@@ -367,3 +367,7 @@ Native branch preparation rechecks the reservation before and after each Git com
 ### Native display messages and model context (current main)
 
 Current-main report isolation (#179): native display messages from `/loop-status`, `/loop-help`, `/loop-doctor`, `/loop-logs` and other local reports retain `resume:false` and a dedicated display metadata tag. Where the public request hooks expose that metadata, Loop removes only its tagged text-only user messages from primary, compaction, generation and title request projections, while retaining a non-report user boundary. It never removes Goal/GoalX metadata, ordinary Loop work, attachments or the stored transcript. Older hosts without request metadata remain unchanged; previously stored reports, opaque provider replay windows and report-only requests are not guaranteed isolated. Reports may still wait in the native inbox. Prefer the read-only sidebar/status RPC when no model-context side effects are acceptable. Real-host verification of this capability is required before claiming full context isolation.
+
+### Companion ownership observation (current main)
+
+Companion reservation reads now require an unchanged canonical workspace, storage directory chain and observed shard identity. Only an initially absent path under unchanged ancestors is treated as absent. Built-in Goal releases ownership only on null or a complete response with nonblank identity/objective/boot and valid nonnegative counters/timestamp. This is a read-only check, not an atomic cross-plugin transaction with native Goal.

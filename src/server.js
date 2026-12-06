@@ -1,3 +1,4 @@
+import { realpath as companionRealpath } from "node:fs/promises";
 import { constants as stateFsConstants } from "node:fs";
 import { hostname as loopOwnerHostname } from "node:os";
 import { createHash as goalLeaseHash } from "node:crypto";
@@ -1853,31 +1854,54 @@ async function nativeGoalReservesSession(directory, sessionID) {
 }
 
 async function readGoalShardReservation(directory, sessionID) {
-  const shard = createHash("sha256").update(sessionID).digest("hex").slice(0, 32);
-  const root = path2.resolve(directory);
-  const parts = [".opencode", "goals", `${shard}.json`];
-  let file = root;
-  let observedShard=false;
+  const shard = createHash("sha256").update(sessionID).digest("hex").slice(0, 32)
+  const root = path2.resolve(directory)
+  const parts = [".opencode", "goals", `${shard}.json`]
   try {
-    for (const [index, part] of parts.entries()) {
-      file = path2.join(file, part);
-      const info = await lstat(file);
-      if (info.isSymbolicLink() || (index < 2 ? !info.isDirectory() : !info.isFile() || info.size > 16*1024*1024))
-        return true;
+    // Use the canonical workspace root, allowing the caller's own root
+    // alias, but never a symlink inside the peer's private storage path.
+    const rootReal = await companionRealpath(root)
+    let file = rootReal
+    const rootInfo = await lstat(rootReal)
+    if (!rootInfo.isDirectory() || rootInfo.isSymbolicLink()) return true
+    const observed = [{file:rootReal,info:rootInfo,directory:true}]
+    const stable = async () => {
+      if (path2.relative(rootReal,await companionRealpath(root)) !== "") return false
+      for (const entry of observed) {
+        const live = await lstat(entry.file)
+        if (live.isSymbolicLink() || live.dev !== entry.info.dev || live.ino !== entry.info.ino ||
+            (entry.directory ? !live.isDirectory() : !live.isFile() ||
+              live.size !== entry.info.size || live.mtimeMs !== entry.info.mtimeMs || live.ctimeMs !== entry.info.ctimeMs)) return false
+      }
+      return true
     }
-    // Match GoalX's current storage limit. An unreadable, replaced or
-    // malformed record is unknown ownership, never an available session.
-    observedShard=true;
-    const bytes=await readLoopShardBytes(file,16*1024*1024);
-    await assertStatePathSafe(directory,file);
-    const goal=JSON.parse(new TextDecoder("utf-8",{fatal:true}).decode(bytes));
-    if (goal?.schemaVersion !== 1 || goal?.sessionID !== sessionID || (typeof goal?.id !== "string" || !goal.id.trim()))
-      return true;
-    return !["completed", "cleared"].includes(goal.status);
-  } catch (error) {
-    return observedShard || error?.code !== "ENOENT";
+    for (const [index, part] of parts.entries()) {
+      file = path2.join(file, part)
+      let info
+      try { info = await lstat(file) }
+      catch (error) {
+        // Absence under unchanged, observed ancestors can release the
+        // reservation. An absent workspace or a changing ancestor cannot.
+        if (error?.code !== "ENOENT" || !await stable()) return true
+        try { await lstat(file); return true }
+        catch (missing) { return missing?.code !== "ENOENT" }
+      }
+      const directory = index < 2
+      if (info.isSymbolicLink() || (directory ? !info.isDirectory() : !info.isFile() || info.size > 16*1024*1024)) return true
+      observed.push({file,info,directory})
+    }
+    const bytes = await readLoopShardBytes(file,16*1024*1024)
+    await assertStatePathSafe(rootReal,file)
+    if (!await stable()) return true
+    const goal = JSON.parse(new TextDecoder("utf-8",{fatal:true}).decode(bytes))
+    if (goal?.schemaVersion !== 1 || goal?.sessionID !== sessionID || (typeof goal?.id !== "string" || !goal.id.trim())) return true
+    return !["completed", "cleared"].includes(goal.status)
+  } catch {
+    // Any failure after observing the shard is unknown ownership.
+    return true
   }
 }
+
 var nativeGoalRPC = Object.freeze({
   id: "opencode.goal",
   methods: {
@@ -1926,11 +1950,13 @@ async function nativeOpenCodeGoalReservesSession(ctx, sessionID) {
     // OpenCode 2.2.1 through 2.4.4 before releasing ownership.
     if (goal.status !== "complete") return true
     return !(typeof goal.id === "string" && goal.id.trim() &&
-      typeof goal.objective === "string" &&
+      typeof goal.objective === "string" && goal.objective.trim() &&
       typeof goal.boot === "string" && goal.boot.trim() &&
-      Number.isFinite(goal.rounds) && Number.isFinite(goal.maxRounds) && Number.isFinite(goal.updatedAt) &&
+      Number.isSafeInteger(goal.rounds) && goal.rounds >= 0 &&
+      Number.isSafeInteger(goal.maxRounds) && goal.maxRounds > 0 &&
+      Number.isFinite(goal.updatedAt) && goal.updatedAt >= 0 && goal.updatedAt <= 8.64e15 &&
       (goal.reason === undefined || typeof goal.reason === "string") &&
-      (goal.stalls === undefined || Number.isFinite(goal.stalls)))
+      (goal.stalls === undefined || (Number.isSafeInteger(goal.stalls) && goal.stalls >= 0)))
   } catch (error) {
     const type = error?.type || error?.data?.type || error?.error?.type;
     if (type !== "rpc.unavailable")
