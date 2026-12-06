@@ -2893,8 +2893,9 @@ function createNativeLoopRuntime(options = {}) {
     await note(scope,"delivery-checkpoint-conflict",{jobID:run.jobID,runID:run.id});
   }
 
-  async function resumeFailedActive(scope, run, reason, stillValid) {
+  async function resumeFailedActive(scope, run, reason, stillValid, retryDelayMs = 0) {
     if (reason !== "session.execution.failed") return undefined
+    if (!Number.isSafeInteger(retryDelayMs) || retryDelayMs < 0 || retryDelayMs > 900000) return undefined
     if (run.kind !== "prompt" || run.delivered !== true || run.foreground || run.finalizationStarted || scope.backgroundPending) return undefined
 
     let retryAt
@@ -2914,7 +2915,7 @@ function createNativeLoopRuntime(options = {}) {
       job.failureCount = counted + 1
       job.lastTerminalAt = now()
       job.lastFinalization = "execution-failed"
-      retryAt = now() + Math.min(300000, 5000 * 2 ** (failures - 1))
+      retryAt = now() + Math.max(retryDelayMs, Math.min(300000, 5000 * 2 ** (failures - 1)))
       job.retryNotBefore = retryAt
     }, stillValid, true)
 
@@ -3730,7 +3731,7 @@ function createNativeLoopRuntime(options = {}) {
           return result({ reason: "unowned-session-error" });
         }
         const resumed = event.kind === "session" && !compactionWasPending && !event.retryBlocked
-          ? await resumeFailedActive(scope, run, reason, () => sameBoundary() && scope.active === run)
+          ? await resumeFailedActive(scope, run, reason, () => sameBoundary() && scope.active === run, event.retryDelayMs)
           : undefined;
         if (resumed) return resumed;
         const pauseReason = event.retryBlocked ? reason + ": " + event.retryBlocked : reason;
@@ -4227,6 +4228,19 @@ function nativeExecutionRetryBlock(error) {
   return undefined
 }
 
+// Match the native StructuredError retryAfterMs field. A delay beyond
+// the supported window, or a malformed delay, is a review stop rather
+// than permission to replay earlier than the provider requested.
+function nativeExecutionRetryDelay(error) {
+  const object = value => value && typeof value === "object" && !Array.isArray(value) ? value : undefined
+  const outer = object(error)
+  const nested = object(outer?.error)
+  const values = [outer?.retryAfterMs, object(outer?.data)?.retryAfterMs, nested?.retryAfterMs, object(nested?.data)?.retryAfterMs]
+    .filter(value => value !== undefined)
+  if (values.some(value => typeof value !== "number" || !Number.isSafeInteger(value) || value < 0 || value > 900000)) return null
+  return Math.max(0, ...values)
+}
+
 function normalizeOpenCode2NativeEvent(raw) {
   const type = text2(raw?.type);
   if (!type)
@@ -4283,8 +4297,10 @@ function normalizeOpenCode2NativeEvent(raw) {
   if (["session.execution.failed", "session.execution.interrupted"].includes(type)) {
     if (!sessionID)
       return;
-    const retryBlocked = type === "session.execution.failed" ? nativeExecutionRetryBlock(data.error) : undefined
-    return Object.freeze({ kind: "session", action: "error", sessionID, directory, reason: type, ...(retryBlocked ? {retryBlocked} : {}) });
+    const failure = type === "session.execution.failed"
+    const retryDelayMs = failure ? nativeExecutionRetryDelay(data.error) : 0
+    const retryBlocked = failure ? nativeExecutionRetryBlock(data.error) || (retryDelayMs === null ? "retry-delay-unverified" : undefined) : undefined
+    return Object.freeze({ kind: "session", action: "error", sessionID, directory, reason: type, ...(retryBlocked ? {retryBlocked} : retryDelayMs > 0 ? {retryDelayMs} : {}) });
   }
   if (["session.shell.started", "session.shell.ended"].includes(type)) {
     if (!sessionID)
@@ -5208,7 +5224,7 @@ Scheduled shell commands run as bounded local child processes managed by Loop; O
 Manual /loop-compact, --compact and --compact-every use public session.compact when the V2 host exposes it. Loop matches the admitted manual compaction inputID and waits for host completion; older hosts without this capability reject the job before creation. Automatic compaction stays host-owned.
 An unfinished native OpenCode /goal or separately installed ByBrawe Goal reserves its session; Loop will not override it.
 --timeout pauses future iterations without aborting the current native model/tool/compaction operation.
---resume-on-failure requeues only delivered native prompt execution failures with an exponential backoff (5s up to 5m) and pauses after --max-failures consecutive failures (default 5); interruptions, uncertain admissions, explicit authentication/permission/quota stops and permanent provider errors still pause for review.
+--resume-on-failure requeues only delivered native prompt execution failures with an exponential backoff (5s up to 5m, extended by a valid provider retry-after up to 15m) and pauses after --max-failures consecutive failures (default 5); interruptions, uncertain admissions, explicit authentication/permission/quota stops and permanent provider errors still pause for review.
 --safe is a command heuristic, not a sandbox. --dry-run does not dispatch or run hooks.
 Native sessions stay serialized; --allow-overlap is rejected.
 OpenCode 2.2.x provides native /goal; ByBrawe Goal is optional and separately managed. Legacy Loop Goal state is not silently migrated.

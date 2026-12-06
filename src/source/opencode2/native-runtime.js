@@ -346,8 +346,9 @@ export function createNativeLoopRuntime(options = {}) {
     await note(scope,"delivery-checkpoint-conflict",{jobID:run.jobID,runID:run.id});
   }
 
-  async function resumeFailedActive(scope, run, reason, stillValid) {
+  async function resumeFailedActive(scope, run, reason, stillValid, retryDelayMs = 0) {
     if (reason !== "session.execution.failed") return undefined
+    if (!Number.isSafeInteger(retryDelayMs) || retryDelayMs < 0 || retryDelayMs > 900000) return undefined
     if (run.kind !== "prompt" || run.delivered !== true || run.foreground || run.finalizationStarted || scope.backgroundPending) return undefined
 
     let retryAt
@@ -367,7 +368,7 @@ export function createNativeLoopRuntime(options = {}) {
       job.failureCount = counted + 1
       job.lastTerminalAt = now()
       job.lastFinalization = "execution-failed"
-      retryAt = now() + Math.min(300000, 5000 * 2 ** (failures - 1))
+      retryAt = now() + Math.max(retryDelayMs, Math.min(300000, 5000 * 2 ** (failures - 1)))
       job.retryNotBefore = retryAt
     }, stillValid, true)
 
@@ -1173,7 +1174,7 @@ export function createNativeLoopRuntime(options = {}) {
           return result({ reason: "unowned-session-error" })
         }
         const resumed = event.kind === "session" && !compactionWasPending && !event.retryBlocked
-          ? await resumeFailedActive(scope, run, reason, () => sameBoundary() && scope.active === run)
+          ? await resumeFailedActive(scope, run, reason, () => sameBoundary() && scope.active === run, event.retryDelayMs)
           : undefined
         if (resumed) return resumed
         const pauseReason = event.retryBlocked ? reason + ": " + event.retryBlocked : reason;

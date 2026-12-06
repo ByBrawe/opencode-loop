@@ -2,6 +2,8 @@
 
 ## 0.7.0 — release candidate (not published)
 
+- Honor native provider retry-after on opt-in automatic prompt retries; pause rather than shorten an invalid/excessive provider delay (#199).
+
 - Stop opt-in prompt retries on native authentication, permission, quota and permanent provider failures instead of discarding the structured error category (#199/#186).
 
 - Fail closed on changing companion storage paths and malformed built-in Goal completion counters (#195/#186).

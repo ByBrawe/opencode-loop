@@ -48,6 +48,19 @@ function nativeExecutionRetryBlock(error) {
   return undefined
 }
 
+// Match the native StructuredError retryAfterMs field. A delay beyond
+// the supported window, or a malformed delay, is a review stop rather
+// than permission to replay earlier than the provider requested.
+function nativeExecutionRetryDelay(error) {
+  const object = value => value && typeof value === "object" && !Array.isArray(value) ? value : undefined
+  const outer = object(error)
+  const nested = object(outer?.error)
+  const values = [outer?.retryAfterMs, object(outer?.data)?.retryAfterMs, nested?.retryAfterMs, object(nested?.data)?.retryAfterMs]
+    .filter(value => value !== undefined)
+  if (values.some(value => typeof value !== "number" || !Number.isSafeInteger(value) || value < 0 || value > 900000)) return null
+  return Math.max(0, ...values)
+}
+
 export function normalizeOpenCode2NativeEvent(raw) {
   const type = text(raw?.type)
   if (!type) return undefined
@@ -102,8 +115,10 @@ export function normalizeOpenCode2NativeEvent(raw) {
   }
   if (["session.execution.failed", "session.execution.interrupted"].includes(type)) {
     if (!sessionID) return undefined
-    const retryBlocked = type === "session.execution.failed" ? nativeExecutionRetryBlock(data.error) : undefined
-    return Object.freeze({ kind: "session", action: "error", sessionID, directory, reason: type, ...(retryBlocked ? {retryBlocked} : {}) })
+    const failure = type === "session.execution.failed"
+    const retryDelayMs = failure ? nativeExecutionRetryDelay(data.error) : 0
+    const retryBlocked = failure ? nativeExecutionRetryBlock(data.error) || (retryDelayMs === null ? "retry-delay-unverified" : undefined) : undefined
+    return Object.freeze({ kind: "session", action: "error", sessionID, directory, reason: type, ...(retryBlocked ? {retryBlocked} : retryDelayMs > 0 ? {retryDelayMs} : {}) })
   }
   if (["session.shell.started", "session.shell.ended"].includes(type)) {
     if (!sessionID) return undefined

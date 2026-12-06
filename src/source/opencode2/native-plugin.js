@@ -30,7 +30,7 @@ Scheduled shell commands run as bounded local child processes managed by Loop; O
 Manual /loop-compact, --compact and --compact-every use public session.compact when the V2 host exposes it. Loop matches the admitted manual compaction inputID and waits for host completion; older hosts without this capability reject the job before creation. Automatic compaction stays host-owned.
 An unfinished native OpenCode /goal or separately installed ByBrawe Goal reserves its session; Loop will not override it.
 --timeout pauses future iterations without aborting the current native model/tool/compaction operation.
---resume-on-failure requeues only delivered native prompt execution failures with an exponential backoff (5s up to 5m) and pauses after --max-failures consecutive failures (default 5); interruptions, uncertain admissions, explicit authentication/permission/quota stops and permanent provider errors still pause for review.
+--resume-on-failure requeues only delivered native prompt execution failures with an exponential backoff (5s up to 5m, extended by a valid provider retry-after up to 15m) and pauses after --max-failures consecutive failures (default 5); interruptions, uncertain admissions, explicit authentication/permission/quota stops and permanent provider errors still pause for review.
 --safe is a command heuristic, not a sandbox. --dry-run does not dispatch or run hooks.
 Native sessions stay serialized; --allow-overlap is rejected.
 OpenCode 2.2.x provides native /goal; ByBrawe Goal is optional and separately managed. Legacy Loop Goal state is not silently migrated.
