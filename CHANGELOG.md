@@ -2,6 +2,8 @@
 
 ## 0.7.0 — release candidate (not published)
 
+- Preserve prompt retries through cadence compaction, reject ambiguous compaction/background failures and damaged retry budgets, and reject the retry flag on new non-prompt jobs (#199/#186).
+
 - Tag native read-only display reports separately and use optional metadata-aware request filtering, preserving ordinary user/Goal messages and older hosts (#179). Real-host and provider replay checks remain required.
 
 ### Native prompt failure recovery (#199)

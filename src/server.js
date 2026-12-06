@@ -2771,9 +2771,13 @@ function createNativeLoopRuntime(options = {}) {
         disabledByAdmission = live.enabled !== false && live.maxRuns > 0 && live.runCount >= live.maxRuns;
         if (disabledByAdmission) live.enabled = false;
       }
-      if (live.runNowRequestedAt === submitted.runNowRequestedAt) delete live.runNowRequestedAt;
-      if (live.retryNotBefore === submitted.retryNotBefore) delete live.retryNotBefore;
-      if (live.watchTriggered === submitted.watchTriggered) live.watchTriggered = false;
+      // Cadence compaction does not consume the scheduled action's trigger.
+      // In particular, keep a due retry through this maintenance admission.
+      if (run.kind !== "cadence") {
+        if (live.runNowRequestedAt === submitted.runNowRequestedAt) delete live.runNowRequestedAt;
+        if (live.retryNotBefore === submitted.retryNotBefore) delete live.retryNotBefore;
+        if (live.watchTriggered === submitted.watchTriggered) live.watchTriggered = false;
+      }
       live.v2Run = {...live.v2Run, status:"admitted", inboxID:run.inboxID, shellID:run.shellID};
       if (await writeState(scope.directory,scope.sessionID,fresh,{expectedReservation})) {
         run.admittedAt = run.kind === "cadence" ? undefined : admittedAt;
@@ -2865,19 +2869,23 @@ function createNativeLoopRuntime(options = {}) {
 
   async function resumeFailedActive(scope, run, reason, stillValid) {
     if (reason !== "session.execution.failed") return undefined
-    if (run.kind !== "prompt" || run.delivered !== true || run.foreground) return undefined
+    if (run.kind !== "prompt" || run.delivered !== true || run.foreground || run.finalizationStarted || scope.backgroundPending) return undefined
 
     let retryAt
     const released = await releaseOwnedTerminal(scope, run, job => {
       if (job.v2Run.status !== "admitted" || job.v2Run.delivered !== true) return false
       if (job.resumeOnFailure !== true || job.paused || job.stopRequested) return false
       const previous = job.resumeFailures ?? 0
-      if (!Number.isSafeInteger(previous) || previous < 0) return false
+      const counted = job.failureCount ?? 0
+      const configured = job.maxFailures ?? 0
+      // A damaged counter or budget must never silently authorize replay.
+      if (![previous, counted, configured].every(value => Number.isSafeInteger(value) && value >= 0) ||
+          previous >= Number.MAX_SAFE_INTEGER || counted >= Number.MAX_SAFE_INTEGER) return false
       const failures = previous + 1
-      const budget = Number.isSafeInteger(job.maxFailures) && job.maxFailures > 0 ? job.maxFailures : 5
+      const budget = configured > 0 ? configured : 5
       if (failures >= budget || !eligible(job)) return false // fall through to normal pause
       job.resumeFailures = failures
-      job.failureCount = (job.failureCount || 0) + 1
+      job.failureCount = counted + 1
       job.lastTerminalAt = now()
       job.lastFinalization = "execution-failed"
       retryAt = now() + Math.min(300000, 5000 * 2 ** (failures - 1))
@@ -3457,6 +3465,7 @@ function createNativeLoopRuntime(options = {}) {
         parsed.job.maxRuns = 1;
       }
       applyTestfixPreset(parsed.job, defaults);
+      if (parsed.job.resumeOnFailure === true && actionKind(parsed.job.action, parsed.job) !== "prompt") return result({accepted:false,error:"--resume-on-failure requires a native prompt job."});
       const blockers = blocked(parsed.job);
       if (blockers.length)
         return result({ accepted: false, reason: "unsupported", blockers, error: blockers.join(" ") });
@@ -3683,6 +3692,9 @@ function createNativeLoopRuntime(options = {}) {
             return result({reason:"unowned-compaction-failed"});
           }
         }
+        // Capture before clearing the compaction boundary. A generic execution
+        // failure may be the terminal of a failed/overlapping host summary.
+        const compactionWasPending = Boolean(scope.compaction);
         delete scope.compaction;
         scope.busy=false;
         const detail = String(event.error || "").replace(/\s+/g, " ").trim().slice(0, 160);
@@ -3691,7 +3703,7 @@ function createNativeLoopRuntime(options = {}) {
           await schedule(scope);
           return result({ reason: "unowned-session-error" });
         }
-        const resumed = event.kind === "session"
+        const resumed = event.kind === "session" && !compactionWasPending
           ? await resumeFailedActive(scope, run, reason, () => sameBoundary() && scope.active === run)
           : undefined;
         if (resumed) return resumed;
