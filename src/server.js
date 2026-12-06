@@ -3729,11 +3729,12 @@ function createNativeLoopRuntime(options = {}) {
           await schedule(scope);
           return result({ reason: "unowned-session-error" });
         }
-        const resumed = event.kind === "session" && !compactionWasPending
+        const resumed = event.kind === "session" && !compactionWasPending && !event.retryBlocked
           ? await resumeFailedActive(scope, run, reason, () => sameBoundary() && scope.active === run)
           : undefined;
         if (resumed) return resumed;
-        const paused = await pauseActive(scope, reason, true, sameBoundary);
+        const pauseReason = event.retryBlocked ? reason + ": " + event.retryBlocked : reason;
+        const paused = await pauseActive(scope, pauseReason, true, sameBoundary);
         if (paused.reason==="pause-conflict") return paused;
         // A session error is not proof of an independent shell/compaction terminal.
         if (run && ((run.kind === "prompt" && run.delivered) || (["compact","cadence"].includes(run.kind) && event.kind === "compaction" && event.action === "failed"))) {
@@ -4195,6 +4196,37 @@ function sessionIDFrom(raw) {
   const data = record2(raw?.data);
   return text2(data?.sessionID);
 }
+// Native structured terminal errors outrank generic retry wording.
+// Retain only a fixed, non-sensitive category; never copy a provider body
+// or credential-bearing error string into the Loop status/log for this gate.
+function nativeExecutionRetryBlock(error) {
+  const object = value => value && typeof value === "object" && !Array.isArray(value) ? value : undefined
+  const outer = object(error)
+  const nested = object(outer?.error)
+  const nodes = [outer, object(outer?.data), nested, object(nested?.data)]
+  const tags = nodes.flatMap(item => [item?.type, item?.name, item?.code, item?._tag])
+    .filter(value => typeof value === "string").map(value => value.trim().toLowerCase())
+  const statuses = nodes.flatMap(item => [item?.status, item?.statusCode])
+    .filter(value => typeof value === "number" && Number.isInteger(value) && value >= 100 && value <= 599)
+  const message = [typeof error === "string" ? error : "", ...nodes.map(item => item?.message)]
+    .filter(value => typeof value === "string").join(" ")
+  const has = set => tags.some(tag => set.includes(tag))
+  if (statuses.some(status => status === 401 || status === 403) ||
+      has(["provider.auth", "providerautherror", "authentication", "authenticationerror", "unauthorized", "forbidden", "invalid_api_key"]) ||
+      /\b(?:HTTP\s*(?:status\s*)?[:=]?\s*(?:401|403)|unauthori[sz]ed|forbidden|invalid API key|authentication (?:failed|required|expired|error)|(?:expired|revoked|invalid|missing) (?:API )?(?:credentials?|access tokens?)|(?:credentials?|access tokens?) (?:expired|revoked|invalid))\b/i.test(message)) return "authentication"
+  if (has(["permission.rejected", "permission.denied", "permissiondeniederror"]) ||
+      /\b(?:permission (?:denied|rejected|revoked)|access denied)\b/i.test(message)) return "permission"
+  if (statuses.includes(402) ||
+      has(["provider.quota", "provider.free-limit", "provider.budget-limit", "provider.model-budget-limit",
+        "provider.go-limit", "provider.chatgpt-limit", "provider.chatgpt-workspace-limit", "insufficient_quota", "quotaexceeded"]) ||
+      /\b(?:insufficient[_ ]quota|quota exceeded|(?:usage|spend|budget) limit reached|payment required)\b/i.test(message)) return "usage-limit"
+  if (has(["provider.invalid-request", "provider.unsupported-operation", "provider.no-route",
+        "provider.content-filter", "provider.invalid-output", "provider.unknown"]) ||
+      statuses.some(status => status >= 400 && status < 500 && ![408, 425, 429].includes(status)) ||
+      nodes.some(item => item?.isRetryable === false)) return "permanent-provider-error"
+  return undefined
+}
+
 function normalizeOpenCode2NativeEvent(raw) {
   const type = text2(raw?.type);
   if (!type)
@@ -4251,7 +4283,8 @@ function normalizeOpenCode2NativeEvent(raw) {
   if (["session.execution.failed", "session.execution.interrupted"].includes(type)) {
     if (!sessionID)
       return;
-    return Object.freeze({ kind: "session", action: "error", sessionID, directory, reason: type });
+    const retryBlocked = type === "session.execution.failed" ? nativeExecutionRetryBlock(data.error) : undefined
+    return Object.freeze({ kind: "session", action: "error", sessionID, directory, reason: type, ...(retryBlocked ? {retryBlocked} : {}) });
   }
   if (["session.shell.started", "session.shell.ended"].includes(type)) {
     if (!sessionID)
@@ -5175,7 +5208,7 @@ Scheduled shell commands run as bounded local child processes managed by Loop; O
 Manual /loop-compact, --compact and --compact-every use public session.compact when the V2 host exposes it. Loop matches the admitted manual compaction inputID and waits for host completion; older hosts without this capability reject the job before creation. Automatic compaction stays host-owned.
 An unfinished native OpenCode /goal or separately installed ByBrawe Goal reserves its session; Loop will not override it.
 --timeout pauses future iterations without aborting the current native model/tool/compaction operation.
---resume-on-failure requeues only delivered native prompt execution failures with an exponential backoff (5s up to 5m) and pauses after --max-failures consecutive failures (default 5); interruptions and uncertain admissions still pause for review.
+--resume-on-failure requeues only delivered native prompt execution failures with an exponential backoff (5s up to 5m) and pauses after --max-failures consecutive failures (default 5); interruptions, uncertain admissions, explicit authentication/permission/quota stops and permanent provider errors still pause for review.
 --safe is a command heuristic, not a sandbox. --dry-run does not dispatch or run hooks.
 Native sessions stay serialized; --allow-overlap is rejected.
 OpenCode 2.2.x provides native /goal; ByBrawe Goal is optional and separately managed. Legacy Loop Goal state is not silently migrated.

@@ -17,6 +17,37 @@ function sessionIDFrom(raw) {
   return text(data?.sessionID)
 }
 
+// Native structured terminal errors outrank generic retry wording.
+// Retain only a fixed, non-sensitive category; never copy a provider body
+// or credential-bearing error string into the Loop status/log for this gate.
+function nativeExecutionRetryBlock(error) {
+  const object = value => value && typeof value === "object" && !Array.isArray(value) ? value : undefined
+  const outer = object(error)
+  const nested = object(outer?.error)
+  const nodes = [outer, object(outer?.data), nested, object(nested?.data)]
+  const tags = nodes.flatMap(item => [item?.type, item?.name, item?.code, item?._tag])
+    .filter(value => typeof value === "string").map(value => value.trim().toLowerCase())
+  const statuses = nodes.flatMap(item => [item?.status, item?.statusCode])
+    .filter(value => typeof value === "number" && Number.isInteger(value) && value >= 100 && value <= 599)
+  const message = [typeof error === "string" ? error : "", ...nodes.map(item => item?.message)]
+    .filter(value => typeof value === "string").join(" ")
+  const has = set => tags.some(tag => set.includes(tag))
+  if (statuses.some(status => status === 401 || status === 403) ||
+      has(["provider.auth", "providerautherror", "authentication", "authenticationerror", "unauthorized", "forbidden", "invalid_api_key"]) ||
+      /\b(?:HTTP\s*(?:status\s*)?[:=]?\s*(?:401|403)|unauthori[sz]ed|forbidden|invalid API key|authentication (?:failed|required|expired|error)|(?:expired|revoked|invalid|missing) (?:API )?(?:credentials?|access tokens?)|(?:credentials?|access tokens?) (?:expired|revoked|invalid))\b/i.test(message)) return "authentication"
+  if (has(["permission.rejected", "permission.denied", "permissiondeniederror"]) ||
+      /\b(?:permission (?:denied|rejected|revoked)|access denied)\b/i.test(message)) return "permission"
+  if (statuses.includes(402) ||
+      has(["provider.quota", "provider.free-limit", "provider.budget-limit", "provider.model-budget-limit",
+        "provider.go-limit", "provider.chatgpt-limit", "provider.chatgpt-workspace-limit", "insufficient_quota", "quotaexceeded"]) ||
+      /\b(?:insufficient[_ ]quota|quota exceeded|(?:usage|spend|budget) limit reached|payment required)\b/i.test(message)) return "usage-limit"
+  if (has(["provider.invalid-request", "provider.unsupported-operation", "provider.no-route",
+        "provider.content-filter", "provider.invalid-output", "provider.unknown"]) ||
+      statuses.some(status => status >= 400 && status < 500 && ![408, 425, 429].includes(status)) ||
+      nodes.some(item => item?.isRetryable === false)) return "permanent-provider-error"
+  return undefined
+}
+
 export function normalizeOpenCode2NativeEvent(raw) {
   const type = text(raw?.type)
   if (!type) return undefined
@@ -71,7 +102,8 @@ export function normalizeOpenCode2NativeEvent(raw) {
   }
   if (["session.execution.failed", "session.execution.interrupted"].includes(type)) {
     if (!sessionID) return undefined
-    return Object.freeze({ kind: "session", action: "error", sessionID, directory, reason: type })
+    const retryBlocked = type === "session.execution.failed" ? nativeExecutionRetryBlock(data.error) : undefined
+    return Object.freeze({ kind: "session", action: "error", sessionID, directory, reason: type, ...(retryBlocked ? {retryBlocked} : {}) })
   }
   if (["session.shell.started", "session.shell.ended"].includes(type)) {
     if (!sessionID) return undefined

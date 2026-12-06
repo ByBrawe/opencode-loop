@@ -1172,11 +1172,12 @@ export function createNativeLoopRuntime(options = {}) {
           await schedule(scope)
           return result({ reason: "unowned-session-error" })
         }
-        const resumed = event.kind === "session" && !compactionWasPending
+        const resumed = event.kind === "session" && !compactionWasPending && !event.retryBlocked
           ? await resumeFailedActive(scope, run, reason, () => sameBoundary() && scope.active === run)
           : undefined
         if (resumed) return resumed
-        const paused = await pauseActive(scope, reason, true, sameBoundary);
+        const pauseReason = event.retryBlocked ? reason + ": " + event.retryBlocked : reason;
+        const paused = await pauseActive(scope, pauseReason, true, sameBoundary);
         if (paused.reason==="pause-conflict") return paused
         // A session error is not proof of an independent shell/compaction terminal.
         if (run && ((run.kind === "prompt" && run.delivered) || (["compact","cadence"].includes(run.kind) && event.kind === "compaction" && event.action === "failed"))) {

@@ -2,6 +2,8 @@
 
 ## 0.7.0 — release candidate (not published)
 
+- Stop opt-in prompt retries on native authentication, permission, quota and permanent provider failures instead of discarding the structured error category (#199/#186).
+
 - Fail closed on changing companion storage paths and malformed built-in Goal completion counters (#195/#186).
 
 - Preserve prompt retries through cadence compaction, reject ambiguous compaction/background failures and damaged retry budgets, and reject the retry flag on new non-prompt jobs (#199/#186).
