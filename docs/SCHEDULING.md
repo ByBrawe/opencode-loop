@@ -353,3 +353,7 @@ Control commands:
 ```
 
 `/loop-now` marks a job due immediately but still uses the idle-safe scheduler; it does not re-enter the model from inside the control-command hook.
+
+### Configured command timeout cleanup (current main, unreleased)
+
+The shared local process runner used by legacy and native Loop preflight, verification, postrun and Git commands now attempts to stop the command's own process tree on timeout. POSIX children run in a separate process group and escalation is awaited even if the parent exits first. Windows uses a five-second watchdog around `taskkill /T /F`, a direct-child fallback on failure, and a short drain window. Timeout remains a failed result (124); uncertain cleanup is reported in stderr. This is not a sandbox or proof that descendants which escape the process group have stopped. The runner still waits for the child's close event, so an escaped descendant retaining its pipes can delay the result. These changes do not abort OpenCode sessions. Real Windows and SDK validation remain pending.
