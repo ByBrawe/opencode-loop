@@ -2113,7 +2113,7 @@ var OPENCODE_LOOP_V2_COMMANDS = Object.freeze({
     template: "OpenCode Loop clear command handled locally. Reply exactly: OK."
   }),
   "loop-status": Object.freeze({
-    description: "Show OpenCode Loop status for the current session.",
+    description: "View Loop status in the local TUI or Desktop dashboard (no queued message).",
     template: "OpenCode Loop status command handled locally. Reply exactly: OK."
   }),
   "loop-now": Object.freeze({
@@ -3525,7 +3525,8 @@ function createNativeLoopRuntime(options = {}) {
       if (!current(scope) || (typeof options.scopeAllowed==="function" && !await options.scopeAllowed(scope))) {
         return result({accepted:false,error:"Loop report session location changed."});
       }
-      await sendNativeLoopReport(options.prompt,{sessionID:scope.sessionID,text},()=>current(scope));
+      // Status is a read-only query; resume:false still admits a native inbox item.
+      if (event.name !== "loop-status") await sendNativeLoopReport(options.prompt,{sessionID:scope.sessionID,text},()=>current(scope));
       return result({ accepted: true, status });
     }
     if (!["loop-now", "loop-pause", "loop-resume", "loop-stop", "loop-remove", "loop-clear"].includes(event.name))
@@ -5381,6 +5382,9 @@ var OpenCodeLoopNativePlugin = Object.freeze({
         throw new Error("Native Loop cannot resolve this session in the plugin location; use its own project/worktree.");
       if (closed)
         throw new Error("Native Loop is disposed");
+      // SDK CommandDefinition.execute returns void. A server-only caller cannot
+      // render a local status dialog; never turn this read into a user prompt.
+      if (name === "loop-status") throw new Error("Loop status is a local view. Use the TUI Loop status command/sidebar or Desktop /loop-panel; this server command does not enqueue a message.");
       if (name === "loop-init") {
         const output = await initializeProgressFile(directory, argumentsText);
         const text=output.created ? `Created ${output.file}.` : `${output.file} already exists; preserved unchanged.`;

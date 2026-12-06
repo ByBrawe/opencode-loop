@@ -29,7 +29,7 @@ export const OPENCODE_LOOP_V2_COMMANDS = Object.freeze({
     template: "OpenCode Loop clear command handled locally. Reply exactly: OK.",
   }),
   "loop-status": Object.freeze({
-    description: "Show OpenCode Loop status for the current session.",
+    description: "View Loop status in the local TUI or Desktop dashboard (no queued message).",
     template: "OpenCode Loop status command handled locally. Reply exactly: OK.",
   }),
   "loop-now": Object.freeze({

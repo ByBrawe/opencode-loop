@@ -316,6 +316,8 @@ The new `@bybrawe/opencode-loop/tui` entry renders status only; the server's Loo
 
 ## Status and diagnostics
 
+**Native 2.4.x status (0.7.0 candidate):** `/loop-status` opens a local TUI status dialog from the existing location-scoped RPC; on Desktop it opens the Loop dashboard (`/loop-panel`). Neither path enqueues a prompt or requests a model turn. A server-only command invocation cannot render that view (the public command callback returns void), so it explicitly rejects instead of adding a display message to the native inbox. The TUI sidebar remains an alternative. The other native report commands retain their existing delivery behavior for now. Real host validation of the new local command is required. V1 status is unchanged.
+
 `/loop-status` reports both the **schedule definition** and the **current scheduler state**. Examples:
 
 ```text

@@ -17,6 +17,96 @@ export function setupNativeLoopTui(context) {
   const cleanups = new Set()
   let closed = false
 
+  // Use the client's read-only RPC instead of a server prompt. The local
+  // argument-capable slash command is handled before server commands on 2.4.x.
+  if (typeof context.keymap?.layer === "function" &&
+      typeof context.ui?.router?.current === "function" &&
+      typeof context.ui?.dialog?.alert === "function") {
+    let activeReport
+    let connectionEpoch = 0
+    const selected = () => {
+      const route = context.ui.router.current()
+      if (route?.type !== "session" || typeof route.sessionID !== "string" ||
+          !route.sessionID || route.sessionID.length > 256) return
+      const location = context.data.session.get(route.sessionID)?.location
+      if (typeof location?.directory !== "string" || !location.directory ||
+          (location.workspaceID !== undefined && typeof location.workspaceID !== "string")) return
+      return {sessionID: route.sessionID, location: {directory: location.directory,
+        ...(location.workspaceID !== undefined ? {workspaceID: location.workspaceID} : {})}}
+    }
+    const stopReportEvents = context.data.listen(({details}) => {
+      if (details?.type === "server.connected" ||
+          (details?.type === "session.deleted" && (details.data?.sessionID ?? details.data?.id) === activeReport?.scope.sessionID)) {
+        connectionEpoch++
+        activeReport?.abort.abort()
+      }
+    })
+    const showReport = async (input) => {
+      if (closed) return
+      activeReport?.abort.abort()
+      if (typeof input === "string" && input.trim()) {
+        await context.ui.dialog.alert({title: "OpenCode Loop", message: "Usage: /loop-status"})
+        return
+      }
+      const scope = selected()
+      if (!scope) {
+        await context.ui.dialog.alert({title: "OpenCode Loop", message: "Open an existing session with a known location first."})
+        return
+      }
+      const epoch = connectionEpoch
+      const abort = new AbortController()
+      const report = {scope, abort}
+      activeReport = report
+      const current = () => !closed && activeReport === report &&
+        connectionEpoch === epoch && JSON.stringify(selected()) === JSON.stringify(scope)
+      let timeout
+      const cancelled = new Promise((_, reject) => {
+        abort.signal.addEventListener("abort", () => reject(new Error("Loop status request cancelled")), {once: true})
+      })
+      try {
+        let text
+        try {
+          timeout = setTimeout(() => abort.abort(), 5000)
+          const payload = await Promise.race([
+            cancelled,
+            Promise.resolve().then(() => {
+              if (!current() || abort.signal.aborted) throw new Error("Loop status session changed")
+              return status.read({sessionID: scope.sessionID}, {location: scope.location, signal: abort.signal})
+            }),
+          ])
+          if (!current() || abort.signal.aborted) return
+          if (payload?.schemaVersion !== 1 || payload.sessionID !== scope.sessionID ||
+              payload.directory !== scope.location.directory || typeof payload.text !== "string" ||
+              payload.text.length > 4096) throw new Error("Mismatched Loop status response")
+          text = payload.text
+        } catch {
+          if (!current()) return
+          text = "Server Loop status unavailable. Check the plugin registration or reload OpenCode."
+        } finally {
+          clearTimeout(timeout)
+        }
+        if (current()) await context.ui.dialog.alert({title: "OpenCode Loop status", message: text})
+      } finally {
+        if (activeReport === report) activeReport = undefined
+      }
+    }
+    const disposeReport = () => {
+      activeReport?.abort.abort()
+      activeReport = undefined
+      stopReportEvents()
+    }
+    try {
+      context.keymap.layer(() => ({
+        mode: "global",
+        commands: [{id: "bybrawe.loop.status", title: "Show Loop status", group: "Loop",
+          palette: true, slash: {name: "loop-status", arguments: true}, run: showReport}],
+      }))
+      cleanups.add(disposeReport)
+    } catch {
+      disposeReport()
+    }
+  }
+
   const unregister = context.ui.slot({
     append: "sidebar.content",
     render: (props) => {

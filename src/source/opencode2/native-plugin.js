@@ -164,6 +164,9 @@ export const OpenCodeLoopNativePlugin = Object.freeze({
       if (closed) throw new Error("Native Loop is disposed")
       if (!await ownsSession(sessionID)) throw new Error("Native Loop cannot resolve this session in the plugin location; use its own project/worktree.")
       if (closed) throw new Error("Native Loop is disposed")
+      // SDK CommandDefinition.execute returns void. A server-only caller cannot
+      // render a local status dialog; never turn this read into a user prompt.
+      if (name === "loop-status") throw new Error("Loop status is a local view. Use the TUI Loop status command/sidebar or Desktop /loop-panel; this server command does not enqueue a message.");
       if (name === "loop-init") {
         const output = await initializeProgressFile(directory, argumentsText)
         const text=output.created ? `Created ${output.file}.` : `${output.file} already exists; preserved unchanged.`;

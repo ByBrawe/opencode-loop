@@ -2,6 +2,8 @@
 
 ## 0.7.0 — release candidate (not published)
 
+- Address Windows OpenCode 2.4.1 reproduction of `/loop-status` leaving a display item in the native inbox: use a local read-only TUI dialog / Desktop dashboard and refuse server-only status rendering without queuing a prompt (#179). Other report commands are unchanged; host retest required.
+
 - Retain native auto/manual compaction identity across generic hooks and reject explicitly mismatched failure/end events before settling the pending boundary (#186/#185).
 
 - Honor native provider retry-after on opt-in automatic prompt retries; pause rather than shorten an invalid/excessive provider delay (#199).

@@ -965,7 +965,8 @@ export function createNativeLoopRuntime(options = {}) {
       if (!current(scope) || (typeof options.scopeAllowed==="function" && !await options.scopeAllowed(scope))) {
         return result({accepted:false,error:"Loop report session location changed."});
       }
-      await sendNativeLoopReport(options.prompt,{sessionID:scope.sessionID,text},()=>current(scope));
+      // Status is a read-only query; resume:false still admits a native inbox item.
+      if (event.name !== "loop-status") await sendNativeLoopReport(options.prompt,{sessionID:scope.sessionID,text},()=>current(scope));
       return result({ accepted: true, status });
     }
     if (!["loop-now", "loop-pause", "loop-resume", "loop-stop", "loop-remove", "loop-clear"].includes(event.name)) return { handled: false }

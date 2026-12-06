@@ -568,6 +568,7 @@ const definition = Plugin.define({ setup(ctx) {
   ctx.add(Style,css);
   ctx.add(Panel,{id:"status",region:"side",width:410,list:input=>input.open.includes("status")?[tab]:[],render:props=>StatusView(ctx,props),mobile:{title:TITLE,kind:"menu",order:46}});
   ctx.add(Command,{id:"status.open",title:"Open "+TITLE+" dashboard",group:TITLE,section:"session",featured:true,slash:{name:"loop-panel"},run:open});
+  ctx.add(Command,{id:"status.read",title:"Show Loop status",group:TITLE,section:"session",slash:{name:"loop-status",arguments:true},run:open});
   ctx.add(MenuItem,()=>{const session=ctx.sessions.current();return {menu:"session.panel",id:"status.open",title:TITLE,opened:!!session&&ctx.layout.state(ctx.id+":status",session)!=="closed",run:open};});
 }});
 module.exports={default:definition};
