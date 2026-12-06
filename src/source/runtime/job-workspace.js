@@ -54,15 +54,25 @@ export function createJobWorkspaceRuntime(options = {}) {
     return sections.join("\n\n---\n\n") || decoratePrompt(job)
   }
 
-  async function ensureBranch(directory, job, client, sessionID) {
-    if (!job.branch || job.branchDone) return job
+  async function ensureBranch(directory, job, client, sessionID, isCurrent = () => true) {
+    if (!job.branch || job.branchDone || !await isCurrent()) return job
     const branch = safeID(job.branch)
+    const successful = result => result.code === 0 && !result.timedOut && !result.outputTruncated
     const inRepo = await runProcess("git", ["rev-parse", "--is-inside-work-tree"], directory, 10_000)
-    if (inRepo.code !== 0) { job.branchDone = false; job.branchUnavailable = true; return job }
+    if (!await isCurrent()) return job
+    if (!successful(inRepo)) { job.branchDone = false; job.branchUnavailable = true; return job }
     let result = await runProcess("git", ["switch", branch], directory, 30_000)
-    if (result.code !== 0) result = await runProcess("git", ["switch", "-c", branch], directory, 30_000)
-    job.branchDone = result.code === 0
-    await toast(client, result.code === 0 ? `Loop branch active: ${branch}` : `Could not switch/create branch: ${branch}`, result.code === 0 ? "success" : "warning")
+    if (!await isCurrent()) return job
+    // A timeout, truncated result or failed spawn cannot establish that the
+    // first switch failed cleanly. Do not start another Git mutation on it.
+    if (Number.isInteger(result.code) && result.code > 0 && ![124, 125].includes(result.code) && !result.timedOut && !result.outputTruncated) {
+      result = await runProcess("git", ["switch", "-c", branch], directory, 30_000)
+      if (!await isCurrent()) return job
+    }
+    job.branchDone = successful(result)
+    if (job.branchDone) delete job.branchUnavailable
+    else job.branchUnavailable = true
+    await toast(client, job.branchDone ? `Loop branch active: ${branch}` : `Could not switch/create branch: ${branch}`, job.branchDone ? "success" : "warning")
     await appendLoopLog(directory, "branch", { sessionID, branch, code: result.code })
     return job
   }

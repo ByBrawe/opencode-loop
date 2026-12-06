@@ -72,7 +72,8 @@ export function createNativeJobPolicy(options = {}) {
     }
     if (!await isCurrent()) return false
     if (job.branch) {
-      await workspace.ensureBranch(scope.directory, job, undefined, scope.sessionID)
+      await workspace.ensureBranch(scope.directory, job, undefined, scope.sessionID, isCurrent)
+      if (!await isCurrent()) return false
       if (!job.branchDone) return pause(job, "branch-unavailable", true)
     }
     return Boolean(await isCurrent())
