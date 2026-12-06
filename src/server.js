@@ -114,7 +114,7 @@ function parseCompactEvery(value) {
   const runs = parsePositiveInt(value, 0);
   return runs > 0 ? { compactEveryRuns: runs } : {};
 }
-function parseLoopArgs(raw, defaults = {}) {
+function parseLoopArgs(raw, defaults = {}, nativeFailureResume = false) {
   let input = stripOuterQuotes(String(raw || "").trim());
   let first = "";
   let rest = input;
@@ -199,7 +199,8 @@ function parseLoopArgs(raw, defaults = {}) {
     watchTriggered: false,
     createdAt: new Date().toISOString(),
     enabled: true,
-    paused: false
+    paused: false,
+    resumeOnFailure: defaults.resumeOnFailure ?? false
   };
   let found;
   let value;
@@ -233,6 +234,11 @@ function parseLoopArgs(raw, defaults = {}) {
   [found, rest] = takeFlag(rest, "--pause-on-verify-fail");
   if (found)
     job.pauseOnVerifyFail = true;
+  [found, rest] = takeFlag(rest, "--resume-on-failure");
+  if (found)
+    job.resumeOnFailure = true;
+  if (job.resumeOnFailure && !nativeFailureResume)
+    return { ok: false, error: "--resume-on-failure requires the native OpenCode 2 Loop runtime." };
   [found, rest] = takeFlag(rest, "--until-checklist-complete");
   if (found)
     job.untilChecklistComplete = true;
@@ -2640,6 +2646,7 @@ function createNativeLoopRuntime(options = {}) {
   function dueAt(job) {
     if (job.runNowRequestedAt > 0)
       return now();
+    if (job.resumeOnFailure === true && Number.isFinite(job.retryNotBefore) && job.retryNotBefore > 0) return job.retryNotBefore;
     if (job.watchPaths?.length && !job.watchTriggered)
       return Infinity;
     if (job.lastRunAt > 0)
@@ -2765,6 +2772,7 @@ function createNativeLoopRuntime(options = {}) {
         if (disabledByAdmission) live.enabled = false;
       }
       if (live.runNowRequestedAt === submitted.runNowRequestedAt) delete live.runNowRequestedAt;
+      if (live.retryNotBefore === submitted.retryNotBefore) delete live.retryNotBefore;
       if (live.watchTriggered === submitted.watchTriggered) live.watchTriggered = false;
       live.v2Run = {...live.v2Run, status:"admitted", inboxID:run.inboxID, shellID:run.shellID};
       if (await writeState(scope.directory,scope.sessionID,fresh,{expectedReservation})) {
@@ -2855,6 +2863,39 @@ function createNativeLoopRuntime(options = {}) {
     await note(scope,"delivery-checkpoint-conflict",{jobID:run.jobID,runID:run.id});
   }
 
+  async function resumeFailedActive(scope, run, reason, stillValid) {
+    if (reason !== "session.execution.failed") return undefined
+    if (run.kind !== "prompt" || run.delivered !== true || run.foreground) return undefined
+
+    let retryAt
+    const released = await releaseOwnedTerminal(scope, run, job => {
+      if (job.v2Run.status !== "admitted" || job.v2Run.delivered !== true) return false
+      if (job.resumeOnFailure !== true || job.paused || job.stopRequested) return false
+      const previous = job.resumeFailures ?? 0
+      if (!Number.isSafeInteger(previous) || previous < 0) return false
+      const failures = previous + 1
+      const budget = Number.isSafeInteger(job.maxFailures) && job.maxFailures > 0 ? job.maxFailures : 5
+      if (failures >= budget || !eligible(job)) return false // fall through to normal pause
+      job.resumeFailures = failures
+      job.failureCount = (job.failureCount || 0) + 1
+      job.lastTerminalAt = now()
+      job.lastFinalization = "execution-failed"
+      retryAt = now() + Math.min(300000, 5000 * 2 ** (failures - 1))
+      job.retryNotBefore = retryAt
+    }, stillValid, true)
+
+    // The callback can run before a losing CAS. Require an actual owned write,
+    // not an idempotent release of a reservation that another writer replaced.
+    if (!released || retryAt === undefined) return undefined
+    if (scope.active === run) {
+      clear(scope, "deadline")
+      delete scope.active
+    }
+    await note(scope, "failure-resume", { jobID: run.jobID, retryAt })
+    await schedule(scope) // schedule, not advance: honour the backoff
+    return result({ reason: "failure-resume" })
+  }
+
   async function cancelPending(scope, state) {
     const run = scope.active;
     if (eventStreamLost || !run || run.delivered || !["prompt","command"].includes(run.kind) ||
@@ -2882,14 +2923,14 @@ function createNativeLoopRuntime(options = {}) {
     return true;
   }
 
-  async function releaseOwnedTerminal(scope, run, update, stillValid = () => !eventStreamLost && current(scope) && scope.active === run) {
+  async function releaseOwnedTerminal(scope, run, update, stillValid = () => !eventStreamLost && current(scope) && scope.active === run, requireOwned = false) {
     const expectedReservation = {jobID:run.jobID,runID:run.id};
     for (let attempt=0; attempt<3; attempt++) {
       if (!stillValid()) return false;
       const fresh = await read(scope);
       if (!stillValid()) return false;
       const job = fresh.jobs.find(entry => entry.id === run.jobID);
-      if (job?.v2Run?.id !== run.id) return true;
+      if (job?.v2Run?.id !== run.id) return !requireOwned;
       if (update(job) === false) return false;
       delete job.v2Run;
       if (job.stopRequested) fresh.jobs = fresh.jobs.filter(entry => entry.id !== job.id);
@@ -2970,6 +3011,7 @@ function createNativeLoopRuntime(options = {}) {
         job.lastTerminalAt = now();
         job.lastFinalization = outcome;
         if (outcome==="finalized" || outcome==="compacted") job.lastCompletedAt = job.lastTerminalAt;
+        if (outcome === "finalized") job.resumeFailures = 0;
         if (job.stopRequested) state.jobs = state.jobs.filter(entry=>entry.id!==job.id);
         committed = await writeState(scope.directory, scope.sessionID, state, {expectedReservation});
       }
@@ -3405,7 +3447,7 @@ function createNativeLoopRuntime(options = {}) {
         return result({ accepted: false, error: normalized.error });
       if (normalized.allowGoalOverlap)
         return result({ accepted: false, error: "Native Goal session reservation cannot be overridden; use another session." });
-      const parsed = parseLoopArgs(normalized.args, normalized.defaults);
+      const parsed = parseLoopArgs(normalized.args, normalized.defaults, true);
       if (!parsed.ok)
         return result({ accepted: false, error: parsed.error });
       parsed.job.scheduleMode = normalized.scheduleMode;
@@ -3478,6 +3520,7 @@ function createNativeLoopRuntime(options = {}) {
         delete job.stopRequested;
         if (event.name === "loop-now" || event.name === "loop-resume")
           job.runNowRequestedAt = Math.max(1, now());
+        if (event.name === "loop-resume") job.resumeFailures = 0;
       }
     }
     if (!count) return result({ accepted: false, error: selectedIDs.size ? "Selected jobs are disabled, unsupported by this host, at their run limit, or have unresolved admissions; review them before resuming." : "No matching Loop jobs." });
@@ -3648,6 +3691,10 @@ function createNativeLoopRuntime(options = {}) {
           await schedule(scope);
           return result({ reason: "unowned-session-error" });
         }
+        const resumed = event.kind === "session"
+          ? await resumeFailedActive(scope, run, reason, () => sameBoundary() && scope.active === run)
+          : undefined;
+        if (resumed) return resumed;
         const paused = await pauseActive(scope, reason, true, sameBoundary);
         if (paused.reason==="pause-conflict") return paused;
         // A session error is not proof of an independent shell/compaction terminal.
@@ -4681,6 +4728,7 @@ function jobDueAt(job, current = Date.now()) {
   const created = Date.parse(job.createdAt || "");
   if (Number(job.maxRuntimeMs || 0) > 0 && Number.isFinite(created) && current - created >= Number(job.maxRuntimeMs || 0))
     return current;
+  if (job.resumeOnFailure === true && Number.isFinite(job.retryNotBefore) && job.retryNotBefore > 0) return job.retryNotBefore;
   if (job.watchPaths?.length)
     return job.watchTriggered === true ? current : Infinity;
   const intervalMs = Number(job.intervalMs || 0);
@@ -5071,6 +5119,7 @@ async function initializeProgressFile(directory, argumentsText = "") {
 // src/source/opencode2/native-plugin.js
 var HELP = `OpenCode Loop: native OpenCode 2 runtime
 /loop 0s <task> --max-runs 3
+/loop 0s <task> --resume-on-failure --max-failures 5
 /loop 5m <task> --verify "npm test" --pause-on-verify-fail
 /loop --watch progress.md <task>
 /loop 0s <task> --prompt-file instructions.md --include-file progress.md
@@ -5088,6 +5137,7 @@ Scheduled shell commands run as bounded local child processes managed by Loop; O
 Manual /loop-compact, --compact and --compact-every use public session.compact when the V2 host exposes it. Loop matches the admitted manual compaction inputID and waits for host completion; older hosts without this capability reject the job before creation. Automatic compaction stays host-owned.
 An unfinished native OpenCode /goal or separately installed ByBrawe Goal reserves its session; Loop will not override it.
 --timeout pauses future iterations without aborting the current native model/tool/compaction operation.
+--resume-on-failure requeues only delivered native prompt execution failures with an exponential backoff (5s up to 5m) and pauses after --max-failures consecutive failures (default 5); interruptions and uncertain admissions still pause for review.
 --safe is a command heuristic, not a sandbox. --dry-run does not dispatch or run hooks.
 Native sessions stay serialized; --allow-overlap is rejected.
 OpenCode 2.2.x provides native /goal; ByBrawe Goal is optional and separately managed. Legacy Loop Goal state is not silently migrated.

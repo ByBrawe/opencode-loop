@@ -105,7 +105,7 @@ function parseCompactEvery(value) {
   const runs = parsePositiveInt(value, 0);
   return runs > 0 ? { compactEveryRuns: runs } : {};
 }
-function parseLoopArgs(raw, defaults = {}) {
+function parseLoopArgs(raw, defaults = {}, nativeFailureResume = false) {
   let input = stripOuterQuotes(String(raw || "").trim());
   let first = "";
   let rest = input;
@@ -190,7 +190,8 @@ function parseLoopArgs(raw, defaults = {}) {
     watchTriggered: false,
     createdAt: new Date().toISOString(),
     enabled: true,
-    paused: false
+    paused: false,
+    resumeOnFailure: defaults.resumeOnFailure ?? false
   };
   let found;
   let value;
@@ -224,6 +225,11 @@ function parseLoopArgs(raw, defaults = {}) {
   [found, rest] = takeFlag(rest, "--pause-on-verify-fail");
   if (found)
     job.pauseOnVerifyFail = true;
+  [found, rest] = takeFlag(rest, "--resume-on-failure");
+  if (found)
+    job.resumeOnFailure = true;
+  if (job.resumeOnFailure && !nativeFailureResume)
+    return { ok: false, error: "--resume-on-failure requires the native OpenCode 2 Loop runtime." };
   [found, rest] = takeFlag(rest, "--until-checklist-complete");
   if (found)
     job.untilChecklistComplete = true;
@@ -2328,6 +2334,7 @@ function jobDueAt(job, current = Date.now()) {
   const created = Date.parse(job.createdAt || "");
   if (Number(job.maxRuntimeMs || 0) > 0 && Number.isFinite(created) && current - created >= Number(job.maxRuntimeMs || 0))
     return current;
+  if (job.resumeOnFailure === true && Number.isFinite(job.retryNotBefore) && job.retryNotBefore > 0) return job.retryNotBefore;
   if (job.watchPaths?.length)
     return job.watchTriggered === true ? current : Infinity;
   const intervalMs = Number(job.intervalMs || 0);

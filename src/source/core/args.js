@@ -98,7 +98,7 @@ export function parseCompactEvery(value) {
   return runs > 0 ? { compactEveryRuns: runs } : {}
 }
 
-export function parseLoopArgs(raw, defaults = {}) {
+export function parseLoopArgs(raw, defaults = {}, nativeFailureResume = false) {
   let input = stripOuterQuotes(String(raw || "").trim())
   let first = ""
   let rest = input
@@ -183,6 +183,7 @@ export function parseLoopArgs(raw, defaults = {}) {
     createdAt: new Date().toISOString(),
     enabled: true,
     paused: false,
+    resumeOnFailure: defaults.resumeOnFailure ?? false,
   }
 
   let found
@@ -198,6 +199,8 @@ export function parseLoopArgs(raw, defaults = {}) {
   ;[found, rest] = takeFlag(rest, "--git-checkpoint"); if (found) job.gitCheckpoint = true
   ;[found, rest] = takeFlag(rest, "--checkpoint-only"); if (found) job.checkpointOnly = true
   ;[found, rest] = takeFlag(rest, "--pause-on-verify-fail"); if (found) job.pauseOnVerifyFail = true
+  ;[found, rest] = takeFlag(rest, "--resume-on-failure"); if (found) job.resumeOnFailure = true
+  if (job.resumeOnFailure && !nativeFailureResume) return { ok: false, error: "--resume-on-failure requires the native OpenCode 2 Loop runtime." }
   ;[found, rest] = takeFlag(rest, "--until-checklist-complete"); if (found) job.untilChecklistComplete = true
   ;[found, rest] = takeFlag(rest, "--dry-run"); if (found) job.dryRun = true
   ;[found, rest] = takeFlag(rest, "--multi"); if (found) job.multi = true

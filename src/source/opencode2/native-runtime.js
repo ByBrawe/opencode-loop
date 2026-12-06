@@ -135,6 +135,7 @@ export function createNativeLoopRuntime(options = {}) {
   }
   function dueAt(job) {
     if (job.runNowRequestedAt > 0) return now()
+    if (job.resumeOnFailure === true && Number.isFinite(job.retryNotBefore) && job.retryNotBefore > 0) return job.retryNotBefore
     if (job.watchPaths?.length && !job.watchTriggered) return Infinity
     if (job.lastRunAt > 0) return job.lastRunAt + Math.max(0, job.intervalMs || 0)
     return job.immediate === false ? Date.parse(job.createdAt) + Math.max(0, job.intervalMs || 0) : now()
@@ -250,6 +251,7 @@ export function createNativeLoopRuntime(options = {}) {
         if (disabledByAdmission) live.enabled = false;
       }
       if (live.runNowRequestedAt === submitted.runNowRequestedAt) delete live.runNowRequestedAt;
+      if (live.retryNotBefore === submitted.retryNotBefore) delete live.retryNotBefore;
       if (live.watchTriggered === submitted.watchTriggered) live.watchTriggered = false;
       live.v2Run = {...live.v2Run, status:"admitted", inboxID:run.inboxID, shellID:run.shellID};
       if (await writeState(scope.directory,scope.sessionID,fresh,{expectedReservation})) {
@@ -340,6 +342,39 @@ export function createNativeLoopRuntime(options = {}) {
     await note(scope,"delivery-checkpoint-conflict",{jobID:run.jobID,runID:run.id});
   }
 
+  async function resumeFailedActive(scope, run, reason, stillValid) {
+    if (reason !== "session.execution.failed") return undefined
+    if (run.kind !== "prompt" || run.delivered !== true || run.foreground) return undefined
+
+    let retryAt
+    const released = await releaseOwnedTerminal(scope, run, job => {
+      if (job.v2Run.status !== "admitted" || job.v2Run.delivered !== true) return false
+      if (job.resumeOnFailure !== true || job.paused || job.stopRequested) return false
+      const previous = job.resumeFailures ?? 0
+      if (!Number.isSafeInteger(previous) || previous < 0) return false
+      const failures = previous + 1
+      const budget = Number.isSafeInteger(job.maxFailures) && job.maxFailures > 0 ? job.maxFailures : 5
+      if (failures >= budget || !eligible(job)) return false // fall through to normal pause
+      job.resumeFailures = failures
+      job.failureCount = (job.failureCount || 0) + 1
+      job.lastTerminalAt = now()
+      job.lastFinalization = "execution-failed"
+      retryAt = now() + Math.min(300000, 5000 * 2 ** (failures - 1))
+      job.retryNotBefore = retryAt
+    }, stillValid, true)
+
+    // The callback can run before a losing CAS. Require an actual owned write,
+    // not an idempotent release of a reservation that another writer replaced.
+    if (!released || retryAt === undefined) return undefined
+    if (scope.active === run) {
+      clear(scope, "deadline")
+      delete scope.active
+    }
+    await note(scope, "failure-resume", { jobID: run.jobID, retryAt })
+    await schedule(scope) // schedule, not advance: honour the backoff
+    return result({ reason: "failure-resume" })
+  }
+
   async function cancelPending(scope, state) {
     const run = scope.active;
     if (eventStreamLost || !run || run.delivered || !["prompt","command"].includes(run.kind) ||
@@ -367,14 +402,14 @@ export function createNativeLoopRuntime(options = {}) {
     return true;
   }
 
-  async function releaseOwnedTerminal(scope, run, update, stillValid = () => !eventStreamLost && current(scope) && scope.active === run) {
+  async function releaseOwnedTerminal(scope, run, update, stillValid = () => !eventStreamLost && current(scope) && scope.active === run, requireOwned = false) {
     const expectedReservation = {jobID:run.jobID,runID:run.id};
     for (let attempt=0; attempt<3; attempt++) {
       if (!stillValid()) return false;
       const fresh = await read(scope);
       if (!stillValid()) return false;
       const job = fresh.jobs.find(entry => entry.id === run.jobID);
-      if (job?.v2Run?.id !== run.id) return true;
+      if (job?.v2Run?.id !== run.id) return !requireOwned;
       if (update(job) === false) return false;
       delete job.v2Run;
       if (job.stopRequested) fresh.jobs = fresh.jobs.filter(entry => entry.id !== job.id);
@@ -455,6 +490,7 @@ export function createNativeLoopRuntime(options = {}) {
         job.lastTerminalAt = now();
         job.lastFinalization = outcome;
         if (outcome==="finalized" || outcome==="compacted") job.lastCompletedAt = job.lastTerminalAt;
+        if (outcome === "finalized") job.resumeFailures = 0;
         if (job.stopRequested) state.jobs = state.jobs.filter(entry=>entry.id!==job.id);
         committed = await writeState(scope.directory, scope.sessionID, state, {expectedReservation});
       }
@@ -881,7 +917,7 @@ export function createNativeLoopRuntime(options = {}) {
       const normalized = normalizeLoopScheduleArgs(event.arguments || "", defaults)
       if (!normalized.ok) return result({ accepted: false, error: normalized.error })
       if (normalized.allowGoalOverlap) return result({ accepted: false, error: "Native Goal session reservation cannot be overridden; use another session." })
-      const parsed = parseLoopArgs(normalized.args, normalized.defaults)
+      const parsed = parseLoopArgs(normalized.args, normalized.defaults, true)
       if (!parsed.ok) return result({ accepted: false, error: parsed.error })
       parsed.job.scheduleMode = normalized.scheduleMode
       parsed.job.scheduleSyntax = normalized.scheduleSyntax
@@ -948,6 +984,7 @@ export function createNativeLoopRuntime(options = {}) {
         delete job.pauseReason
         delete job.stopRequested
         if (event.name === "loop-now" || event.name === "loop-resume") job.runNowRequestedAt = Math.max(1, now())
+        if (event.name === "loop-resume") job.resumeFailures = 0
       }
     }
     if (!count) return result({ accepted: false, error: selectedIDs.size ? "Selected jobs are disabled, unsupported by this host, at their run limit, or have unresolved admissions; review them before resuming." : "No matching Loop jobs." })
@@ -1123,6 +1160,10 @@ export function createNativeLoopRuntime(options = {}) {
           await schedule(scope)
           return result({ reason: "unowned-session-error" })
         }
+        const resumed = event.kind === "session"
+          ? await resumeFailedActive(scope, run, reason, () => sameBoundary() && scope.active === run)
+          : undefined
+        if (resumed) return resumed
         const paused = await pauseActive(scope, reason, true, sameBoundary);
         if (paused.reason==="pause-conflict") return paused
         // A session error is not proof of an independent shell/compaction terminal.

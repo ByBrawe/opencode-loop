@@ -5,7 +5,7 @@ import path from "node:path"
 import { createNativeLoopRuntime } from "../src/source/opencode2/native-runtime.js"
 import { normalizeOpenCode2NativeEvent } from "../src/source/opencode2/events.js"
 import { createOpenCode2EventBridge } from "../src/source/opencode2/event-bridge.js"
-import { readState } from "../src/source/core/state.js"
+import { readState, writeState } from "../src/source/core/state.js"
 
 let cases = 0
 async function fixture(extra = {}) {
@@ -355,6 +355,162 @@ await test("a failed delivered execution is paused and can be explicitly resumed
   await f.control("loop-resume")
   await f.wake()
   assert.equal(f.prompts.length, 2)
+})
+
+await test("--resume-on-failure retries a delivered failure after a backoff and respects --max-runs", async (f) => {
+  const added = await f.add("10m task --resume-on-failure --max-runs 2")
+  assert.equal(added.accepted, true)
+  assert.equal(added.job.resumeOnFailure, true)
+  assert.equal(added.job.action, "task")
+  await f.wake()
+  assert.equal(f.prompts.length, 1)
+  assert.doesNotMatch(f.prompts[0].text, /--resume-on-failure/)
+
+  await f.event("inbox", "delivered", { inboxID: f.prompts[0].id })
+  await f.event("session", "error", { reason: "session.execution.failed" })
+  assert.equal(f.prompts.length, 1, "a provider failure must not retry immediately")
+  let job = (await f.state()).jobs[0]
+  assert.equal(job.paused, false)
+  assert.equal(job.v2Run, undefined)
+  assert.equal(job.failureCount, 1)
+  assert.equal(job.resumeFailures, 1)
+  assert.equal(job.lastFinalization, "execution-failed", "the terminal receipt is preserved")
+  assert.ok(job.lastTerminalAt > 0)
+
+  await f.tick(5_000)
+  assert.equal(f.prompts.length, 2, "retried once the backoff has elapsed, not on the 10m interval")
+  job = (await f.state()).jobs[0]
+  assert.equal(job.runCount, 2)
+  assert.equal(job.retryNotBefore, undefined, "admission consumes the retry timestamp")
+
+  await f.event("inbox", "delivered", { inboxID: f.prompts[1].id })
+  await f.event("session", "error", { reason: "session.execution.failed" })
+  assert.equal(f.prompts.length, 2, "failure recovery must not exceed --max-runs")
+  job = (await f.state()).jobs[0]
+  assert.equal(job.paused, true, "the final failed run is paused for review, not silently disabled")
+  assert.equal(job.pauseReason, "session.execution.failed")
+  assert.equal(job.v2Run, undefined)
+})
+
+await test("--resume-on-failure backs off exponentially and stops after the default budget", async (f) => {
+  let clock = 10_000
+  const tick = (ms) => { clock += ms; return f.tick(ms) }
+  await f.add("0s task --resume-on-failure")
+  await f.wake()
+  for (const [index, wait] of [5_000, 10_000, 20_000, 40_000].entries()) {
+    await f.event("inbox", "delivered", { inboxID: f.prompts.at(-1).id })
+    await f.event("session", "error", { reason: "session.execution.failed" })
+    const job = (await f.state()).jobs[0]
+    assert.equal(job.paused, false)
+    assert.equal(job.resumeFailures, index + 1)
+    assert.equal(job.retryNotBefore - clock, wait)
+    const before = f.prompts.length
+    await tick(wait)
+    assert.equal(f.prompts.length, before + 1)
+  }
+  await f.event("inbox", "delivered", { inboxID: f.prompts.at(-1).id })
+  await f.event("session", "error", { reason: "session.execution.failed" })
+  const job = (await f.state()).jobs[0]
+  assert.equal(f.prompts.length, 5, "unlimited --max-failures must still give a finite retry budget")
+  assert.equal(job.paused, true)
+  assert.equal(job.failureCount, 5)
+  assert.equal(job.v2Run, undefined)
+
+  await f.control("loop-resume")
+  assert.equal((await f.state()).jobs[0].resumeFailures, 0, "an explicit resume restores the budget")
+  await f.wake()
+  assert.equal(f.prompts.length, 6)
+})
+
+await test("--resume-on-failure still pauses at --max-failures", async (f) => {
+  await f.add("0s task --resume-on-failure --max-runs 3 --max-failures 1")
+  await f.wake()
+  await f.event("inbox", "delivered", { inboxID: f.prompts[0].id })
+  await f.event("session", "error", { reason: "session.execution.failed" })
+  const job = (await f.state()).jobs[0]
+  assert.equal(f.prompts.length, 1)
+  assert.equal(job.paused, true)
+  assert.equal(job.failureCount, 1)
+  assert.equal(job.v2Run, undefined)
+})
+
+await test("a successful run resets the consecutive failure budget", async (f) => {
+  await f.add("0s task --resume-on-failure --max-runs 5")
+  await f.wake()
+  await f.event("inbox", "delivered", { inboxID: f.prompts[0].id })
+  await f.event("session", "error", { reason: "session.execution.failed" })
+  assert.equal((await f.state()).jobs[0].resumeFailures, 1)
+  await f.tick(5_000)
+  assert.equal(f.prompts.length, 2)
+  await f.complete()
+  const job = (await f.state()).jobs[0]
+  assert.equal(job.resumeFailures, 0)
+  assert.equal(job.failureCount, 1, "the lifetime failure count is not rewritten")
+})
+
+await test("--resume-on-failure does not retry an interrupted execution", async (f) => {
+  await f.add("0s task --resume-on-failure --max-runs 3")
+  await f.wake()
+  await f.event("inbox", "delivered", { inboxID: f.prompts[0].id })
+  await f.event("session", "error", { reason: "session.execution.interrupted" })
+  assert.equal(f.prompts.length, 1)
+  assert.equal((await f.state()).jobs[0].paused, true)
+})
+
+await test("--resume-on-failure does not retry a compaction run", async (f) => {
+  await f.control("loop-compact", "0s --now --max-runs 3 --resume-on-failure")
+  await f.wake()
+  assert.equal(f.compacts.length, 1)
+  await f.event("inbox", "delivered", { inboxID: f.compacts[0].id })
+  await f.event("session", "error", { reason: "session.execution.failed" })
+  const job = (await f.state()).jobs[0]
+  assert.equal(f.compacts.length, 1)
+  assert.equal(f.prompts.length, 0)
+  assert.equal(job.paused, true)
+  assert.equal(job.retryNotBefore, undefined)
+})
+
+await test("--resume-on-failure does not retry a foreground-interrupted run", async (f) => {
+  await f.add("0s task --resume-on-failure --max-runs 3")
+  await f.wake()
+  await f.event("inbox", "delivered", { inboxID: f.prompts[0].id })
+  await f.event("foreground", "admitted")
+  await f.event("session", "error", { reason: "session.execution.failed" })
+  assert.equal(f.prompts.length, 1)
+  assert.equal((await f.state()).jobs[0].retryNotBefore, undefined)
+})
+
+await test("--resume-on-failure preserves a concurrent pause", async (f) => {
+  await f.add("0s task --resume-on-failure --max-runs 3")
+  await f.wake()
+  await f.event("inbox", "delivered", { inboxID: f.prompts[0].id })
+  await f.control("loop-pause")
+  await f.event("session", "error", { reason: "session.execution.failed" })
+  const job = (await f.state()).jobs[0]
+  assert.equal(f.prompts.length, 1)
+  assert.equal(job.paused, true)
+  assert.equal(job.pauseReason, "user-paused")
+  assert.equal(job.failureCount, 0, "a late failure cannot be double-counted over a user pause")
+  assert.equal(job.retryNotBefore, undefined)
+  assert.equal(job.v2Run, undefined)
+})
+
+await test("a late failure cannot release or resume a newer reservation", async (f) => {
+  await f.add("0s task --resume-on-failure --max-runs 3")
+  await f.wake()
+  await f.event("inbox", "delivered", { inboxID: f.prompts[0].id })
+  // Another owner replaced the reservation after this runtime's run was admitted.
+  const state = await f.state()
+  state.jobs[0].v2Run = { ...state.jobs[0].v2Run, id: "msg_loop_newer_owner" }
+  assert.ok(await writeState(f.directory, f.scope.sessionID, state))
+  const handled = await f.event("session", "error", { reason: "session.execution.failed" })
+  assert.equal(handled.reason, "pause-conflict", "a stale failure must not take the failure-resume path")
+  const job = (await f.state()).jobs[0]
+  assert.equal(f.prompts.length, 1)
+  assert.equal(job.v2Run?.id, "msg_loop_newer_owner", "the newer reservation must not be released")
+  assert.equal(job.paused, false)
+  assert.equal(job.retryNotBefore, undefined)
+  assert.equal(job.resumeFailures, undefined)
 })
 
 await test("branch failure cannot run on the wrong branch", async (f) => {

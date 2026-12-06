@@ -26,6 +26,7 @@ export function jobDueAt(job, current = Date.now()) {
   const created = Date.parse(job.createdAt || "")
   if (Number(job.maxRuntimeMs || 0) > 0 && Number.isFinite(created) && current - created >= Number(job.maxRuntimeMs || 0)) return current
 
+  if (job.resumeOnFailure === true && Number.isFinite(job.retryNotBefore) && job.retryNotBefore > 0) return job.retryNotBefore
   if (job.watchPaths?.length) return job.watchTriggered === true ? current : Infinity
 
   const intervalMs = Number(job.intervalMs || 0)

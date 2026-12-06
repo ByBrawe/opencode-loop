@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased: native prompt failure recovery (#199)
+
+- Thanks to @Cyxo for the opt-in `--resume-on-failure` contribution. Delivered native prompt failures use bounded backoff and respect run limits, pause/stop and the retry budget.
+- Require a committed exact-reservation write before reporting automatic recovery; reject unsupported legacy recovery flags and expose retry timing in the scheduler status.
+- Prepack rebuilds all plugin bundles and checks shipped JavaScript; official Bun and real-host validation remain required.
+
 ## Unreleased — OpenCode 2.4 compatibility and maintenance
 
 - Integrate @zhek's PR #198: create an exclusive .gitignore for Loop runtime state while preserving user rules. Check the state directory's project-local path before and after creation; reject existing symbolic links/junctions on that path.
