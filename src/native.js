@@ -3615,13 +3615,16 @@ function createNativeLoopRuntime(options = {}) {
       // same boundary. The hook has no input ID; never erase the raw identity
       // or already observed terminal information with that weaker signal.
       const existing = scope.compaction;
-      if (!existing || (existing.inputID && event.inputID && existing.inputID !== event.inputID)) {
+      const compactionReason = ["auto","manual"].includes(event.reason) ? event.reason : undefined;
+      if (!existing || (existing.inputID && event.inputID && existing.inputID !== event.inputID) ||
+          (existing.reason && compactionReason && existing.reason !== compactionReason)) {
         // A new compaction is a new activity boundary, even when the host
         // already reported busy. Invalidate queued older terminal events.
         scope.epoch++;
-        scope.compaction = {ended:false,terminal:false,inputID:event.inputID};
-      } else if (event.inputID && !existing.inputID) {
-        existing.inputID = event.inputID;
+        scope.compaction = {ended:false,terminal:false,inputID:event.inputID,reason:compactionReason};
+      } else {
+        if (event.inputID && !existing.inputID) existing.inputID = event.inputID;
+        if (compactionReason && !existing.reason) existing.reason = compactionReason;
       }
       if (["compact", "cadence"].includes(scope.active?.kind) && event.reason === "manual" && event.inputID && event.inputID === scope.active.inboxID)
         scope.active.compactionStarted = true;
@@ -3697,6 +3700,10 @@ function createNativeLoopRuntime(options = {}) {
       if (event.kind === "session" && ["error", "failed", "interrupted"].includes(event.action) || event.kind === "compaction" && event.action === "failed") {
         const run = scope.active;
         if (event.kind === "compaction" && event.action === "failed") {
+          if ((scope.compaction?.inputID && event.inputID && scope.compaction.inputID !== event.inputID) ||
+              (scope.compaction?.reason && event.reason && scope.compaction.reason !== event.reason)) {
+            return result({reason:"stale-compaction-terminal"});
+          }
           const owned = ["compact","cadence"].includes(run?.kind) && event.reason==="manual" &&
             ((event.inputID && event.inputID===run.inboxID) || (!event.inputID && run.compactionStarted && scope.compaction?.inputID===run.inboxID));
           if (!owned) {
@@ -3749,7 +3756,8 @@ function createNativeLoopRuntime(options = {}) {
         return paused;
       }
       if (event.kind === "compaction" && event.action === "ended") {
-        if (scope.compaction?.inputID && event.inputID && scope.compaction.inputID!==event.inputID) {
+        if ((scope.compaction?.inputID && event.inputID && scope.compaction.inputID!==event.inputID) ||
+            (scope.compaction?.reason && event.reason && scope.compaction.reason!==event.reason)) {
           return result({reason:"stale-compaction-terminal"});
         }
         scope.compaction ||= { ended: false, terminal: false };

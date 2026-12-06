@@ -371,3 +371,5 @@ Current-main report isolation (#179): native display messages from `/loop-status
 ### Companion ownership observation (current main)
 
 Companion reservation reads now require an unchanged canonical workspace, storage directory chain and observed shard identity. Only an initially absent path under unchanged ancestors is treated as absent. Built-in Goal releases ownership only on null or a complete response with nonblank identity/objective/boot and valid nonnegative counters/timestamp. This is a read-only check, not an atomic cross-plugin transaction with native Goal.
+
+Native compaction observation now retains the raw auto/manual reason and inputID across weaker generic hook notifications. Explicitly mismatched terminal events leave the active boundary intact. OpenCode 2.0.22 and 2.4.4 do not expose inputID on compaction.ended or generic execution terminals, so identical-reason events without an ID cannot be uniquely correlated. This is not a guarantee against all host event reordering.

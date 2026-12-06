@@ -2,6 +2,8 @@
 
 ## 0.7.0 — release candidate (not published)
 
+- Retain native auto/manual compaction identity across generic hooks and reject explicitly mismatched failure/end events before settling the pending boundary (#186/#185).
+
 - Honor native provider retry-after on opt-in automatic prompt retries; pause rather than shorten an invalid/excessive provider delay (#199).
 
 - Stop opt-in prompt retries on native authentication, permission, quota and permanent provider failures instead of discarding the structured error category (#199/#186).
