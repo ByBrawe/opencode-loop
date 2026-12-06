@@ -35,7 +35,7 @@ export async function sendNativeLoopReport(prompt, request, stillCurrent = () =>
       new Promise((_,reject)=>{ timer=setTimeout(()=>reject(new Error("Native Loop report delivery timed out; do not automatically resend")),10000); }),
       Promise.resolve().then(()=>{
         if (!stillCurrent()) throw new Error("Loop report session changed before delivery");
-        return prompt({...request,resume:false,metadata:{...request.metadata,opencode_loop_v2:true}});
+        return prompt({...request,resume:false,metadata:{...request.metadata,opencode_loop_v2:true,opencode_loop_report:"v1"}});
       }),
     ]);
     const payload=response?.data??response;

@@ -36,6 +36,32 @@ Native sessions stay serialized; --allow-overlap is rejected.
 OpenCode 2.2.x provides native /goal; ByBrawe Goal is optional and separately managed. Legacy Loop Goal state is not silently migrated.
 An uncertain admission after a restart is paused for review instead of being replayed automatically.`
 
+// Only freshly tagged, text-only Loop display messages are eligible. Never
+// infer ownership from text or the shared Loop prompt marker. Unknown metadata
+// (including any Goal lifecycle marker), media and tool parts are preserved.
+function isNativeLoopDisplayMessage(message) {
+  if (message?.role !== "user") return false
+  const metadata = message.metadata
+  if (!metadata || typeof metadata !== "object" || Array.isArray(metadata) ||
+      metadata.opencode_loop_v2 !== true || metadata.opencode_loop_report !== "v1" ||
+      Object.keys(metadata).some(key => key !== "opencode_loop_v2" && key !== "opencode_loop_report")) return false
+  const content = message.content
+  return typeof content === "string" || (Array.isArray(content) && content.length > 0 &&
+    content.every(part => part?.type === "text" && typeof part.text === "string"))
+}
+
+// Public request hooks expose stored metadata on newer hosts. This only edits
+// the mutable request projection, not transcript, inbox, scheduler or Goal state.
+// Keep a real user boundary: a report-only/opaque window is not safe to trim.
+function filterNativeLoopDisplayMessages(event) {
+  if (!Array.isArray(event?.messages)) return false
+  const messages = event.messages
+  const filtered = messages.filter(message => !isNativeLoopDisplayMessage(message))
+  if (filtered.length === messages.length || !filtered.some(message => message?.role === "user")) return false
+  event.messages = filtered
+  return true
+}
+
 async function cleanup(value) {
   if (typeof value === "function") await value()
   else if (typeof value?.dispose === "function") await value.dispose()
@@ -64,6 +90,7 @@ export const OpenCodeLoopNativePlugin = Object.freeze({
     // RPC failure must never prevent native /loop or /goal coexistence.
     let runtime
     let statusRpcState = "unsupported"
+    const reportFilterHooks = []
     let stopStatusRpc = async () => {}
     try {
       stopStatusRpc = await registerLoopStatusRpc(ctx, sessionID => runtime ? runtime.hasAdmission(sessionID) : true, () => runtime?.eventStreamAvailable() === true)
@@ -153,7 +180,7 @@ export const OpenCodeLoopNativePlugin = Object.freeze({
         const text = name === "loop-logs"
           ? await readLoopLogTail(path.join(stateDir(directory), "loop.log"),60)
           : name === "loop-doctor"
-            ? `Native OpenCode Loop\nHost: ${ctx.app?.version || "unknown"}\nDirectory: ${directory}\nPrompt hooks: enabled\nCompaction ownership: native host\nDelivery: durable queue\nScheduled timers: ${runtime.scheduledCount()}\nEvent stream: ${runtime.eventStreamAvailable() ? "connected" : "unavailable; reload OpenCode"}\nSidebar RPC: ${statusRpcState}\nUse /loop-status for paused/admitted job state.`
+            ? `Native OpenCode Loop\nHost: ${ctx.app?.version || "unknown"}\nDirectory: ${directory}\nPrompt hooks: enabled\nCompaction ownership: native host\nDelivery: durable queue\nScheduled timers: ${runtime.scheduledCount()}\nEvent stream: ${runtime.eventStreamAvailable() ? "connected" : "unavailable; reload OpenCode"}\nSidebar RPC: ${statusRpcState}\nReport request hooks: ${reportFilterHooks.join(", ") || "unsupported"} (metadata-dependent)\nUse /loop-status for paused/admitted job state.`
             : HELP
         if (closed || !await ownsSession(sessionID)) throw new Error("Loop report session location changed.");
         await sendNativeLoopReport(prompt,{sessionID,text},()=>!closed);
@@ -201,6 +228,18 @@ export const OpenCodeLoopNativePlugin = Object.freeze({
         if (!await ownsSession(event.sessionID)) { runtime.suspendSession(event.sessionID); return; }
         if (!closed) return runtime.onEvent({kind:"compaction",action:"started",directory,sessionID:event.sessionID});
       }));
+      // Older request hooks may exist without message metadata. In that
+      // case the filter is a no-op. Registration failure must not disable Loop.
+      for (const hook of ["context", "compaction", "generate", "title"]) {
+        try {
+          registrations.push(await ctx.session.hook(hook, async (event) => {
+            if (!closed) filterNativeLoopDisplayMessages(event)
+          }))
+          reportFilterHooks.push(hook)
+        } catch {
+          // Optional presentation capability only; preserve legacy behavior.
+        }
+      }
       registrations.push(await ctx.command.transform((draft) => {
         registerOpenCode2LoopCommands(draft, { execute })
         if (typeof draft.add !== "function") return

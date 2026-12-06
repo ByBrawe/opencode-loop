@@ -2,6 +2,8 @@
 
 ## 0.7.0 — release candidate (not published)
 
+- Tag native read-only display reports separately and use optional metadata-aware request filtering, preserving ordinary user/Goal messages and older hosts (#179). Real-host and provider replay checks remain required.
+
 ### Native prompt failure recovery (#199)
 
 - Thanks to @Cyxo for the opt-in `--resume-on-failure` contribution. Delivered native prompt failures use bounded backoff and respect run limits, pause/stop and the retry budget.
