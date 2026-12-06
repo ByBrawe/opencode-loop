@@ -4,6 +4,8 @@ This guide diagnoses the case where OpenCode 2 terminal TUI lists `/loop` and
 `/goal` but **Windows Desktop says no matching item**. It is **not** fixed by
 reinstalling the legacy Loop `/loop-goal*` commands or copying `goal.md`.
 
+**Current command identity:** the original report predates GoalX 1.3.50. In the published GoalX 1.3.50 and newer native extension, check `/goalx`; `/goal` is the built-in OpenCode command on 2.2.1+ (or a historical extension command on older hosts). A visible `/goal` does not prove GoalX has loaded. Current main's probe reports three independent booleans (`loop`, `goal`, `goalx`) and compares all three across workspaces/backends. Older published diagnostic builds may only report `goal`; use the current repository script for the new field. This does not fix or verify Desktop autocomplete.
+
 ## Why this distinction matters
 
 OpenCode 2.0.29's Desktop composer populates the slash list from its active
@@ -163,27 +165,26 @@ missing native slash commands.
    service in place. Check the Desktop plugin failure/status view if exposed.
    An unrelated auth plugin failing is not evidence that Goal or Loop failed.
 
-6. Type `/loop` and `/goal` separately into the Desktop composer.
+6. Type `/loop` and, if the separate GoalX extension is installed, `/goalx` into the Desktop composer. Check built-in `/goal` separately on OpenCode 2.2.1+.
    Do **not** submit an unknown slash command to the model as a workaround.
 
 ## Interpret the result
 
 | Desktop result | Next investigation |
 | --- | --- |
-| Neither `/loop` nor `/goal` listed | Desktop server/config/directory/activation, not a missing Markdown bridge |
+| Neither `/loop` nor the installed extension's `/goalx` listed | Desktop server/config/directory/activation, not a missing Markdown bridge |
 | Only one listed | That plugin's configured package/version and server activation failures |
 | Both listed, execution fails | Desktop command submission and the server command executor |
 | TUI sees both but Desktop's `GET /command` for its directory does not | Compare both servers, directory headers and config discovery roots |
 | Desktop's `GET /command` contains both but suggestions are empty | Desktop composer sync/cache/UI bug; report to OpenCode upstream |
 
-The OpenCode 2 native canary already asserts that both `loop` and `goal` are
-present in one real server registry when both packages are loaded. It does
+The historical OpenCode 2 native canary asserted that both `loop` and `goal` were present in one real server registry before the GoalX namespace change. For current GoalX, require `loop` and `goalx` independently; `goal` can exist without either extension. It does
 **not** cover the user's separate Windows Electron window or its connection.
 Do not claim a GUI bug is fixed until a genuine Desktop reproduction passes.
 
 **Evidence needed to finish the diagnosis:** Desktop application/backend version,
 selected server mode, exact Desktop-opened project path, plugin status, and
-whether Desktop itself shows `/loop` and `/goal` after a full quit/reopen.
+whether Desktop itself shows and executes `/loop` and `/goalx` (when GoalX is installed) after a full quit/reopen.
 Redact host credentials and user tokens from logs.
 
 

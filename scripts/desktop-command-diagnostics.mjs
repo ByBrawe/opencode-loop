@@ -71,6 +71,14 @@ function commandsFrom(json) {
   return new Set(body.flatMap((item) => typeof item?.name === "string" ? [item.name] : []))
 }
 
+function commandVisibility(names) {
+  return { loop: names.has("loop"), goal: names.has("goal"), goalx: names.has("goalx"), count: names.size }
+}
+
+function sameVisibility(a, b) {
+  return a.loop === b.loop && a.goal === b.goal && a.goalx === b.goalx
+}
+
 async function request(fetchImpl, base, pathname, headers) {
   try {
     const response = await fetchImpl(base + pathname, {
@@ -173,7 +181,7 @@ async function diagnoseOne({
     return output
   }
   output.service.status = "ready"
-  output.service.commands = { loop: names.has("loop"), goal: names.has("goal"), count: names.size }
+  output.service.commands = commandVisibility(names)
   if (comparisonDirectory && comparisonDirectory !== cwd) {
     const comparisonHeaders = { ...headers, "x-opencode-directory": comparisonDirectory }
     const compared = await catalog(fetchImpl, origin, comparisonHeaders)
@@ -184,8 +192,8 @@ async function diagnoseOne({
         compared.status === 401 || compared.status === 403 ? "authorization-failed" : "command-catalog-unavailable"
       ),
       ...(comparedNames ? {
-        commands: { loop: comparedNames.has("loop"), goal: comparedNames.has("goal"), count: comparedNames.size },
-        matchesPrimary: comparedNames.has("loop") === names.has("loop") && comparedNames.has("goal") === names.has("goal"),
+        commands: commandVisibility(comparedNames),
+        matchesPrimary: sameVisibility(commandVisibility(comparedNames), output.service.commands),
       } : {}),
     }
   }
@@ -218,8 +226,7 @@ export async function diagnose({ compareServer, ...options } = {}) {
     ...(service.commands ? { commands: service.commands } : {}),
     ...(compared.comparison ? { comparison: compared.comparison } : {}),
     ...(service.commands && output.service.commands ? {
-      matchesPrimary: service.commands.loop === output.service.commands.loop
-        && service.commands.goal === output.service.commands.goal,
+      matchesPrimary: sameVisibility(service.commands, output.service.commands),
     } : {}),
   }
   return output
@@ -231,7 +238,7 @@ export async function runDesktopDiagnosticCli(args = process.argv.slice(2), opti
     const arg = args[i]
     if (arg === "--help" || arg === "-h") {
       console.log("Usage: opencode-loop --desktop-diagnostics [--workspace PATH] [--compare-workspace PATH] [--server LOCAL_URL] [--compare-server LOCAL_URL] [--json]")
-      console.log("Read-only check of both native /loop and /goal registrations; never prints credentials.")
+      console.log("Read-only check of /loop, built-in or legacy /goal, and separate /goalx registrations; never prints credentials.")
       return 0
     }
     if (arg === "--json") { json = true; continue }
@@ -259,12 +266,12 @@ export async function runDesktopDiagnosticCli(args = process.argv.slice(2), opti
     if (result.service.versionMismatch)
       console.log("Version mismatch: service.json registration and live /api/info disagree; verify the service identity before diagnosing Desktop.")
     if (result.service.commands)
-      console.log("Server /loop: " + result.service.commands.loop + " | /goal: " + result.service.commands.goal)
+      console.log("Server /loop: " + result.service.commands.loop + " | /goal: " + result.service.commands.goal + " | /goalx: " + result.service.commands.goalx)
     if (result.comparison) {
       console.log("Compared workspace: " + result.comparison.workspace)
       console.log("Compared catalog: " + result.comparison.status)
       if (result.comparison.commands) {
-        console.log("Compared /loop: " + result.comparison.commands.loop + " | /goal: " + result.comparison.commands.goal)
+        console.log("Compared /loop: " + result.comparison.commands.loop + " | /goal: " + result.comparison.commands.goal + " | /goalx: " + result.comparison.commands.goalx)
         console.log("Same native command visibility across directories: " + result.comparison.matchesPrimary)
       }
     }
@@ -274,13 +281,13 @@ export async function runDesktopDiagnosticCli(args = process.argv.slice(2), opti
         + (compared.actualVersion ? " (live " + compared.actualVersion + ")" : "")
         + (compared.host ? " at " + compared.host : ""))
       if (compared.commands)
-        console.log("Compared backend /loop: " + compared.commands.loop + " | /goal: " + compared.commands.goal)
+        console.log("Compared backend /loop: " + compared.commands.loop + " | /goal: " + compared.commands.goal + " | /goalx: " + compared.commands.goalx)
       if (compared.matchesPrimary !== undefined)
         console.log("Same native command visibility across backends: " + compared.matchesPrimary)
       if (compared.comparison) {
         console.log("Compared backend second workspace catalog: " + compared.comparison.status)
         if (compared.comparison.commands)
-          console.log("Compared backend second workspace /loop: " + compared.comparison.commands.loop + " | /goal: " + compared.comparison.commands.goal)
+          console.log("Compared backend second workspace /loop: " + compared.comparison.commands.loop + " | /goal: " + compared.comparison.commands.goal + " | /goalx: " + compared.comparison.commands.goalx)
       }
     }
     if (!result.service.commands)

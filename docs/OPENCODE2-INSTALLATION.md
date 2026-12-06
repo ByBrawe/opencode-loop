@@ -34,7 +34,7 @@ After changing registration, fully restart the relevant OpenCode host and use ac
 /loop-status
 ```
 
-A TUI success is not proof of Desktop slash suggestions. For Windows Desktop, compare the **actual connected backend and selected project** with the terminal host using the [read-only diagnostic guide](OPENCODE2-DESKTOP-WINDOWS.md). Do not add shadow Markdown commands as a substitute for native registration.
+A TUI success is not proof of Desktop slash suggestions. The current-main desktop diagnostic reports `loop`, `goalx` and `goal` separately. The built-in `/goal` must never be counted as an installed GoalX extension. For Windows Desktop, compare the **actual connected backend and selected project** with the terminal host using the [read-only diagnostic guide](OPENCODE2-DESKTOP-WINDOWS.md). Do not add shadow Markdown commands as a substitute for native registration.
 
 ## Optional Goal workflows
 
