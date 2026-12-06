@@ -1864,7 +1864,16 @@ async function nativeOpenCodeGoalReservesSession(ctx, sessionID) {
     if (!goal || typeof goal !== "object" || Array.isArray(goal) ||
         (goal.sessionID !== undefined && goal.sessionID !== sessionID))
       return true;
-    return goal.status !== "complete";
+    // Active/paused/unknown states reserve the session. A bare "complete"
+    // flag is not sufficient: require the public Goal.State shape used by
+    // OpenCode 2.2.1 through 2.4.4 before releasing ownership.
+    if (goal.status !== "complete") return true
+    return !(typeof goal.id === "string" && goal.id.trim() &&
+      typeof goal.objective === "string" &&
+      typeof goal.boot === "string" && goal.boot.trim() &&
+      Number.isFinite(goal.rounds) && Number.isFinite(goal.maxRounds) && Number.isFinite(goal.updatedAt) &&
+      (goal.reason === undefined || typeof goal.reason === "string") &&
+      (goal.stalls === undefined || Number.isFinite(goal.stalls)))
   } catch (error) {
     const type = error?.type || error?.data?.type || error?.error?.type;
     if (type !== "rpc.unavailable")
