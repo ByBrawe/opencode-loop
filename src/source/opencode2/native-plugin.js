@@ -106,6 +106,10 @@ export const OpenCodeLoopNativePlugin = Object.freeze({
       await appendLoopLog(directory, "v2-status-rpc-ready", { host: ctx.app?.version || "unknown" }).catch(() => {})
     }
     const prompt = (request) => ctx.session.prompt({ ...request, delivery: request.delivery || "queue", metadata: { ...request.metadata, opencode_loop_v2: true } })
+    const localReport = request => {
+      if (typeof stopStatusRpc.report !== "function") throw new Error("Loop local reports unavailable. Reload a matching plugin; no model message was sent.");
+      return stopStatusRpc.report(request);
+    };
     const shellHost = createNativeShellHost({
       directory,
       onTerminal: (event) => runtime.onEvent(event),
@@ -117,6 +121,7 @@ export const OpenCodeLoopNativePlugin = Object.freeze({
       nativeGoalReservesSession: (sessionID) => nativeOpenCodeGoalReservesSession(ctx, sessionID),
       dedicatedGoalInstalled: () => byBraweGoalPluginInstalled(ctx),
       prompt,
+      report: localReport,
       command: typeof ctx.session.command === "function" ? (request) => ctx.session.command({ sessionID: request.sessionID, name: request.command, text: request.arguments || "", delivery: request.delivery || "queue" }) : undefined,
       wait: typeof ctx.session.wait === "function" ? (request) => ctx.session.wait(request) : undefined,
       // Current V2 exposes public session.compact; older hosts may not.
@@ -172,7 +177,7 @@ export const OpenCodeLoopNativePlugin = Object.freeze({
         const text=output.created ? `Created ${output.file}.` : `${output.file} already exists; preserved unchanged.`;
         try {
           if (closed || !await ownsSession(sessionID)) throw new Error("Session changed after progress file initialization");
-          await sendNativeLoopReport(prompt,{sessionID,text},()=>!closed);
+          await sendNativeLoopReport(localReport,{sessionID,text},()=>!closed);
           return {handled:true,accepted:true,...output};
         } catch(error) {
           await appendLoopLog(directory,"v2-init-report-unavailable",{sessionID,message:String(error?.message||error)}).catch(()=>{});
@@ -186,7 +191,7 @@ export const OpenCodeLoopNativePlugin = Object.freeze({
             ? `Native OpenCode Loop\nHost: ${ctx.app?.version || "unknown"}\nDirectory: ${directory}\nPrompt hooks: enabled\nCompaction ownership: native host\nDelivery: durable queue\nScheduled timers: ${runtime.scheduledCount()}\nEvent stream: ${runtime.eventStreamAvailable() ? "connected" : "unavailable; reload OpenCode"}\nSidebar RPC: ${statusRpcState}\nReport request hooks: ${reportFilterHooks.join(", ") || "unsupported"} (metadata-dependent)\nUse /loop-status for paused/admitted job state.`
             : HELP
         if (closed || !await ownsSession(sessionID)) throw new Error("Loop report session location changed.");
-        await sendNativeLoopReport(prompt,{sessionID,text},()=>!closed);
+        await sendNativeLoopReport(localReport,{sessionID,text},()=>!closed);
         return { handled: true, accepted: true };
       }
       const event = { kind: "command", action: "executed", directory, sessionID, name, arguments: argumentsText }

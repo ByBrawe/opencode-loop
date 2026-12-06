@@ -17,6 +17,27 @@ export function setupNativeLoopTui(context) {
   const cleanups = new Set()
   let closed = false
 
+  // Native report commands use a separate presentation channel, not inbox messages.
+  try {
+    if(typeof status.events?.on==="function" && typeof context.ui?.router?.current==="function" && typeof context.ui?.dialog?.alert==="function"){
+      const seen=new Set();let showing=false;
+      const stopReports=status.events.on("report",event=>{
+        const route=context.ui.router.current(),data=event?.data;
+        if(closed||showing||route?.type!=="session"||!route.sessionID||data?.sessionID!==route.sessionID)return;
+        const location=context.data.session.get(route.sessionID)?.location;
+        if(!location?.directory||event.location?.directory!==location.directory||
+          (event.location.workspaceID??"")!==(location.workspaceID??"")||
+          typeof data.text!=="string"||data.text.length>16384||typeof data.reportedAt!=="number"||
+          !Number.isFinite(data.reportedAt)||Math.abs(Date.now()-data.reportedAt)>300000||
+          typeof event.id!=="string"||seen.has(event.id))return;
+        if(seen.size>=128)seen.clear();seen.add(event.id);showing=true;
+        try{void Promise.resolve(context.ui.dialog.alert({title:"OpenCode Loop",message:data.text.replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g,"")})).catch(()=>{}).finally(()=>{showing=false;});}
+        catch{showing=false;}
+      });
+      cleanups.add(stopReports);
+    }
+  }catch{/* Optional presentation must not disable the working status view. */}
+
   // Use the client's read-only RPC instead of a server prompt. The local
   // argument-capable slash command is handled before server commands on 2.4.x.
   if (typeof context.keymap?.layer === "function" &&

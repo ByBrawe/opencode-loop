@@ -186,7 +186,7 @@ const STATUS_RPC=Object.freeze({
       }
     }
   },
-  "events": {}
+  "events": {"report":{"schema":{"type":"object","additionalProperties":false,"properties":{"sessionID":{"type":"string","minLength":1,"maxLength":256},"text":{"type":"string","maxLength":16384},"reportedAt":{"type":"integer","minimum":0}},"required":["sessionID","text","reportedAt"]}}}
 });
 const css="\n.bybrawe-loop-status {box-sizing:border-box;height:100%;overflow:auto;padding:14px;color:var(--text-base,inherit);font-size:12px}\n.bybrawe-loop-status *{box-sizing:border-box}.bybrawe-loop-status h2{font-size:16px;margin:0}.bybrawe-loop-status h3{font-size:12px;margin:12px 0 6px}\n.bybrawe-loop-status header,.bybrawe-loop-status .actions{display:flex;gap:6px;align-items:center;flex-wrap:wrap}.bybrawe-loop-status header{justify-content:space-between}\n.bybrawe-loop-status button,.bybrawe-loop-status input,.bybrawe-loop-status textarea,.bybrawe-loop-status select{font:inherit;color:inherit;background:var(--surface-raised,transparent);border:1px solid var(--border-base,#777);border-radius:6px;padding:7px 9px}\n.bybrawe-loop-status button{cursor:pointer}.bybrawe-loop-status button:disabled{opacity:.45;cursor:default}.bybrawe-loop-status .primary{border-color:var(--text-accent,#6499e8)}.bybrawe-loop-status .danger{border-color:var(--text-error,#c96767)}\n.bybrawe-loop-status .metrics{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px;margin:12px 0}\n.bybrawe-loop-status .metric,.bybrawe-loop-status .item,.bybrawe-loop-status form{border:1px solid var(--border-base,#777);border-radius:9px;padding:10px;margin-bottom:7px}\n.bybrawe-loop-status .metric strong{display:block;font-size:17px;overflow-wrap:anywhere;margin-top:4px}.bybrawe-loop-status .sub{opacity:.75;overflow-wrap:anywhere}\n.bybrawe-loop-status .item strong{display:block;margin:5px 0;white-space:pre-wrap;overflow-wrap:anywhere}.bybrawe-loop-status .item p{white-space:pre-wrap;overflow-wrap:anywhere;margin:5px 0}\n.bybrawe-loop-status .pill{display:inline-block;padding:3px 6px;border-radius:5px;border:1px solid var(--border-base,#666);font-size:11px}\n.bybrawe-loop-status .pill[data-state=active],.bybrawe-loop-status .pill[data-state=proven],.bybrawe-loop-status .pill[data-state=completed],.bybrawe-loop-status .pill[data-state=runnable]{color:var(--text-success,#5dba82)}\n.bybrawe-loop-status .pill[data-state=paused],.bybrawe-loop-status .pill[data-state=waiting_user],.bybrawe-loop-status .pill[data-state=in-flight]{color:var(--text-warning,#dca755)}\n.bybrawe-loop-status .pill[data-state=failed],.bybrawe-loop-status .pill[data-state=blocked]{color:var(--text-error,#e66c6c)}\n.bybrawe-loop-status progress{width:100%;height:8px;accent-color:var(--text-accent,#6499e8)}.bybrawe-loop-status textarea{width:100%;min-height:80px;resize:vertical;display:block;margin:6px 0}\n.bybrawe-loop-status form label{display:block;margin:6px 0}.bybrawe-loop-status form input[type=number]{width:85px;margin-left:8px}.bybrawe-loop-status pre{white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.6;user-select:text}.bybrawe-loop-status details{margin:10px 0}.bybrawe-loop-status summary{cursor:pointer}\n";
 function StatusView(ctx,props) {
@@ -565,6 +565,30 @@ function StatusView(ctx,props) {
 const definition = Plugin.define({ setup(ctx) {
   const tab={id:"status",title:TITLE,closable:"compact",fallback:true};
   const open=()=>{const session=ctx.sessions.current();if(!session){ctx.toast.show({title:TITLE,description:"Open an existing session first.",variant:"info"});return;}ctx.layout.open(ctx.id+":status",session,{tab:"select"});};
+
+  // Reports from native commands are shown only for the mounted server/session.
+  createEffect(()=>{
+    const session=ctx.sessions.current(),server=session?.server,location=session?.location;
+    if(!session?.id||session.pending||!server?.connected||!location?.directory)return;
+    const client=server.client,key=session.key,directory=location.directory,workspaceID=location.workspaceID;
+    let alive=true,showing=false;const seen=new Set();
+    const current=()=>{const s=ctx.sessions.current();return alive&&s?.key===key&&s.server.connected&&s.server.client===client&&s.location?.directory===directory&&s.location?.workspaceID===workspaceID;};
+    try{
+      const rpc=client.rpc(STATUS_RPC);
+      if(typeof rpc.events?.on!=="function")return;
+      const stop=rpc.events.on("report",event=>{
+        const data=event?.data;
+        if(!current()||showing||data?.sessionID!==session.id||event.location?.directory!==directory||
+          (event.location?.workspaceID??"")!==(workspaceID??"")||typeof data.text!=="string"||data.text.length>16384||
+          typeof data.reportedAt!=="number"||!Number.isFinite(data.reportedAt)||Math.abs(Date.now()-data.reportedAt)>300000||
+          typeof event.id!=="string"||seen.has(event.id))return;
+        if(seen.size>=128)seen.clear();seen.add(event.id);showing=true;
+        try{void Promise.resolve(ctx.dialogs.alert({title:TITLE,description:data.text.replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g,"")})).catch(()=>{}).finally(()=>{showing=false;});}
+        catch{showing=false;}
+      });
+      onCleanup(()=>{alive=false;stop();});
+    }catch{/* Keep the dashboard available. */}
+  });
   ctx.add(Style,css);
   ctx.add(Panel,{id:"status",region:"side",width:410,list:input=>input.open.includes("status")?[tab]:[],render:props=>StatusView(ctx,props),mobile:{title:TITLE,kind:"menu",order:46}});
   ctx.add(Command,{id:"status.open",title:"Open "+TITLE+" dashboard",group:TITLE,section:"session",featured:true,slash:{name:"loop-panel"},run:open});

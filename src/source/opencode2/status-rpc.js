@@ -148,13 +148,20 @@ export async function registerLoopStatusRpc(ctx, liveAdmission = () => false, st
     },
   })
 
-  return () => {
-    if (disposal) return disposal
+  const disposeStatus = () => {
+    if (disposal) return disposal;
     closed = true;
     lifetime.abort();
-    disposal = Promise.resolve().then(async () => {
-      await registration.dispose()
-    })
-    return disposal
-  }
+    disposal = Promise.resolve().then(async () => { await registration.dispose(); });
+    return disposal;
+  };
+  disposeStatus.report = async ({sessionID,text}) => {
+    if(closed || typeof registration.events?.emit !== "function") throw unavailable();
+    await resolve({sessionID},{});
+    if(closed || lifetime.signal.aborted) throw unavailable();
+    const safe=String(text).replace(CONTROL_CHARS,"");
+    const bounded=safe.length>16384?safe.slice(0,16350)+"\n[Report truncated]":safe;
+    await registration.events.emit("report",{sessionID,text:bounded,reportedAt:Date.now()});
+  };
+  return disposeStatus;
 }

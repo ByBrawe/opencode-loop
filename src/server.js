@@ -2562,14 +2562,15 @@ async function awaitNativeLoopAdmission(request, timeoutMs = 30000) {
   } finally { clearTimeout(timer); }
 }
 
-async function sendNativeLoopReport(prompt, request, stillCurrent = () => true) {
+async function sendNativeLoopReport(report, request, stillCurrent = () => true) {
   let timer;
   try {
     const response = await Promise.race([
       new Promise((_,reject)=>{ timer=setTimeout(()=>reject(new Error("Native Loop report delivery timed out; do not automatically resend")),10000); }),
       Promise.resolve().then(()=>{
         if (!stillCurrent()) throw new Error("Loop report session changed before delivery");
-        return prompt({...request,resume:false,metadata:{...request.metadata,opencode_loop_v2:true,opencode_loop_report:"v1"}});
+        if(typeof report !== "function") throw new Error("Local Loop report channel unavailable; no prompt was sent.");
+        return report(request);
       }),
     ]);
     const payload=response?.data??response;
@@ -3526,7 +3527,7 @@ function createNativeLoopRuntime(options = {}) {
         return result({accepted:false,error:"Loop report session location changed."});
       }
       // Status is a read-only query; resume:false still admits a native inbox item.
-      if (event.name !== "loop-status") await sendNativeLoopReport(options.prompt,{sessionID:scope.sessionID,text},()=>current(scope));
+      if (event.name !== "loop-status") await sendNativeLoopReport(options.report,{sessionID:scope.sessionID,text},()=>current(scope));
       return result({ accepted: true, status });
     }
     if (!["loop-now", "loop-pause", "loop-resume", "loop-stop", "loop-remove", "loop-clear"].includes(event.name))
@@ -4785,7 +4786,7 @@ var LoopStatusRpc = Object.freeze({
       })
     })
   }),
-  events: Object.freeze({})
+  events: Object.freeze({"report":{"schema":{"type":"object","additionalProperties":false,"properties":{"sessionID":{"type":"string","minLength":1,"maxLength":256},"text":{"type":"string","maxLength":16384},"reportedAt":{"type":"integer","minimum":0}},"required":["sessionID","text","reportedAt"]}}})
 });
 assertNoReservedErrors(LoopStatusRpc);
 
@@ -5135,16 +5136,22 @@ async function registerLoopStatusRpc(ctx, liveAdmission = () => false, streamAva
       return {schemaVersion:2,sessionID,directory:actual,text:text.replace(CONTROL_CHARS,"").slice(0,4096),...snapshot};
     }
   });
-  return () => {
-    if (disposal)
-      return disposal;
+  const disposeStatus = () => {
+    if (disposal) return disposal;
     closed = true;
     lifetime.abort();
-    disposal = Promise.resolve().then(async () => {
-      await registration.dispose();
-    });
+    disposal = Promise.resolve().then(async () => { await registration.dispose(); });
     return disposal;
   };
+  disposeStatus.report = async ({sessionID,text}) => {
+    if(closed || typeof registration.events?.emit !== "function") throw unavailable2();
+    await resolve({sessionID},{});
+    if(closed || lifetime.signal.aborted) throw unavailable2();
+    const safe=String(text).replace(CONTROL_CHARS,"");
+    const bounded=safe.length>16384?safe.slice(0,16350)+"\n[Report truncated]":safe;
+    await registration.events.emit("report",{sessionID,text:bounded,reportedAt:Date.now()});
+  };
+  return disposeStatus;
 }
 
 // src/source/opencode2/native-plugin.js
@@ -5311,6 +5318,10 @@ var OpenCodeLoopNativePlugin = Object.freeze({
       await appendLoopLog(directory, "v2-status-rpc-ready", { host: ctx.app?.version || "unknown" }).catch(() => {});
     }
     const prompt = (request) => ctx.session.prompt({ ...request, delivery: request.delivery || "queue", metadata: { ...request.metadata, opencode_loop_v2: true } });
+    const localReport = request => {
+      if (typeof stopStatusRpc.report !== "function") throw new Error("Loop local reports unavailable. Reload a matching plugin; no model message was sent.");
+      return stopStatusRpc.report(request);
+    };
     const shellHost = createNativeShellHost({
       directory,
       onTerminal: (event) => runtime.onEvent(event),
@@ -5324,6 +5335,7 @@ var OpenCodeLoopNativePlugin = Object.freeze({
       nativeGoalReservesSession: (sessionID) => nativeOpenCodeGoalReservesSession(ctx, sessionID),
       dedicatedGoalInstalled: () => byBraweGoalPluginInstalled(ctx),
       prompt,
+      report: localReport,
       command: typeof ctx.session.command === "function" ? (request) => ctx.session.command({ sessionID: request.sessionID, name: request.command, text: request.arguments || "", delivery: request.delivery || "queue" }) : undefined,
       wait: typeof ctx.session.wait === "function" ? (request) => ctx.session.wait(request) : undefined,
       compact: typeof ctx.session.compact === "function" ? (request) => ctx.session.compact(request) : undefined,
@@ -5390,7 +5402,7 @@ var OpenCodeLoopNativePlugin = Object.freeze({
         const text=output.created ? `Created ${output.file}.` : `${output.file} already exists; preserved unchanged.`;
         try {
           if (closed || !await ownsSession(sessionID)) throw new Error("Session changed after progress file initialization");
-          await sendNativeLoopReport(prompt,{sessionID,text},()=>!closed);
+          await sendNativeLoopReport(localReport,{sessionID,text},()=>!closed);
           return {handled:true,accepted:true,...output};
         } catch(error) {
           await appendLoopLog(directory,"v2-init-report-unavailable",{sessionID,message:String(error?.message||error)}).catch(()=>{});
@@ -5410,7 +5422,7 @@ Sidebar RPC: ${statusRpcState}
 Report request hooks: ${reportFilterHooks.join(", ") || "unsupported"} (metadata-dependent)
 Use /loop-status for paused/admitted job state.` : HELP;
         if (closed || !await ownsSession(sessionID)) throw new Error("Loop report session location changed.");
-        await sendNativeLoopReport(prompt,{sessionID,text},()=>!closed);
+        await sendNativeLoopReport(localReport,{sessionID,text},()=>!closed);
         return { handled: true, accepted: true };
       }
       const event = { kind: "command", action: "executed", directory, sessionID, name, arguments: argumentsText };

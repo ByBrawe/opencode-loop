@@ -227,7 +227,7 @@ export const LoopStatusRpc = Object.freeze({
       }),
     }),
   }),
-  events: Object.freeze({}),
+  events: Object.freeze({"report":{"schema":{"type":"object","additionalProperties":false,"properties":{"sessionID":{"type":"string","minLength":1,"maxLength":256},"text":{"type":"string","maxLength":16384},"reportedAt":{"type":"integer","minimum":0}},"required":["sessionID","text","reportedAt"]}}}),
 })
 
 assertNoReservedErrors(LoopStatusRpc)

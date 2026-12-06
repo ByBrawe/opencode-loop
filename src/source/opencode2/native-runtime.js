@@ -28,14 +28,15 @@ async function awaitNativeLoopAdmission(request, timeoutMs = 30000) {
   } finally { clearTimeout(timer); }
 }
 
-export async function sendNativeLoopReport(prompt, request, stillCurrent = () => true) {
+export async function sendNativeLoopReport(report, request, stillCurrent = () => true) {
   let timer;
   try {
     const response = await Promise.race([
       new Promise((_,reject)=>{ timer=setTimeout(()=>reject(new Error("Native Loop report delivery timed out; do not automatically resend")),10000); }),
       Promise.resolve().then(()=>{
         if (!stillCurrent()) throw new Error("Loop report session changed before delivery");
-        return prompt({...request,resume:false,metadata:{...request.metadata,opencode_loop_v2:true,opencode_loop_report:"v1"}});
+        if(typeof report !== "function") throw new Error("Local Loop report channel unavailable; no prompt was sent.");
+        return report(request);
       }),
     ]);
     const payload=response?.data??response;
@@ -966,7 +967,7 @@ export function createNativeLoopRuntime(options = {}) {
         return result({accepted:false,error:"Loop report session location changed."});
       }
       // Status is a read-only query; resume:false still admits a native inbox item.
-      if (event.name !== "loop-status") await sendNativeLoopReport(options.prompt,{sessionID:scope.sessionID,text},()=>current(scope));
+      if (event.name !== "loop-status") await sendNativeLoopReport(options.report,{sessionID:scope.sessionID,text},()=>current(scope));
       return result({ accepted: true, status });
     }
     if (!["loop-now", "loop-pause", "loop-resume", "loop-stop", "loop-remove", "loop-clear"].includes(event.name)) return { handled: false }
