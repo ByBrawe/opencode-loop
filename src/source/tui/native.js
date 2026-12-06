@@ -43,7 +43,9 @@ export function setupNativeLoopTui(context) {
     })
     const showReport = async (input) => {
       if (closed) return
-      activeReport?.abort.abort()
+      const previous = activeReport
+      activeReport = undefined
+      previous?.abort.abort()
       if (typeof input === "string" && input.trim()) {
         await context.ui.dialog.alert({title: "OpenCode Loop", message: "Usage: /loop-status"})
         return
