@@ -2,6 +2,8 @@
 
 **Manual publication only.** GitHub Actions workflows were removed to stop runner consumption. Do not restore push, pull-request, scheduled or publish workflows. The published 0.6.10 release is immutable; changing main does not update npm.
 
+**Unpublished source candidate: 0.7.0.** Version metadata is staged, but this is not publication approval or evidence of a passing build/host check. Confirm registry availability before publishing. The prior published baseline remains 0.6.10. The historical version-locked release helper and its old request remain archival; use the manual release checklist.
+
 ## Manual checks
 
 1. Use a clean checkout of the intended main commit and choose a new version. Update package.json, the package-lock root version, numeric release notes and the version-specific release metadata before publishing. Never reuse an existing npm version.

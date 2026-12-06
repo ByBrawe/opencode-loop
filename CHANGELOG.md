@@ -1,19 +1,22 @@
 # Changelog
 
-## Unreleased: native prompt failure recovery (#199)
+## 0.7.0 — release candidate (not published)
+
+### Native prompt failure recovery (#199)
 
 - Thanks to @Cyxo for the opt-in `--resume-on-failure` contribution. Delivered native prompt failures use bounded backoff and respect run limits, pause/stop and the retry budget.
 - Require a committed exact-reservation write before reporting automatic recovery; reject unsupported legacy recovery flags and expose retry timing in the scheduler status.
 - Prepack rebuilds all plugin bundles and checks shipped JavaScript; official Bun and real-host validation remain required.
 
-## Unreleased — OpenCode 2.4 compatibility and maintenance
+### OpenCode 2.4 compatibility and maintenance
 
 - Integrate @zhek's PR #198: create an exclusive .gitignore for Loop runtime state while preserving user rules. Check the state directory's project-local path before and after creation; reject existing symbolic links/junctions on that path.
 - Accept optional OpenTUI 0.8.x and 0.9.x alongside 0.5.14–0.7.x; synchronize the lockfile's root peer metadata. The pinned SDK baseline is unchanged pending real-host verification. OpenTUI 0.9.4 is the OpenCode 2.4.1 renderer target, not yet a proven runtime.
 - Treat OpenCode 2.4+ partial plugin catalogs as uncertain: a missing built-in Goal RPC cannot authorize Loop admission, and a possibly loaded dedicated Goal's unfinished state remains reserved. Successful native Goal absence/completion still releases that guard. This is deliberately conservative when a Goal is disabled or uninstalled and stale state remains.
 - Remove the obsolete YAML-dependent release assertions and Actions polling, preserving offline immutable-source checks. Document manual releases only; no CI workflow is restored.
 - Clarify standalone installation, built-in Goal versus GoalX ownership, released checklist stopping, V1-only recovery behavior and real-platform evidence gaps. Remove obsolete combined-install and active-CI guidance.
-- Published npm 0.6.10 remains unchanged; source changes require a new, locally verified release.
+- Distinguish built-in `/goal`, independent `/goalx` and `/loop` when comparing Desktop/backend command catalogs.
+- Published npm 0.6.10 remains unchanged. Official bundle rebuild, target SDK/host checks and registry availability are still required for this candidate.
 
 ## 0.6.10 — 2026-10-30
 
