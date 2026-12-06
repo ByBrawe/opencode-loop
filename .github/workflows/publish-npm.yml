@@ -59,9 +59,11 @@ jobs:
           JS
       - name: Install dependencies
         run: npm ci --no-audit --no-fund
-      - name: Build and inspect npm package (prepack enabled)
+      - name: Build and check npm package
+        run: npm run prepack
+      - name: Inspect npm package contents
         run: |
-          npm pack --dry-run --json > "$RUNNER_TEMP/pack.json"
+          npm pack --dry-run --ignore-scripts --json > "$RUNNER_TEMP/pack.json"
           cat "$RUNNER_TEMP/pack.json"
           node --input-type=module <<'JS'
           import assert from 'node:assert/strict'
