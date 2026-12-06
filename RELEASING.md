@@ -11,3 +11,7 @@
 5. Only after explicit approval and successful verification, an authorized maintainer may publish with npm's supported authentication. Do not expose credentials, bypass checks, or re-enable Actions to publish. Confirm the actual registry metadata and integrity, then independently install the published tarball and check it against the intended host.
 
 Loop must remain independently installable and releasable. Goal is never an installation or publication dependency. No manual release is authorized by this document alone.
+
+### Optional source ZIP
+
+`npm run pack:zip` creates a **committed source snapshot**, not a publishable npm tarball. It uses Git from the Loop repository checkout, reads the package name/version from the selected HEAD commit, and archives that same commit. The output is named `bybrawe-opencode-loop-v<VERSION>.zip` in the repository root. Untracked files and working-tree changes are not included; review committed contents before distributing an archive. A missing Git executable, invalid checkout, archive failure, unsupported hard-link publication, or existing output file fails with a nonzero exit status. No external `zip` executable or Actions runner is needed. Use the regular npm release procedure for publishing.
