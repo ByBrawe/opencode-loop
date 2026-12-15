@@ -47,6 +47,32 @@ export async function sendNativeLoopReport(report, request, stillCurrent = () =>
   } finally { clearTimeout(timer); }
 }
 
+// Ownership checks for durable reservations, extracted as pure functions so
+// the stale-admission recovery decision can be regression-tested without a
+// live host. Production callers use the defaults; tests inject pid/hostname/kill.
+export function isLocalReservationOwner(run, pid = process.pid, hostname = loopOwnerHostname()) {
+  return typeof run?.id === "string" && /^msg_loop_[0-9a-f]{32}$/.test(run.id) &&
+    run.ownerHost === hostname &&
+    Number.isSafeInteger(run.ownerPID) && run.ownerPID > 0 &&
+    run.ownerPID <= 2147483647 && run.ownerPID !== pid;
+}
+
+export function isReservationOwnerGone(run, pid = process.pid, hostname = loopOwnerHostname(), kill = (target, signal) => process.kill(target, signal)) {
+  if (!isLocalReservationOwner(run, pid, hostname)) return false;
+  try { kill(run.ownerPID, 0); return false; }
+  catch (error) { return error?.code === "ESRCH"; }
+}
+
+// A delivered admission whose owning host process is definitively gone can
+// never receive its terminal event: the completion was emitted on the dead
+// host's event stream and is lost across a restart. Such a reservation is
+// stale and may be released. Only same-host, valid-PID, dead-owner runs
+// qualify; elapsed time is never ownership evidence.
+export function isStaleDeliveredAdmission(run, pid = process.pid, hostname = loopOwnerHostname(), kill) {
+  return run?.status === "admitted" && run.delivered === true &&
+    isReservationOwnerGone(run, pid, hostname, kill);
+}
+
 export function createNativeLoopRuntime(options = {}) {
   if (typeof options.prompt !== "function") throw new TypeError("Native Loop requires prompt()")
   const now = options.now || Date.now
@@ -801,10 +827,7 @@ export function createNativeLoopRuntime(options = {}) {
   // Older receipts, preparation already started, and ambiguous admissions
   // always remain reserved. Never use elapsed time as ownership evidence.
   function localReservationOwner(run) {
-    return typeof run?.id==="string" && /^msg_loop_[0-9a-f]{32}$/.test(run.id) &&
-      run.ownerHost===loopOwnerHostname() &&
-      Number.isSafeInteger(run.ownerPID) && run.ownerPID>0 &&
-      run.ownerPID<=2147483647 && run.ownerPID!==process.pid;
+    return isLocalReservationOwner(run);
   }
 
   function unstartedOwnerCandidate(job) {
@@ -813,9 +836,7 @@ export function createNativeLoopRuntime(options = {}) {
   }
 
   function reservationOwnerGone(run) {
-    if (!localReservationOwner(run)) return false;
-    try { process.kill(run.ownerPID,0); return false; }
-    catch (error) { return error?.code==="ESRCH"; }
+    return isReservationOwnerGone(run);
   }
 
   function abandonedBeforePreparation(job) {
@@ -840,6 +861,29 @@ export function createNativeLoopRuntime(options = {}) {
     return true;
   }
 
+  // Mirror of recoverUnstartedReservation for the admitted+delivered case: the
+  // agent finished (or died) on a previous host and its terminal event was
+  // never observed by the restarted scheduler. Release only a single,
+  // definitively stale reservation; never use elapsed time as ownership
+  // evidence. A stopped job is removed, matching the stop flow's own release.
+  async function recoverStaleDeliveredAdmission(scope, state, idle) {
+    const candidate=state.jobs.filter(job=>job.v2Run && isStaleDeliveredAdmission(job.v2Run));
+    if (candidate.length!==1 || !idle()) return false;
+    const job=candidate[0], run=job.v2Run;
+    const expectedReservation={jobID:job.id,runID:run.id};
+    // This is not a run failure or a retry. Pause the saved job for review;
+    // retain its counters, and remove only an explicitly stopped job.
+    if (!job.paused && !job.stopRequested) policy.pause(job,"recovered-stale-admission");
+    job.lastTerminalAt=now();
+    job.lastFinalization="recovered-stale-admission";
+    delete job.v2Run;
+    if (job.stopRequested) state.jobs=state.jobs.filter(entry=>entry.id!==job.id);
+    if (!idle()) return false;
+    if (!await writeState(scope.directory,scope.sessionID,state,{expectedReservation})) return false;
+    await note(scope,"recovered-stale-admission",{jobID:job.id,runID:run.id});
+    return true;
+  }
+
   async function advance(scope) {
     if (eventStreamLost) return result({ reason: "event-stream-unavailable" })
     if (!current(scope) || scope.busy || scope.compaction || scope.active || scope.backgroundPending) return result({ reason: "host-not-idle" })
@@ -853,6 +897,10 @@ export function createNativeLoopRuntime(options = {}) {
       if (await recoverUnstartedReservation(scope,state,idle)) {
         await schedule(scope);
         return result({reason:"abandoned-before-preparation"});
+      }
+      if (await recoverStaleDeliveredAdmission(scope,state,idle)) {
+        await schedule(scope);
+        return result({reason:"recovered-stale-admission"});
       }
       await schedule(scope);
       return result({reason:"persisted-admission-reserved",unresolved:unresolved.length});

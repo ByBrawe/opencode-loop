@@ -2,6 +2,8 @@
 
 ## 0.7.0 — release candidate (not published)
 
+- Release a durable reservation that was admitted and delivered but whose owning host process is definitively gone: its terminal event was emitted on the dead host's event stream and is lost across a restart, so the scheduler could never observe it and the job stayed stuck at `stop-awaiting-terminal`. Recovery is limited to a single same-host reservation with a valid, distinct, definitively dead owner PID (ESRCH); elapsed time is never ownership evidence. A stopped job is removed, matching the stop flow's own release. Adds regression coverage for missed terminal events.
+
 - Move native help, doctor, logs, export and init acknowledgement reports to location-scoped RPC events, with no inbox/model fallback. Preserve the verified local status RPC view. Real host retest required.
 
 - Address Windows OpenCode 2.4.1 reproduction of `/loop-status` leaving a display item in the native inbox: use a local read-only TUI dialog / Desktop dashboard and refuse server-only status rendering without queuing a prompt (#179). Other report commands are unchanged; host retest required.
